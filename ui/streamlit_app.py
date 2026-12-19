@@ -2,11 +2,14 @@
 
 模块：
     📈 三线红榜单   — sanxianhong_daily 榜单 / 新上榜 / 退榜
+    🔍 自选筛选     — 个股 RPS / 近高比自定义筛选
     🌡️ 市场宽度     — block_breadth_daily 按通达信二级行业的 NH-NL / High-Low Index / MA20 宽度
                       + market_trin_daily 全市场 TRIN（阿姆斯指标）
+    💰 成交额分布   — 全市场成交额分布 / 资金主力区进退榜
+    📊 放量异动     — rps_stock_daily 近20日成交额 IQR 放量个股 / 行业聚集 / 走势
 
 Run from repo root:
-    streamlit run rps/ui/streamlit_app.py -- --db /path/to/your.duckdb
+    streamlit run ui/streamlit_app.py -- --db /path/to/your.duckdb
 """
 from __future__ import annotations
 
@@ -1568,6 +1571,441 @@ def render_turnover(con_id: int, db_path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Module: 放量异动（rps_stock_daily 近20日成交额 > Q3 + 1.5×IQR）
+# ---------------------------------------------------------------------------
+
+_VOL_SURGE_COL_CFG = {
+    **_COL_CFG,
+    "成交额亿":    st.column_config.NumberColumn("成交额(亿)", format="%.2f"),
+    "IQR上界亿":   st.column_config.NumberColumn("IQR上界(亿)", format="%.2f"),
+    "放量倍数":    st.column_config.NumberColumn("放量倍数", format="%.2fx"),
+    "三线红":      st.column_config.CheckboxColumn("三线红"),
+    "主力区":      st.column_config.CheckboxColumn("主力区"),
+}
+
+_VOL_IND_COL_CFG = {
+    "行业":        st.column_config.TextColumn("行业", width="medium"),
+    "放量家数":    st.column_config.NumberColumn("放量家数", format="%d"),
+    "行业成员数":  st.column_config.NumberColumn("行业成员数", format="%d"),
+    "放量占比":    st.column_config.NumberColumn("放量占比", format="%.1f%%"),
+    "放量上涨":    st.column_config.NumberColumn("放量上涨", format="%d"),
+    "平均放量倍数": st.column_config.NumberColumn("平均放量倍数", format="%.2fx"),
+    "平均涨跌幅":  st.column_config.NumberColumn("平均涨跌幅", format="%.2f%%"),
+}
+
+
+@st.cache_data(ttl=60)
+def load_volume_surge_dates(_con_id: int, db_path: str) -> list[str]:
+    """返回已计算 is_volume_surge 的最近 120 个交易日（降序）。"""
+    con = get_con(db_path)
+    try:
+        rows = con.execute("""
+            SELECT DISTINCT trade_date
+            FROM rps_stock_daily
+            WHERE is_volume_surge IS NOT NULL
+            ORDER BY trade_date DESC
+            LIMIT 120
+        """).fetchall()
+        return [str(r[0]) for r in rows]
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=60)
+def load_volume_surge_summary(
+    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True
+) -> dict[str, int]:
+    """当日有效股票总数（用于计算全市场放量占比）。"""
+    con = get_con(db_path)
+    st_filter = "AND name NOT LIKE '%ST%' AND name NOT LIKE '%退%'" if exclude_st else ""
+    try:
+        row = con.execute(f"""
+            SELECT
+                COUNT(*) AS total_cnt,
+                COUNT(*) FILTER (WHERE amt_iqr_upper IS NOT NULL) AS eligible_cnt
+            FROM rps_stock_daily
+            WHERE trade_date = $1
+              {st_filter}
+        """, [trade_date]).fetchone()
+        return {
+            "total": int(row[0]) if row and row[0] else 0,
+            "eligible": int(row[1]) if row and row[1] else 0,
+        }
+    except Exception:
+        return {"total": 0, "eligible": 0}
+
+
+@st.cache_data(ttl=60)
+def load_volume_surge_stocks(
+    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True
+) -> pd.DataFrame:
+    """加载某日全部放量个股，并关联三线红(strict)与资金主力区(fixed)。"""
+    con = get_con(db_path)
+    st_filter = "AND r.name NOT LIKE '%ST%' AND r.name NOT LIKE '%退%'" if exclude_st else ""
+    try:
+        return con.execute(f"""
+            SELECT
+                r.symbol                                                AS 代码,
+                r.name                                                  AS 名称,
+                ROUND(r.amount / 1e8, 2)                                AS 成交额亿,
+                ROUND(r.amt_iqr_upper / 1e8, 2)                         AS IQR上界亿,
+                ROUND(r.amount / NULLIF(r.amt_iqr_upper, 0), 2)         AS 放量倍数,
+                ROUND(r.change_pct, 2)                                  AS 涨跌幅,
+                ROUND(r.turnover, 2)                                    AS 换手率,
+                ROUND(r.close_bfq, 2)                                   AS 现价,
+                ROUND(r.floatmv / 1e8, 1)                               AS 流通市值亿,
+                ROUND(r.rps50, 2)                                       AS RPS50,
+                ROUND(r.rps120, 2)                                      AS RPS120,
+                ROUND(r.rps250, 2)                                      AS RPS250,
+                (s.symbol IS NOT NULL)                                  AS 三线红,
+                (ap.symbol IS NOT NULL)                                 AS 主力区
+            FROM rps_stock_daily r
+            LEFT JOIN sanxianhong_daily s
+                   ON s.symbol = r.symbol
+                  AND s.trade_date = r.trade_date
+                  AND s.formula_version = 'strict'
+            LEFT JOIN active_pool_daily ap
+                   ON ap.symbol = r.symbol
+                  AND ap.trade_date = r.trade_date
+                  AND ap.zone = 'fixed'
+            WHERE r.trade_date = $1
+              AND r.is_volume_surge = 1
+              {st_filter}
+            ORDER BY 放量倍数 DESC NULLS LAST, r.amount DESC
+        """, [trade_date]).df()
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=60)
+def load_volume_surge_industry(
+    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True
+) -> pd.DataFrame:
+    """按通达信二级行业汇总当日放量聚集度。"""
+    con = get_con(db_path)
+    st_filter = "AND r.name NOT LIKE '%ST%' AND r.name NOT LIKE '%退%'" if exclude_st else ""
+    try:
+        return con.execute(f"""
+            SELECT
+                i.block_name                                                         AS 行业,
+                COUNT(*) FILTER (WHERE r.is_volume_surge = 1)                        AS 放量家数,
+                COUNT(*)                                                             AS 行业成员数,
+                ROUND(
+                    COUNT(*) FILTER (WHERE r.is_volume_surge = 1) * 100.0
+                    / NULLIF(COUNT(*), 0),
+                    1
+                )                                                                    AS 放量占比,
+                COUNT(*) FILTER (WHERE r.is_volume_surge = 1 AND r.change_pct > 0)   AS 放量上涨,
+                ROUND(
+                    AVG(r.amount / NULLIF(r.amt_iqr_upper, 0))
+                    FILTER (WHERE r.is_volume_surge = 1),
+                    2
+                )                                                                    AS 平均放量倍数,
+                ROUND(
+                    AVG(r.change_pct) FILTER (WHERE r.is_volume_surge = 1),
+                    2
+                )                                                                    AS 平均涨跌幅
+            FROM rps_stock_daily r
+            JOIN raw_tdx_blocks_member bm ON bm.stock_symbol = r.symbol
+            JOIN raw_tdx_blocks_info   i  ON i.block_code    = bm.block_code
+            WHERE r.trade_date = $1
+              AND {_L2_FILTER}
+              {st_filter}
+            GROUP BY i.block_name
+            HAVING COUNT(*) FILTER (WHERE r.is_volume_surge = 1) > 0
+            ORDER BY 放量家数 DESC, 放量占比 DESC
+        """, [trade_date]).df()
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=60)
+def load_volume_surge_trend(
+    _con_id: int, db_path: str, end_date: str, n_days: int = 60, exclude_st: bool = True
+) -> pd.DataFrame:
+    """近 N 个交易日全市场放量家数与占比走势。"""
+    con = get_con(db_path)
+    st_filter = "AND name NOT LIKE '%ST%' AND name NOT LIKE '%退%'" if exclude_st else ""
+    try:
+        df = con.execute(f"""
+            SELECT
+                trade_date,
+                COUNT(*)                                                             AS total_cnt,
+                COUNT(*) FILTER (WHERE is_volume_surge = 1)                          AS surge_cnt,
+                COUNT(*) FILTER (WHERE is_volume_surge = 1 AND change_pct > 0)       AS surge_up,
+                COUNT(*) FILTER (WHERE is_volume_surge = 1
+                                   AND COALESCE(change_pct, 0) <= 0)                 AS surge_down,
+                ROUND(
+                    COUNT(*) FILTER (WHERE is_volume_surge = 1) * 100.0
+                    / NULLIF(COUNT(*), 0),
+                    2
+                )                                                                    AS surge_pct
+            FROM rps_stock_daily
+            WHERE trade_date <= $1
+              AND is_volume_surge IS NOT NULL
+              {st_filter}
+            GROUP BY trade_date
+            ORDER BY trade_date DESC
+            LIMIT $2
+        """, [end_date, n_days]).df()
+        return df.iloc[::-1].reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+
+def render_volume_surge(con_id: int, db_path: str) -> None:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    dates = load_volume_surge_dates(con_id, db_path)
+    if not dates:
+        st.warning(
+            "rps_stock_daily 暂无放量指标数据（`is_volume_surge` 为空或列未初始化）。"
+            "请先到 ⚙️ 数据管理 执行日常刷新或初始化历史。"
+        )
+        return
+
+    # ── 顶部日期切换（前一日 / 后一日 / 下拉 / 最新）────────────────────
+    if st.session_state.get("vs_date") not in dates:
+        st.session_state["vs_date"] = dates[0]
+    idx = dates.index(st.session_state["vs_date"])
+
+    b1, b2, b3, b4 = st.columns([1, 1, 3, 1])
+    if b1.button("◀ 前一日", use_container_width=True, key="vs_prev",
+                 disabled=idx >= len(dates) - 1):
+        st.session_state["vs_date"] = dates[idx + 1]
+        st.session_state.pop("vs_shown_sym", None)
+        st.rerun()
+    if b2.button("后一日 ▶", use_container_width=True, key="vs_next",
+                 disabled=idx <= 0):
+        st.session_state["vs_date"] = dates[idx - 1]
+        st.session_state.pop("vs_shown_sym", None)
+        st.rerun()
+    if b4.button("最新", use_container_width=True, key="vs_latest", disabled=idx == 0):
+        st.session_state["vs_date"] = dates[0]
+        st.session_state.pop("vs_shown_sym", None)
+        st.rerun()
+    selected_date = b3.selectbox("日期", dates, key="vs_date", label_visibility="collapsed")
+
+    if st.session_state.get("vs_last_date") != selected_date:
+        st.session_state["vs_last_date"] = selected_date
+        st.session_state.pop("vs_shown_sym", None)
+
+    st.caption("口径：个股最近 20 根有成交日线（含当日）中，当日成交额严格高于 Q3 + 1.5 × IQR（样本不足 20 根不计）。")
+
+    exclude_st = st.checkbox("排除 ST / 退市整理股", value=True, key="vs_excl_st")
+
+    raw_df = load_volume_surge_stocks(con_id, db_path, selected_date, exclude_st=exclude_st)
+    summary = load_volume_surge_summary(con_id, db_path, selected_date, exclude_st=exclude_st)
+    industry_df = load_industry(con_id, db_path)
+    df = _attach_industry(raw_df, industry_df) if not raw_df.empty else raw_df
+
+    # ── 概览指标 ────────────────────────────────────────────────────────
+    surge_cnt = len(df)
+    eligible = summary["eligible"] or summary["total"]
+    surge_ratio = (surge_cnt * 100.0 / eligible) if eligible > 0 else 0.0
+    up_cnt = int((df["涨跌幅"] > 0).sum()) if not df.empty else 0
+    dn_cnt = int((df["涨跌幅"] < 0).sum()) if not df.empty else 0
+    szh_cnt = int(df["三线红"].sum()) if not df.empty else 0
+    ap_cnt = int(df["主力区"].sum()) if not df.empty else 0
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("放量家数", f"{surge_cnt}", delta=f"全市场 {surge_ratio:.1f}%", delta_color="off")
+    m2.metric("放量上涨", f"{up_cnt}")
+    m3.metric("放量下跌", f"{dn_cnt}")
+    m4.metric("叠加三线红", f"{szh_cnt}")
+    m5.metric("叠加资金主力区", f"{ap_cnt}")
+
+    tab_list, tab_ind, tab_trend = st.tabs([
+        "📋 放量个股",
+        "🏭 行业聚集",
+        "📈 近60日放量走势",
+    ])
+
+    # ── Tab 1: 放量个股明细 + 筛选 + K线弹窗 ────────────────────────────
+    with tab_list:
+        if df.empty:
+            st.info(f"{selected_date} 无放量个股")
+        else:
+            ind_opts = ["全部"] + sorted(
+                {x for s in df["所属行业"].dropna().astype(str) for x in s.split(" / ") if x}
+            )
+            f1, f2, f3, f4, f5 = st.columns([1.4, 1.8, 1.3, 1.5, 1.2])
+            dir_filter = f1.selectbox("涨跌方向", ["全部", "放量上涨 (>0%)", "放量下跌 (<0%)"],
+                                      key="vs_dir")
+            ind_filter = f2.selectbox("行业筛选", ind_opts, key="vs_ind")
+            min_amt = f3.number_input("最低成交额(亿)", min_value=0.0, value=0.0,
+                                      step=1.0, format="%.1f", key="vs_min_amt")
+            sort_col = f4.selectbox(
+                "排序列",
+                ["放量倍数", "成交额亿", "涨跌幅", "换手率", "RPS50", "RPS120", "流通市值亿"],
+                index=0, key="vs_sort",
+            )
+            only_szh = f5.checkbox("仅看三线红", value=False, key="vs_only_szh")
+
+            view = df.copy()
+            if dir_filter == "放量上涨 (>0%)":
+                view = view[view["涨跌幅"] > 0]
+            elif dir_filter == "放量下跌 (<0%)":
+                view = view[view["涨跌幅"] < 0]
+            if ind_filter != "全部":
+                view = view[view["所属行业"].fillna("").apply(
+                    lambda s: ind_filter in s.split(" / ")
+                )]
+            if min_amt > 0:
+                view = view[view["成交额亿"] >= min_amt]
+            if only_szh:
+                view = view[view["三线红"] == True]
+            if sort_col in view.columns:
+                view = view.sort_values(sort_col, ascending=False, na_position="last")
+            view = view.reset_index(drop=True)
+
+            st.markdown(f"筛选结果：**{len(view)}** 只（点击行或下方下拉框查看多周期 K 线）")
+            if view.empty:
+                st.info("当前筛选条件下无符合个股")
+            else:
+                sel_symbol = None
+                ev = st.dataframe(
+                    view,
+                    use_container_width=True,
+                    height=560,
+                    column_config=_VOL_SURGE_COL_CFG,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key="vs_tbl",
+                )
+                try:
+                    rows = ev.selection.rows
+                except Exception:
+                    rows = (st.session_state.get("vs_tbl", {})
+                            .get("selection", {}).get("rows", []))
+                if rows and rows[0] < len(view):
+                    sel_symbol = str(view.iloc[rows[0]]["代码"])
+
+                c_pick, c_dl = st.columns([3, 1])
+                opts = ["（或下拉选股看 K 线）"] + [
+                    f"{r['代码']} {r['名称']}" for _, r in view.iterrows()
+                ]
+                pick = c_pick.selectbox("查看 K 线", opts, key="vs_pick",
+                                        label_visibility="collapsed")
+                if sel_symbol is None and pick and not pick.startswith("（"):
+                    sel_symbol = pick.split()[0]
+
+                csv = view.to_csv(index=False, encoding="utf-8-sig")
+                c_dl.download_button(
+                    label="下载 CSV",
+                    data=csv,
+                    file_name=f"volume_surge_{selected_date}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
+                if sel_symbol and st.session_state.get("vs_shown_sym") != sel_symbol:
+                    st.session_state["vs_shown_sym"] = sel_symbol
+                    nm = view.loc[view["代码"] == sel_symbol, "名称"]
+                    title_name = str(nm.iloc[0]) if len(nm) else ""
+                    _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date)
+
+    # ── Tab 2: 行业聚集（通达信二级行业）───────────────────────────────
+    with tab_ind:
+        ind_agg = load_volume_surge_industry(con_id, db_path, selected_date, exclude_st=exclude_st)
+        if ind_agg.empty:
+            st.info(f"{selected_date} 暂无行业放量聚集数据")
+        else:
+            rank_by = st.radio(
+                "排行口径", ["放量家数", "放量占比"], horizontal=True, key="vs_ind_rank"
+            )
+            ranked_ind = ind_agg.sort_values(
+                [rank_by, "放量家数"], ascending=[False, False]
+            ).reset_index(drop=True)
+            top = ranked_ind.head(20).iloc[::-1]
+
+            x_vals = top[rank_by]
+            x_text = [f"{v:.1f}%" if rank_by == "放量占比" else f"{int(v)}" for v in x_vals]
+            bar_fig = go.Figure(go.Bar(
+                x=x_vals,
+                y=top["行业"],
+                orientation="h",
+                text=x_text,
+                textposition="outside",
+                marker_color="#3B82F6",
+                hovertemplate=(
+                    "%{y}<br>放量家数: %{customdata[0]} / %{customdata[1]}"
+                    "<br>放量占比: %{customdata[2]:.1f}%"
+                    "<br>平均放量倍数: %{customdata[3]:.2f}x"
+                    "<br>平均涨跌幅: %{customdata[4]:+.2f}%<extra></extra>"
+                ),
+                customdata=top[["放量家数", "行业成员数", "放量占比", "平均放量倍数", "平均涨跌幅"]].values,
+            ))
+            bar_fig.update_layout(
+                height=max(360, len(top) * 26 + 60),
+                margin=dict(l=10, r=40, t=20, b=20),
+                xaxis_title="放量占比 (%)" if rank_by == "放量占比" else "放量家数",
+                yaxis_title="",
+                plot_bgcolor="rgba(0,0,0,0)",
+                paper_bgcolor="rgba(0,0,0,0)",
+            )
+            bar_fig.update_xaxes(gridcolor="rgba(128,128,128,0.2)")
+            st.plotly_chart(bar_fig, use_container_width=True)
+
+            st.dataframe(
+                ranked_ind,
+                use_container_width=True,
+                height=420,
+                column_config=_VOL_IND_COL_CFG,
+                hide_index=True,
+            )
+
+    # ── Tab 3: 近 60 日放量家数与占比走势 ───────────────────────────────
+    with tab_trend:
+        trend = load_volume_surge_trend(
+            con_id, db_path, selected_date, n_days=60, exclude_st=exclude_st
+        )
+        if trend.empty:
+            st.info("暂无历史放量走势数据（请先执行历史回填）")
+        else:
+            x_dates = trend["trade_date"].astype(str)
+            tfig = make_subplots(specs=[[{"secondary_y": True}]])
+            tfig.add_trace(
+                go.Bar(
+                    x=x_dates, y=trend["surge_up"], name="放量上涨",
+                    marker_color="#EF4444", opacity=0.85,
+                ),
+                secondary_y=False,
+            )
+            tfig.add_trace(
+                go.Bar(
+                    x=x_dates, y=trend["surge_down"], name="放量下跌/平盘",
+                    marker_color="#10B981", opacity=0.85,
+                ),
+                secondary_y=False,
+            )
+            tfig.add_trace(
+                go.Scatter(
+                    x=x_dates, y=trend["surge_pct"], name="放量占比 (%)",
+                    mode="lines+markers", line=dict(color="#3B82F6", width=2),
+                    marker=dict(size=4),
+                ),
+                secondary_y=True,
+            )
+            tfig.update_layout(
+                barmode="stack",
+                height=420,
+                margin=dict(l=10, r=10, t=30, b=10),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                plot_bgcolor="rgba(0,0,0,0)",
+                paper_bgcolor="rgba(0,0,0,0)",
+                hovermode="x unified",
+            )
+            tfig.update_yaxes(title_text="放量家数", gridcolor="rgba(128,128,128,0.2)",
+                              secondary_y=False)
+            tfig.update_yaxes(title_text="全市场放量占比 (%)", showgrid=False,
+                              secondary_y=True)
+            st.plotly_chart(tfig, use_container_width=True)
+            st.caption("堆叠柱：当日放量上涨（红）与放量下跌/平盘（绿）家数；蓝线：放量家数占当日全市场个股比例。")
+
+
+# ---------------------------------------------------------------------------
 # 数据管理：tdx2db 初始化/更新 + 本项目数据初始化/刷新
 # ---------------------------------------------------------------------------
 
@@ -1906,12 +2344,13 @@ def main() -> None:
         con_err = str(e)
 
     _MODULES = {
-        "sanxianhong": ("📈", "三线红榜单"),
-        "screen":      ("🔍", "自选筛选"),
-        "breadth":     ("🌡️", "市场宽度"),
-        "turnover":    ("💰", "成交额分布"),
-        # "sentiment":   ("🔥", "情绪周期"),  # 暂时隐藏
-        "data_mgmt":   ("⚙️", "数据管理"),
+        "sanxianhong":  ("📈", "三线红榜单"),
+        "screen":       ("🔍", "自选筛选"),
+        "breadth":      ("🌡️", "市场宽度"),
+        "turnover":     ("💰", "成交额分布"),
+        "volume_surge": ("📊", "放量异动"),
+        # "sentiment":    ("🔥", "情绪周期"),  # 暂时隐藏
+        "data_mgmt":    ("⚙️", "数据管理"),
     }
     db_exists = os.path.exists(db_path)
     if "module" not in st.session_state:
@@ -1957,6 +2396,8 @@ def main() -> None:
         render_breadth(con_id, db_path)
     elif module == "turnover":
         render_turnover(con_id, db_path)
+    elif module == "volume_surge":
+        render_volume_surge(con_id, db_path)
     elif module == "sentiment":
         render_sentiment(con_id, db_path)
 
