@@ -283,13 +283,16 @@ ranked AS (
 ),
 amt_iqr AS (
     -- 最近 N 根有成交日线（含当日）的成交额分位数，停牌/无成交(amount<=0)不计入窗口
+    -- 同时算线性插值(R-7, 0.25/0.75)与 Tukey 二分法（前后半段各自中位数）
     SELECT
         k.symbol,
         k.date,
         CAST(k.amount AS DOUBLE)                                              AS amt,
         COUNT(*) OVER w_amt                                                   AS cnt_w,
         QUANTILE_CONT(CAST(k.amount AS DOUBLE), 0.25) OVER w_amt              AS amt_q1,
-        QUANTILE_CONT(CAST(k.amount AS DOUBLE), 0.75) OVER w_amt              AS amt_q3
+        QUANTILE_CONT(CAST(k.amount AS DOUBLE), 0.75) OVER w_amt              AS amt_q3,
+        QUANTILE_CONT(CAST(k.amount AS DOUBLE), {tukey_p1}) OVER w_amt        AS amt_tq1,
+        QUANTILE_CONT(CAST(k.amount AS DOUBLE), {tukey_p3}) OVER w_amt        AS amt_tq3
     FROM raw_kline_daily k
     JOIN stock_pool sp ON sp.symbol = k.symbol
     WHERE k.amount > 0
@@ -309,7 +312,8 @@ INSERT INTO rps_stock_daily (
     h_div_hhv150, h_div_hhv250,
     close_bfq, floatmv, totalmv, turnover, amount, change_pct,
     is_new_high_60, is_new_low_60, is_above_ma20,
-    amt_iqr_upper, is_volume_surge
+    amt_iqr_upper, is_volume_surge,
+    amt_iqr_upper_tukey, is_volume_surge_tukey
 )
 SELECT
     r.date    AS trade_date,
@@ -331,7 +335,13 @@ SELECT
          END                                                  AS amt_iqr_upper,
     CASE WHEN a.cnt_w = {amt_window}
           AND a.amt > a.amt_q3 + $vol_surge_k * (a.amt_q3 - a.amt_q1)
-         THEN 1 ELSE 0 END                                    AS is_volume_surge
+         THEN 1 ELSE 0 END                                    AS is_volume_surge,
+    CASE WHEN a.cnt_w = {amt_window}
+         THEN a.amt_tq3 + $vol_surge_k * (a.amt_tq3 - a.amt_tq1)
+         END                                                  AS amt_iqr_upper_tukey,
+    CASE WHEN a.cnt_w = {amt_window}
+          AND a.amt > a.amt_tq3 + $vol_surge_k * (a.amt_tq3 - a.amt_tq1)
+         THEN 1 ELSE 0 END                                    AS is_volume_surge_tukey
 FROM ranked r
 JOIN stock_pool sp ON sp.symbol = r.symbol
 LEFT JOIN v_stock_bfq b ON b.symbol = r.symbol AND b.date = r.date
@@ -351,6 +361,11 @@ def _build_stock_rps_sql(
     win = int(vol_surge_window)
     if win < 2:
         raise ValueError(f"vol_surge_window must be >= 2, got {vol_surge_window}")
+    # Tukey 二分法：将排序后 N 个样本分为前后各 m=floor(N/2) 个，各取中位数
+    # 对应 0-based 线性插值位置 (m-1)/2 与 (N-1)-(m-1)/2，换算为 QUANTILE_CONT 概率 p1 / p3
+    half = win // 2
+    tukey_p1 = ((half - 1) / 2.0) / (win - 1)
+    tukey_p3 = 1.0 - tukey_p1
     if single_date:
         date_filter = "r.date = $target_date"
         amt_upper_bound = "k.date <= $target_date"
@@ -365,6 +380,8 @@ def _build_stock_rps_sql(
         amt_date_filter=amt_date_filter,
         amt_preceding=win - 1,
         amt_window=win,
+        tukey_p1=repr(tukey_p1),
+        tukey_p3=repr(tukey_p3),
     )
 
 

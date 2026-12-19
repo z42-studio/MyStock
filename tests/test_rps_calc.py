@@ -404,28 +404,55 @@ def test_volume_surge_iqr_formula_and_boundaries(con):
         [dates[-1]],
     )
 
+    # 000005: 1..19 + 30.0 -> R-7 upper=29.5 (surge=1), Tukey Q1=5.5 Q3=15.5 upper=30.5 (surge=0)
+    vals_split = [float(i) for i in range(1, 20)] + [30.0]
+    for dt, amt in zip(dates, vals_split):
+        con.execute(
+            "UPDATE raw_kline_daily SET amount = ? WHERE symbol = '000005' AND date = ?",
+            [amt, dt],
+        )
+
     calc_stock_rps(con, target)
     rows = {
-        r[0]: (r[1], r[2])
+        r[0]: r[1:]
         for r in con.execute(
-            "SELECT symbol, amt_iqr_upper, is_volume_surge FROM rps_stock_daily WHERE trade_date = ?",
+            "SELECT symbol, amt_iqr_upper, is_volume_surge, "
+            "       amt_iqr_upper_tukey, is_volume_surge_tukey "
+            "FROM rps_stock_daily WHERE trade_date = ?",
             [target],
         ).fetchall()
     }
 
     q1, q3 = np.percentile(vals_surge, [25, 75])
     expected_upper = q3 + 1.5 * (q3 - q1)
+    s_surge = np.sort(vals_surge)
+    tq1, tq3 = float(np.median(s_surge[:10])), float(np.median(s_surge[10:]))
+    expected_tukey = tq3 + 1.5 * (tq3 - tq1)
     assert rows["000001"][0] == pytest.approx(expected_upper)
     assert rows["000001"][1] == 1
+    assert rows["000001"][2] == pytest.approx(expected_tukey)
+    assert rows["000001"][3] == 1
 
     assert rows["000002"][0] == pytest.approx(50.0)
     assert rows["000002"][1] == 0
+    assert rows["000002"][2] == pytest.approx(50.0)
+    assert rows["000002"][3] == 0
 
     assert rows["000003"][0] == pytest.approx(29.5)
     assert rows["000003"][1] == 0
+    assert rows["000003"][2] == pytest.approx(30.5)
+    assert rows["000003"][3] == 0
 
     assert rows["000004"][0] is None
     assert rows["000004"][1] == 0
+    assert rows["000004"][2] is None
+    assert rows["000004"][3] == 0
+
+    # Linear triggers (30.0 > 29.5) while Tukey does not (30.0 < 30.5)
+    assert rows["000005"][0] == pytest.approx(29.5)
+    assert rows["000005"][1] == 1
+    assert rows["000005"][2] == pytest.approx(30.5)
+    assert rows["000005"][3] == 0
 
 
 def test_volume_surge_requires_20_active_bars_and_skips_zero_amount(con):
@@ -438,13 +465,13 @@ def test_volume_surge_requires_20_active_bars_and_skips_zero_amount(con):
         [day19],
     )
     calc_stock_rps(con, day19)
-    upper19, surge19 = con.execute(
-        "SELECT amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
-        "WHERE trade_date = ? AND symbol = '000001'",
+    upper19, surge19, tupper19, tsurge19 = con.execute(
+        "SELECT amt_iqr_upper, is_volume_surge, amt_iqr_upper_tukey, is_volume_surge_tukey "
+        "FROM rps_stock_daily WHERE trade_date = ? AND symbol = '000001'",
         [day19],
     ).fetchone()
-    assert upper19 is None
-    assert surge19 == 0
+    assert upper19 is None and surge19 == 0
+    assert tupper19 is None and tsurge19 == 0
 
     # On day20, mark one earlier day as suspended (amount=0) -> still only 19 active bars
     con.execute(
@@ -455,13 +482,13 @@ def test_volume_surge_requires_20_active_bars_and_skips_zero_amount(con):
         [day20],
     )
     calc_stock_rps(con, day20)
-    upper20, surge20 = con.execute(
-        "SELECT amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
-        "WHERE trade_date = ? AND symbol = '000001'",
+    upper20, surge20, tupper20, tsurge20 = con.execute(
+        "SELECT amt_iqr_upper, is_volume_surge, amt_iqr_upper_tukey, is_volume_surge_tukey "
+        "FROM rps_stock_daily WHERE trade_date = ? AND symbol = '000001'",
         [day20],
     ).fetchone()
-    assert upper20 is None
-    assert surge20 == 0
+    assert upper20 is None and surge20 == 0
+    assert tupper20 is None and tsurge20 == 0
 
     # On day21 (2023-01-23), now 20 active bars exist (skipping 2023-01-05) -> surge triggers
     day21 = "2023-01-23"
@@ -470,17 +497,17 @@ def test_volume_surge_requires_20_active_bars_and_skips_zero_amount(con):
         [day21],
     )
     calc_stock_rps(con, day21)
-    upper21, surge21 = con.execute(
-        "SELECT amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
-        "WHERE trade_date = ? AND symbol = '000001'",
+    upper21, surge21, tupper21, tsurge21 = con.execute(
+        "SELECT amt_iqr_upper, is_volume_surge, amt_iqr_upper_tukey, is_volume_surge_tukey "
+        "FROM rps_stock_daily WHERE trade_date = ? AND symbol = '000001'",
         [day21],
     ).fetchone()
-    assert upper21 is not None
-    assert surge21 == 1
+    assert upper21 is not None and surge21 == 1
+    assert tupper21 is not None and tsurge21 == 1
 
 
 def test_volume_surge_single_equals_history(con):
-    """Single-date volume surge must match the same date from a history run."""
+    """Single-date volume surge (linear & Tukey) must match history run."""
     target = "2023-06-01"
     con.execute(
         "UPDATE raw_kline_daily SET amount = 1e12 WHERE symbol = '000001' AND date = ?",
@@ -488,24 +515,26 @@ def test_volume_surge_single_equals_history(con):
     )
     calc_stock_rps(con, target)
     single = con.execute(
-        "SELECT symbol, amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
-        "WHERE trade_date = ? ORDER BY symbol",
+        "SELECT symbol, amt_iqr_upper, is_volume_surge, "
+        "       amt_iqr_upper_tukey, is_volume_surge_tukey "
+        "FROM rps_stock_daily WHERE trade_date = ? ORDER BY symbol",
         [target],
     ).fetchall()
 
     calc_stock_rps_history(con, "2023-05-01", "2023-06-10")
     hist = con.execute(
-        "SELECT symbol, amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
-        "WHERE trade_date = ? ORDER BY symbol",
+        "SELECT symbol, amt_iqr_upper, is_volume_surge, "
+        "       amt_iqr_upper_tukey, is_volume_surge_tukey "
+        "FROM rps_stock_daily WHERE trade_date = ? ORDER BY symbol",
         [target],
     ).fetchall()
     assert single == hist
 
 
 def test_init_tables_migrates_legacy_rps_stock_daily(con):
-    """init_tables adds amt_iqr_upper and is_volume_surge to legacy rps_stock_daily."""
-    con.execute("ALTER TABLE rps_stock_daily DROP COLUMN amt_iqr_upper")
-    con.execute("ALTER TABLE rps_stock_daily DROP COLUMN is_volume_surge")
+    """init_tables adds linear and Tukey volume surge columns to legacy rps_stock_daily."""
+    for col in ("amt_iqr_upper", "is_volume_surge", "amt_iqr_upper_tukey", "is_volume_surge_tukey"):
+        con.execute(f"ALTER TABLE rps_stock_daily DROP COLUMN {col}")
     init_tables(con)
     cols = {
         r[0]
@@ -513,6 +542,8 @@ def test_init_tables_migrates_legacy_rps_stock_daily(con):
             "SELECT column_name FROM information_schema.columns WHERE table_name = 'rps_stock_daily'"
         ).fetchall()
     }
-    assert {"amt_iqr_upper", "is_volume_surge"}.issubset(cols)
+    assert {
+        "amt_iqr_upper", "is_volume_surge", "amt_iqr_upper_tukey", "is_volume_surge_tukey"
+    }.issubset(cols)
     assert calc_stock_rps(con, "2023-06-01") > 0
 

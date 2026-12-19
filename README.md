@@ -86,7 +86,7 @@ python -m cli.run_daily --db /path/to/your.duckdb --only-active
 | 表 | 说明 |
 |----|------|
 | `stock_pool` | 合格股票池（每次运行重建） |
-| `rps_stock_daily` | 个股每日 RPS（5/10/20/50/120/250 周期），含近高比、宽度标志位及 20 日 IQR 放量指标（`amt_iqr_upper` / `is_volume_surge`） |
+| `rps_stock_daily` | 个股每日 RPS（5/10/20/50/120/250 周期），含近高比、宽度标志位及 20 日 IQR 放量指标（线性 R-7：`amt_iqr_upper` / `is_volume_surge`；Tukey 二分法：`amt_iqr_upper_tukey` / `is_volume_surge_tukey`） |
 | `rps_block_daily` | 板块每日 RPS（5/10/15/20/50 周期） |
 | `block_breadth_daily` | 板块市场宽度（NH-NL、High-Low Index、MA20 宽度） |
 | `market_trin_daily` | 全市场 TRIN / 阿姆斯指标（全A/沪/深/北，含成交额口径、MA10、Open-10） |
@@ -128,7 +128,7 @@ streamlit run ui/streamlit_app.py -- --db /path/to/your.duckdb
 ```
 
 模块：三线红榜单、自选筛选、市场宽度、资金主力区（成交额分布 + 在榜榜单 + K线弹窗）、
-放量异动（20日 IQR 放量个股 + 行业聚集 + 60日走势 + K线弹窗）、
+放量异动（支持 Tukey 二分法 / 线性插值 R-7 切换与倍数对照 + 行业聚集 + 60日走势 + K线弹窗）、
 数据管理（tdx2db 初始化/更新、本项目初始化历史/每日更新）。
 
 ## 参数配置（`config/thresholds.yaml`）

@@ -1579,6 +1579,8 @@ _VOL_SURGE_COL_CFG = {
     "成交额亿":    st.column_config.NumberColumn("成交额(亿)", format="%.2f"),
     "IQR上界亿":   st.column_config.NumberColumn("IQR上界(亿)", format="%.2f"),
     "放量倍数":    st.column_config.NumberColumn("放量倍数", format="%.2fx"),
+    "Tukey倍数":   st.column_config.NumberColumn("Tukey倍数", format="%.2fx"),
+    "线性倍数":    st.column_config.NumberColumn("线性倍数", format="%.2fx"),
     "三线红":      st.column_config.CheckboxColumn("三线红"),
     "主力区":      st.column_config.CheckboxColumn("主力区"),
 }
@@ -1593,16 +1595,27 @@ _VOL_IND_COL_CFG = {
     "平均涨跌幅":  st.column_config.NumberColumn("平均涨跌幅", format="%.2f%%"),
 }
 
+_VOL_SURGE_METHODS = {
+    "tukey":  ("Tukey 二分法", "amt_iqr_upper_tukey", "is_volume_surge_tukey"),
+    "linear": ("线性插值 (R-7)", "amt_iqr_upper", "is_volume_surge"),
+}
+
+
+def _vol_surge_cols(method: str) -> tuple[str, str]:
+    _, upper_col, flag_col = _VOL_SURGE_METHODS.get(method, _VOL_SURGE_METHODS["linear"])
+    return upper_col, flag_col
+
 
 @st.cache_data(ttl=60)
-def load_volume_surge_dates(_con_id: int, db_path: str) -> list[str]:
-    """返回已计算 is_volume_surge 的最近 120 个交易日（降序）。"""
+def load_volume_surge_dates(_con_id: int, db_path: str, method: str = "linear") -> list[str]:
+    """返回已计算对应放量标志位的最近 120 个交易日（降序）。"""
     con = get_con(db_path)
+    _, flag_col = _vol_surge_cols(method)
     try:
-        rows = con.execute("""
+        rows = con.execute(f"""
             SELECT DISTINCT trade_date
             FROM rps_stock_daily
-            WHERE is_volume_surge IS NOT NULL
+            WHERE {flag_col} IS NOT NULL
             ORDER BY trade_date DESC
             LIMIT 120
         """).fetchall()
@@ -1613,16 +1626,17 @@ def load_volume_surge_dates(_con_id: int, db_path: str) -> list[str]:
 
 @st.cache_data(ttl=60)
 def load_volume_surge_summary(
-    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True
+    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True, method: str = "linear"
 ) -> dict[str, int]:
     """当日有效股票总数（用于计算全市场放量占比）。"""
     con = get_con(db_path)
+    upper_col, _ = _vol_surge_cols(method)
     st_filter = "AND name NOT LIKE '%ST%' AND name NOT LIKE '%退%'" if exclude_st else ""
     try:
         row = con.execute(f"""
             SELECT
                 COUNT(*) AS total_cnt,
-                COUNT(*) FILTER (WHERE amt_iqr_upper IS NOT NULL) AS eligible_cnt
+                COUNT(*) FILTER (WHERE {upper_col} IS NOT NULL) AS eligible_cnt
             FROM rps_stock_daily
             WHERE trade_date = $1
               {st_filter}
@@ -1637,19 +1651,41 @@ def load_volume_surge_summary(
 
 @st.cache_data(ttl=60)
 def load_volume_surge_stocks(
-    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True
+    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True, method: str = "linear"
 ) -> pd.DataFrame:
-    """加载某日全部放量个股，并关联三线红(strict)与资金主力区(fixed)。"""
+    """加载某日全部放量个股，并关联三线红(strict)、资金主力区(fixed)与另一种口径的对照倍数。"""
     con = get_con(db_path)
+    upper_col, flag_col = _vol_surge_cols(method)
+    other_upper, other_alias = (
+        ("amt_iqr_upper", "线性倍数") if method == "tukey" else ("amt_iqr_upper_tukey", "Tukey倍数")
+    )
     st_filter = "AND r.name NOT LIKE '%ST%' AND r.name NOT LIKE '%退%'" if exclude_st else ""
+
+    # 兼容尚未迁移 Tukey 列的老库
+    try:
+        cols = {
+            r[0]
+            for r in con.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'rps_stock_daily'"
+            ).fetchall()
+        }
+    except Exception:
+        cols = set()
+    other_select = (
+        f"ROUND(r.amount / NULLIF(r.{other_upper}, 0), 2) AS {other_alias},"
+        if other_upper in cols
+        else ""
+    )
+
     try:
         return con.execute(f"""
             SELECT
                 r.symbol                                                AS 代码,
                 r.name                                                  AS 名称,
                 ROUND(r.amount / 1e8, 2)                                AS 成交额亿,
-                ROUND(r.amt_iqr_upper / 1e8, 2)                         AS IQR上界亿,
-                ROUND(r.amount / NULLIF(r.amt_iqr_upper, 0), 2)         AS 放量倍数,
+                ROUND(r.{upper_col} / 1e8, 2)                           AS IQR上界亿,
+                ROUND(r.amount / NULLIF(r.{upper_col}, 0), 2)           AS 放量倍数,
+                {other_select}
                 ROUND(r.change_pct, 2)                                  AS 涨跌幅,
                 ROUND(r.turnover, 2)                                    AS 换手率,
                 ROUND(r.close_bfq, 2)                                   AS 现价,
@@ -1669,7 +1705,7 @@ def load_volume_surge_stocks(
                   AND ap.trade_date = r.trade_date
                   AND ap.zone = 'fixed'
             WHERE r.trade_date = $1
-              AND r.is_volume_surge = 1
+              AND r.{flag_col} = 1
               {st_filter}
             ORDER BY 放量倍数 DESC NULLS LAST, r.amount DESC
         """, [trade_date]).df()
@@ -1679,30 +1715,31 @@ def load_volume_surge_stocks(
 
 @st.cache_data(ttl=60)
 def load_volume_surge_industry(
-    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True
+    _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True, method: str = "linear"
 ) -> pd.DataFrame:
     """按通达信二级行业汇总当日放量聚集度。"""
     con = get_con(db_path)
+    upper_col, flag_col = _vol_surge_cols(method)
     st_filter = "AND r.name NOT LIKE '%ST%' AND r.name NOT LIKE '%退%'" if exclude_st else ""
     try:
         return con.execute(f"""
             SELECT
                 i.block_name                                                         AS 行业,
-                COUNT(*) FILTER (WHERE r.is_volume_surge = 1)                        AS 放量家数,
+                COUNT(*) FILTER (WHERE r.{flag_col} = 1)                             AS 放量家数,
                 COUNT(*)                                                             AS 行业成员数,
                 ROUND(
-                    COUNT(*) FILTER (WHERE r.is_volume_surge = 1) * 100.0
+                    COUNT(*) FILTER (WHERE r.{flag_col} = 1) * 100.0
                     / NULLIF(COUNT(*), 0),
                     1
                 )                                                                    AS 放量占比,
-                COUNT(*) FILTER (WHERE r.is_volume_surge = 1 AND r.change_pct > 0)   AS 放量上涨,
+                COUNT(*) FILTER (WHERE r.{flag_col} = 1 AND r.change_pct > 0)        AS 放量上涨,
                 ROUND(
-                    AVG(r.amount / NULLIF(r.amt_iqr_upper, 0))
-                    FILTER (WHERE r.is_volume_surge = 1),
+                    AVG(r.amount / NULLIF(r.{upper_col}, 0))
+                    FILTER (WHERE r.{flag_col} = 1),
                     2
                 )                                                                    AS 平均放量倍数,
                 ROUND(
-                    AVG(r.change_pct) FILTER (WHERE r.is_volume_surge = 1),
+                    AVG(r.change_pct) FILTER (WHERE r.{flag_col} = 1),
                     2
                 )                                                                    AS 平均涨跌幅
             FROM rps_stock_daily r
@@ -1712,7 +1749,7 @@ def load_volume_surge_industry(
               AND {_L2_FILTER}
               {st_filter}
             GROUP BY i.block_name
-            HAVING COUNT(*) FILTER (WHERE r.is_volume_surge = 1) > 0
+            HAVING COUNT(*) FILTER (WHERE r.{flag_col} = 1) > 0
             ORDER BY 放量家数 DESC, 放量占比 DESC
         """, [trade_date]).df()
     except Exception:
@@ -1721,28 +1758,30 @@ def load_volume_surge_industry(
 
 @st.cache_data(ttl=60)
 def load_volume_surge_trend(
-    _con_id: int, db_path: str, end_date: str, n_days: int = 60, exclude_st: bool = True
+    _con_id: int, db_path: str, end_date: str, n_days: int = 60,
+    exclude_st: bool = True, method: str = "linear"
 ) -> pd.DataFrame:
     """近 N 个交易日全市场放量家数与占比走势。"""
     con = get_con(db_path)
+    _, flag_col = _vol_surge_cols(method)
     st_filter = "AND name NOT LIKE '%ST%' AND name NOT LIKE '%退%'" if exclude_st else ""
     try:
         df = con.execute(f"""
             SELECT
                 trade_date,
                 COUNT(*)                                                             AS total_cnt,
-                COUNT(*) FILTER (WHERE is_volume_surge = 1)                          AS surge_cnt,
-                COUNT(*) FILTER (WHERE is_volume_surge = 1 AND change_pct > 0)       AS surge_up,
-                COUNT(*) FILTER (WHERE is_volume_surge = 1
+                COUNT(*) FILTER (WHERE {flag_col} = 1)                               AS surge_cnt,
+                COUNT(*) FILTER (WHERE {flag_col} = 1 AND change_pct > 0)            AS surge_up,
+                COUNT(*) FILTER (WHERE {flag_col} = 1
                                    AND COALESCE(change_pct, 0) <= 0)                 AS surge_down,
                 ROUND(
-                    COUNT(*) FILTER (WHERE is_volume_surge = 1) * 100.0
+                    COUNT(*) FILTER (WHERE {flag_col} = 1) * 100.0
                     / NULLIF(COUNT(*), 0),
                     2
                 )                                                                    AS surge_pct
             FROM rps_stock_daily
             WHERE trade_date <= $1
-              AND is_volume_surge IS NOT NULL
+              AND {flag_col} IS NOT NULL
               {st_filter}
             GROUP BY trade_date
             ORDER BY trade_date DESC
@@ -1757,10 +1796,22 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
-    dates = load_volume_surge_dates(con_id, db_path)
+    # ── 分位数口径与过滤选项（放在判空前，便于在老库上切换回线性口径）──
+    opt1, opt2 = st.columns([2.5, 1.5])
+    method = opt1.radio(
+        "分位数口径",
+        list(_VOL_SURGE_METHODS.keys()),
+        format_func=lambda k: _VOL_SURGE_METHODS[k][0],
+        horizontal=True,
+        key="vs_method",
+    )
+    exclude_st = opt2.checkbox("排除 ST / 退市整理股", value=True, key="vs_excl_st")
+
+    dates = load_volume_surge_dates(con_id, db_path, method=method)
     if not dates:
+        method_label = _VOL_SURGE_METHODS[method][0]
         st.warning(
-            "rps_stock_daily 暂无放量指标数据（`is_volume_surge` 为空或列未初始化）。"
+            f"rps_stock_daily 暂无「{method_label}」放量指标数据。"
             "请先到 ⚙️ 数据管理 执行日常刷新或初始化历史。"
         )
         return
@@ -1791,12 +1842,23 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
         st.session_state["vs_last_date"] = selected_date
         st.session_state.pop("vs_shown_sym", None)
 
-    st.caption("口径：个股最近 20 根有成交日线（含当日）中，当日成交额严格高于 Q3 + 1.5 × IQR（样本不足 20 根不计）。")
+    if method == "tukey":
+        st.caption(
+            "口径（Tukey 二分法）：近 20 根有成交日线（含当日）排序后平分前 10 / 后 10 各自取中位数作 Q1 / Q3，"
+            "当日成交额 > Q3 + 1.5 × IQR（样本不足 20 根不计）。"
+        )
+    else:
+        st.caption(
+            "口径（线性插值 R-7）：近 20 根有成交日线（含当日）按 QUANTILE_CONT(0.25/0.75) 算 Q1 / Q3，"
+            "当日成交额 > Q3 + 1.5 × IQR（样本不足 20 根不计）。"
+        )
 
-    exclude_st = st.checkbox("排除 ST / 退市整理股", value=True, key="vs_excl_st")
-
-    raw_df = load_volume_surge_stocks(con_id, db_path, selected_date, exclude_st=exclude_st)
-    summary = load_volume_surge_summary(con_id, db_path, selected_date, exclude_st=exclude_st)
+    raw_df = load_volume_surge_stocks(
+        con_id, db_path, selected_date, exclude_st=exclude_st, method=method
+    )
+    summary = load_volume_surge_summary(
+        con_id, db_path, selected_date, exclude_st=exclude_st, method=method
+    )
     industry_df = load_industry(con_id, db_path)
     df = _attach_industry(raw_df, industry_df) if not raw_df.empty else raw_df
 
@@ -1895,7 +1957,7 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
                 c_dl.download_button(
                     label="下载 CSV",
                     data=csv,
-                    file_name=f"volume_surge_{selected_date}.csv",
+                    file_name=f"volume_surge_{method}_{selected_date}.csv",
                     mime="text/csv",
                     use_container_width=True,
                 )
@@ -1908,7 +1970,9 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
 
     # ── Tab 2: 行业聚集（通达信二级行业）───────────────────────────────
     with tab_ind:
-        ind_agg = load_volume_surge_industry(con_id, db_path, selected_date, exclude_st=exclude_st)
+        ind_agg = load_volume_surge_industry(
+            con_id, db_path, selected_date, exclude_st=exclude_st, method=method
+        )
         if ind_agg.empty:
             st.info(f"{selected_date} 暂无行业放量聚集数据")
         else:
@@ -1959,7 +2023,7 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
     # ── Tab 3: 近 60 日放量家数与占比走势 ───────────────────────────────
     with tab_trend:
         trend = load_volume_surge_trend(
-            con_id, db_path, selected_date, n_days=60, exclude_st=exclude_st
+            con_id, db_path, selected_date, n_days=60, exclude_st=exclude_st, method=method
         )
         if trend.empty:
             st.info("暂无历史放量走势数据（请先执行历史回填）")

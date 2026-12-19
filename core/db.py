@@ -17,6 +17,8 @@ def get_connection(db_path: str) -> duckdb.DuckDBPyConnection:
 _MIGRATIONS = (
     "ALTER TABLE rps_stock_daily ADD COLUMN IF NOT EXISTS amt_iqr_upper DOUBLE",
     "ALTER TABLE rps_stock_daily ADD COLUMN IF NOT EXISTS is_volume_surge INTEGER",
+    "ALTER TABLE rps_stock_daily ADD COLUMN IF NOT EXISTS amt_iqr_upper_tukey DOUBLE",
+    "ALTER TABLE rps_stock_daily ADD COLUMN IF NOT EXISTS is_volume_surge_tukey INTEGER",
 )
 
 
