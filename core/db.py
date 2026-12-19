@@ -14,11 +14,19 @@ def get_connection(db_path: str) -> duckdb.DuckDBPyConnection:
     return con
 
 
+_MIGRATIONS = (
+    "ALTER TABLE rps_stock_daily ADD COLUMN IF NOT EXISTS amt_iqr_upper DOUBLE",
+    "ALTER TABLE rps_stock_daily ADD COLUMN IF NOT EXISTS is_volume_surge INTEGER",
+)
+
+
 def init_tables(con: duckdb.DuckDBPyConnection) -> None:
     for stmt in _SQL_CREATE.split(";"):
         stmt = stmt.strip()
         if stmt:
             con.execute(stmt)
+    for stmt in _MIGRATIONS:
+        con.execute(stmt)
 
 
 def refresh_stock_pool(con: duckdb.DuckDBPyConnection) -> int:

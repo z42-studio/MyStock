@@ -91,6 +91,12 @@ high_qfq / NULLIF(hhv150_qfq, 0) AS h_div_hhv150
 ```
 `hhv150_qfq = MAX(high) OVER (ROWS BETWEEN 149 PRECEDING AND CURRENT ROW)`
 
+### 放量指标（amt_iqr_upper / is_volume_surge）
+- 基于 `raw_kline_daily.amount > 0`（排除停牌/无成交日），按个股取含当日在内最近 20 根有成交日线（`ROWS BETWEEN 19 PRECEDING AND CURRENT ROW`）
+- 用 `QUANTILE_CONT(amount, 0.25/0.75)` 计算 Q1、Q3，`amt_iqr_upper = Q3 + 1.5 × (Q3 - Q1)`
+- 满 20 根有成交日线且当日 `amount > amt_iqr_upper` 时 `is_volume_surge = 1`，否则 `0`（样本不足 20 根或当日停牌时 `amt_iqr_upper = NULL`、`is_volume_surge = 0`）
+- 窗口长度与 IQR 倍数可在 `config/thresholds.yaml` 的 `volume_surge` 下配置
+
 ## 三线红计算要点
 
 ### gap-and-islands 模式（整个区间一条 SQL）

@@ -16,3 +16,7 @@ block_rps:
   max_member_count: 100   # 成员超过此数的板块视为过宽泛，排除出 RPS 排名
 active_pool:
   fixed_amt_yi: 20        # 资金主力区固定门槛（亿）：日成交额 >= 此值即在榜
+volume_surge:
+  window: 20              # 放量统计窗口（含当日，有成交日线根数）
+  iqr_multiplier: 1.5     # 放量门槛：成交额 > Q3 + k × IQR
+

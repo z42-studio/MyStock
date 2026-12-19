@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS rps_stock_daily (
     h_div_hhv150 DOUBLE, h_div_hhv250 DOUBLE,
     close_bfq DOUBLE, floatmv DOUBLE, totalmv DOUBLE, turnover DOUBLE, amount DOUBLE, change_pct DOUBLE,
     is_new_high_60 INTEGER, is_new_low_60 INTEGER, is_above_ma20 INTEGER,  -- 个股宽度标志位
+    amt_iqr_upper DOUBLE, is_volume_surge INTEGER,                         -- 放量指标（近20根有成交日线含当日，成交额 > Q3 + 1.5*IQR）
     PRIMARY KEY (trade_date, symbol)
 );
 

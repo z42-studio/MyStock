@@ -86,7 +86,7 @@ python -m cli.run_daily --db /path/to/your.duckdb --only-active
 | 表 | 说明 |
 |----|------|
 | `stock_pool` | 合格股票池（每次运行重建） |
-| `rps_stock_daily` | 个股每日 RPS（5/10/20/50/120/250 周期），各周期独立排名 |
+| `rps_stock_daily` | 个股每日 RPS（5/10/20/50/120/250 周期），含近高比、宽度标志位及 20 日 IQR 放量指标（`amt_iqr_upper` / `is_volume_surge`） |
 | `rps_block_daily` | 板块每日 RPS（5/10/15/20/50 周期） |
 | `block_breadth_daily` | 板块市场宽度（NH-NL、High-Low Index、MA20 宽度） |
 | `market_trin_daily` | 全市场 TRIN / 阿姆斯指标（全A/沪/深/北，含成交额口径、MA10、Open-10） |
@@ -151,6 +151,9 @@ block_rps:
   max_member_count: 100   # 成员超过此数的板块排除出 RPS 排名
 active_pool:
   fixed_amt_yi: 20        # 资金主力区固定门槛（亿）
+volume_surge:
+  window: 20              # 放量统计窗口（含当日，有成交日线根数）
+  iqr_multiplier: 1.5     # 放量门槛：成交额 > Q3 + k × IQR
 ```
 
 ## 注意事项

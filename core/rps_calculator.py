@@ -280,8 +280,37 @@ ranked AS (
     FROM returns r
     WHERE r.pct_5d IS NOT NULL
       AND {date_filter}
+),
+amt_iqr AS (
+    -- 最近 N 根有成交日线（含当日）的成交额分位数，停牌/无成交(amount<=0)不计入窗口
+    SELECT
+        k.symbol,
+        k.date,
+        CAST(k.amount AS DOUBLE)                                              AS amt,
+        COUNT(*) OVER w_amt                                                   AS cnt_w,
+        QUANTILE_CONT(CAST(k.amount AS DOUBLE), 0.25) OVER w_amt              AS amt_q1,
+        QUANTILE_CONT(CAST(k.amount AS DOUBLE), 0.75) OVER w_amt              AS amt_q3
+    FROM raw_kline_daily k
+    JOIN stock_pool sp ON sp.symbol = k.symbol
+    WHERE k.amount > 0
+      AND {amt_upper_bound}
+    WINDOW w_amt AS (
+        PARTITION BY k.symbol ORDER BY k.date
+        ROWS BETWEEN {amt_preceding} PRECEDING AND CURRENT ROW
+    )
+    QUALIFY {amt_date_filter}
 )
-INSERT INTO rps_stock_daily
+INSERT INTO rps_stock_daily (
+    trade_date, symbol, name,
+    rps5, rps10, rps20, rps50, rps120, rps250,
+    pct_5d, pct_10d, pct_20d, pct_50d, pct_120d, pct_250d,
+    close_qfq,
+    hhv60_qfq, hhv150_qfq, hhv250_qfq,
+    h_div_hhv150, h_div_hhv250,
+    close_bfq, floatmv, totalmv, turnover, amount, change_pct,
+    is_new_high_60, is_new_low_60, is_above_ma20,
+    amt_iqr_upper, is_volume_surge
+)
 SELECT
     r.date    AS trade_date,
     r.symbol,
@@ -296,16 +325,47 @@ SELECT
     b.floatmv, b.totalmv, b.turnover, b.amount, b.change_pct,
     CASE WHEN r.high_qfq  >= r.hhv60_qfq  THEN 1 ELSE 0 END AS is_new_high_60,
     CASE WHEN r.low_qfq   <= r.llv60_qfq  THEN 1 ELSE 0 END AS is_new_low_60,
-    CASE WHEN r.close_qfq >= r.ma20_qfq   THEN 1 ELSE 0 END AS is_above_ma20
+    CASE WHEN r.close_qfq >= r.ma20_qfq   THEN 1 ELSE 0 END AS is_above_ma20,
+    CASE WHEN a.cnt_w = {amt_window}
+         THEN a.amt_q3 + $vol_surge_k * (a.amt_q3 - a.amt_q1)
+         END                                                  AS amt_iqr_upper,
+    CASE WHEN a.cnt_w = {amt_window}
+          AND a.amt > a.amt_q3 + $vol_surge_k * (a.amt_q3 - a.amt_q1)
+         THEN 1 ELSE 0 END                                    AS is_volume_surge
 FROM ranked r
 JOIN stock_pool sp ON sp.symbol = r.symbol
 LEFT JOIN v_stock_bfq b ON b.symbol = r.symbol AND b.date = r.date
+LEFT JOIN amt_iqr     a ON a.symbol = r.symbol AND a.date = r.date
 """
 
-_SQL_STOCK_RPS_SINGLE = _STOCK_RPS_CTE.format(date_filter="r.date = $target_date")
-_SQL_STOCK_RPS_HISTORY = _STOCK_RPS_CTE.format(date_filter="r.date BETWEEN $start_date AND $end_date")
-
 _DEFAULT_MAX_MEMBER = 100
+_DEFAULT_VOL_SURGE_WINDOW = 20
+_DEFAULT_VOL_SURGE_K = 1.5
+
+
+def _build_stock_rps_sql(
+    *,
+    single_date: bool,
+    vol_surge_window: int = _DEFAULT_VOL_SURGE_WINDOW,
+) -> str:
+    win = int(vol_surge_window)
+    if win < 2:
+        raise ValueError(f"vol_surge_window must be >= 2, got {vol_surge_window}")
+    if single_date:
+        date_filter = "r.date = $target_date"
+        amt_upper_bound = "k.date <= $target_date"
+        amt_date_filter = "k.date = $target_date"
+    else:
+        date_filter = "r.date BETWEEN $start_date AND $end_date"
+        amt_upper_bound = "k.date <= $end_date"
+        amt_date_filter = "k.date BETWEEN $start_date AND $end_date"
+    return _STOCK_RPS_CTE.format(
+        date_filter=date_filter,
+        amt_upper_bound=amt_upper_bound,
+        amt_date_filter=amt_date_filter,
+        amt_preceding=win - 1,
+        amt_window=win,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -338,9 +398,15 @@ def calc_block_daily_pct_history(
     return row[0] if row else 0
 
 
-def calc_stock_rps(con: duckdb.DuckDBPyConnection, target_date: str) -> int:
+def calc_stock_rps(
+    con: duckdb.DuckDBPyConnection,
+    target_date: str,
+    vol_surge_window: int = _DEFAULT_VOL_SURGE_WINDOW,
+    vol_surge_k: float = _DEFAULT_VOL_SURGE_K,
+) -> int:
     con.execute("DELETE FROM rps_stock_daily WHERE trade_date = $1", [target_date])
-    con.execute(_SQL_STOCK_RPS_SINGLE, {"target_date": target_date})
+    sql = _build_stock_rps_sql(single_date=True, vol_surge_window=vol_surge_window)
+    con.execute(sql, {"target_date": target_date, "vol_surge_k": float(vol_surge_k)})
     row = con.execute(
         "SELECT COUNT(*) FROM rps_stock_daily WHERE trade_date = $1", [target_date]
     ).fetchone()
@@ -348,10 +414,19 @@ def calc_stock_rps(con: duckdb.DuckDBPyConnection, target_date: str) -> int:
 
 
 def calc_stock_rps_history(
-    con: duckdb.DuckDBPyConnection, start_date: str, end_date: str
+    con: duckdb.DuckDBPyConnection,
+    start_date: str,
+    end_date: str,
+    vol_surge_window: int = _DEFAULT_VOL_SURGE_WINDOW,
+    vol_surge_k: float = _DEFAULT_VOL_SURGE_K,
 ) -> int:
     con.execute("DELETE FROM rps_stock_daily WHERE trade_date BETWEEN $1 AND $2", [start_date, end_date])
-    con.execute(_SQL_STOCK_RPS_HISTORY, {"start_date": start_date, "end_date": end_date})
+    sql = _build_stock_rps_sql(single_date=False, vol_surge_window=vol_surge_window)
+    con.execute(sql, {
+        "start_date": start_date,
+        "end_date": end_date,
+        "vol_surge_k": float(vol_surge_k),
+    })
     row = con.execute(
         "SELECT COUNT(*) FROM rps_stock_daily WHERE trade_date BETWEEN $1 AND $2",
         [start_date, end_date],

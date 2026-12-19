@@ -75,6 +75,9 @@ def main(
     szh_cfg = cfg["sanxianhong"]
     max_member = cfg.get("block_rps", {}).get("max_member_count", 100)
     active_fixed = cfg.get("active_pool", {}).get("fixed_amt_yi", 20.0)
+    vol_surge_cfg = cfg.get("volume_surge", {})
+    vol_surge_window = int(vol_surge_cfg.get("window", 20))
+    vol_surge_k = float(vol_surge_cfg.get("iqr_multiplier", 1.5))
 
     con = get_connection(db)
 
@@ -122,7 +125,10 @@ def main(
         click.echo(f"  {n} rows")
 
         click.echo(f"[stock RPS] history {start_date} → {end_date}")
-        n = calc_stock_rps_history(con, start_date, end_date)
+        n = calc_stock_rps_history(
+            con, start_date, end_date,
+            vol_surge_window=vol_surge_window, vol_surge_k=vol_surge_k,
+        )
         click.echo(f"  {n} rows into rps_stock_daily")
 
         click.echo(f"[block RPS] history {start_date} → {end_date} (max_member={max_member})")
@@ -167,7 +173,10 @@ def main(
         click.echo(f"  {n} blocks")
 
         click.echo(f"[stock RPS] {target_date}")
-        n = calc_stock_rps(con, target_date)
+        n = calc_stock_rps(
+            con, target_date,
+            vol_surge_window=vol_surge_window, vol_surge_k=vol_surge_k,
+        )
         click.echo(f"  {n} rows")
 
         click.echo(f"[block RPS] {target_date} (max_member={max_member})")

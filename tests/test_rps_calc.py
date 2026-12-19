@@ -12,6 +12,7 @@ from core.db import init_tables, refresh_stock_pool
 from core.rps_calculator import (
     calc_block_daily_pct,
     calc_stock_rps,
+    calc_stock_rps_history,
     calc_block_rps,
     calc_market_trin,
     calc_market_trin_history,
@@ -358,3 +359,160 @@ def test_market_trin_single_equals_history(con):
         "SELECT * FROM market_trin_daily WHERE trade_date = ? ORDER BY market", [target]
     ).fetchall()
     assert single == hist
+
+
+def test_volume_surge_iqr_formula_and_boundaries(con):
+    """Recent 20 active bars (incl. today): amount > Q3 + 1.5 * IQR triggers surge."""
+    import numpy as np
+
+    # Window of 20 consecutive dates ending on 2023-06-01
+    dates = [
+        r[0] for r in con.execute(
+            "SELECT DISTINCT date FROM raw_kline_daily WHERE date <= '2023-06-01' "
+            "ORDER BY date DESC LIMIT 20"
+        ).fetchall()
+    ][::-1]
+    assert len(dates) == 20
+    target = str(dates[-1])
+
+    # 000001: amounts 1..19 then 100 -> Q1=5.75, Q3=15.25, upper=29.5 -> surge=1
+    vals_surge = [float(i) for i in range(1, 20)] + [100.0]
+    for dt, amt in zip(dates, vals_surge):
+        con.execute(
+            "UPDATE raw_kline_daily SET amount = ? WHERE symbol = '000001' AND date = ?",
+            [amt, dt],
+        )
+
+    # 000002: all 20 bars equal -> IQR=0, upper=50.0, amount==upper -> surge=0 (strict >)
+    for dt in dates:
+        con.execute(
+            "UPDATE raw_kline_daily SET amount = 50.0 WHERE symbol = '000002' AND date = ?",
+            [dt],
+        )
+
+    # 000003: day 20 equals Q3 + 1.5*IQR exactly (1..19 + 29.5 -> Q1=5.75, Q3=15.25, upper=29.5) -> surge=0
+    vals_exact = [float(i) for i in range(1, 20)] + [29.5]
+    for dt, amt in zip(dates, vals_exact):
+        con.execute(
+            "UPDATE raw_kline_daily SET amount = ? WHERE symbol = '000003' AND date = ?",
+            [amt, dt],
+        )
+
+    # 000004: suspended on target date (amount = 0) -> upper=None, surge=0
+    con.execute(
+        "UPDATE raw_kline_daily SET amount = 0 WHERE symbol = '000004' AND date = ?",
+        [dates[-1]],
+    )
+
+    calc_stock_rps(con, target)
+    rows = {
+        r[0]: (r[1], r[2])
+        for r in con.execute(
+            "SELECT symbol, amt_iqr_upper, is_volume_surge FROM rps_stock_daily WHERE trade_date = ?",
+            [target],
+        ).fetchall()
+    }
+
+    q1, q3 = np.percentile(vals_surge, [25, 75])
+    expected_upper = q3 + 1.5 * (q3 - q1)
+    assert rows["000001"][0] == pytest.approx(expected_upper)
+    assert rows["000001"][1] == 1
+
+    assert rows["000002"][0] == pytest.approx(50.0)
+    assert rows["000002"][1] == 0
+
+    assert rows["000003"][0] == pytest.approx(29.5)
+    assert rows["000003"][1] == 0
+
+    assert rows["000004"][0] is None
+    assert rows["000004"][1] == 0
+
+
+def test_volume_surge_requires_20_active_bars_and_skips_zero_amount(con):
+    """Fewer than 20 active bars -> NULL upper & 0; zero-amount days are skipped."""
+    # Day index 18 (19th trading day, start=2023-01-03 -> 2023-01-21): only 19 bars available
+    day19 = "2023-01-21"
+    day20 = "2023-01-22"
+    con.execute(
+        "UPDATE raw_kline_daily SET amount = 1e12 WHERE symbol = '000001' AND date = ?",
+        [day19],
+    )
+    calc_stock_rps(con, day19)
+    upper19, surge19 = con.execute(
+        "SELECT amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
+        "WHERE trade_date = ? AND symbol = '000001'",
+        [day19],
+    ).fetchone()
+    assert upper19 is None
+    assert surge19 == 0
+
+    # On day20, mark one earlier day as suspended (amount=0) -> still only 19 active bars
+    con.execute(
+        "UPDATE raw_kline_daily SET amount = 0 WHERE symbol = '000001' AND date = '2023-01-05'"
+    )
+    con.execute(
+        "UPDATE raw_kline_daily SET amount = 1e12 WHERE symbol = '000001' AND date = ?",
+        [day20],
+    )
+    calc_stock_rps(con, day20)
+    upper20, surge20 = con.execute(
+        "SELECT amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
+        "WHERE trade_date = ? AND symbol = '000001'",
+        [day20],
+    ).fetchone()
+    assert upper20 is None
+    assert surge20 == 0
+
+    # On day21 (2023-01-23), now 20 active bars exist (skipping 2023-01-05) -> surge triggers
+    day21 = "2023-01-23"
+    con.execute(
+        "UPDATE raw_kline_daily SET amount = 1e13 WHERE symbol = '000001' AND date = ?",
+        [day21],
+    )
+    calc_stock_rps(con, day21)
+    upper21, surge21 = con.execute(
+        "SELECT amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
+        "WHERE trade_date = ? AND symbol = '000001'",
+        [day21],
+    ).fetchone()
+    assert upper21 is not None
+    assert surge21 == 1
+
+
+def test_volume_surge_single_equals_history(con):
+    """Single-date volume surge must match the same date from a history run."""
+    target = "2023-06-01"
+    con.execute(
+        "UPDATE raw_kline_daily SET amount = 1e12 WHERE symbol = '000001' AND date = ?",
+        [target],
+    )
+    calc_stock_rps(con, target)
+    single = con.execute(
+        "SELECT symbol, amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
+        "WHERE trade_date = ? ORDER BY symbol",
+        [target],
+    ).fetchall()
+
+    calc_stock_rps_history(con, "2023-05-01", "2023-06-10")
+    hist = con.execute(
+        "SELECT symbol, amt_iqr_upper, is_volume_surge FROM rps_stock_daily "
+        "WHERE trade_date = ? ORDER BY symbol",
+        [target],
+    ).fetchall()
+    assert single == hist
+
+
+def test_init_tables_migrates_legacy_rps_stock_daily(con):
+    """init_tables adds amt_iqr_upper and is_volume_surge to legacy rps_stock_daily."""
+    con.execute("ALTER TABLE rps_stock_daily DROP COLUMN amt_iqr_upper")
+    con.execute("ALTER TABLE rps_stock_daily DROP COLUMN is_volume_surge")
+    init_tables(con)
+    cols = {
+        r[0]
+        for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'rps_stock_daily'"
+        ).fetchall()
+    }
+    assert {"amt_iqr_upper", "is_volume_surge"}.issubset(cols)
+    assert calc_stock_rps(con, "2023-06-01") > 0
+
