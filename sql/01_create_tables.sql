@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS rps_stock_daily (
     pct_5d DOUBLE, pct_10d DOUBLE, pct_20d DOUBLE, pct_50d DOUBLE, pct_120d DOUBLE, pct_250d DOUBLE,
     close_qfq DOUBLE,
     hhv60_qfq DOUBLE, hhv150_qfq DOUBLE, hhv250_qfq DOUBLE,
-    h_div_hhv150 DOUBLE, h_div_hhv250 DOUBLE,
+    h_div_hhv60 DOUBLE, h_div_hhv150 DOUBLE, h_div_hhv250 DOUBLE,
     close_bfq DOUBLE, floatmv DOUBLE, totalmv DOUBLE, turnover DOUBLE, amount DOUBLE, change_pct DOUBLE,
     is_new_high_60 INTEGER, is_new_low_60 INTEGER, is_above_ma20 INTEGER,  -- 个股宽度标志位
     amt_iqr_upper DOUBLE, is_volume_surge INTEGER,                         -- 放量指标（线性插值 R-7：近20根有成交日线含当日，成交额 > Q3 + 1.5*IQR）
@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS sanxianhong_daily (
     trade_date DATE NOT NULL,
     symbol VARCHAR NOT NULL,
     name VARCHAR,
+    rps5 DOUBLE, rps10 DOUBLE, rps20 DOUBLE,
     rps50 DOUBLE, rps120 DOUBLE, rps250 DOUBLE,  -- 改为 DOUBLE
     h_div_hhv150 DOUBLE,
     formula_version VARCHAR,

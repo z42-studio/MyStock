@@ -14,6 +14,13 @@ import duckdb
 # History bulk — single SQL pass for all dates in range
 # ---------------------------------------------------------------------------
 
+_HHV_COL_MAP = {
+    60:  "r.h_div_hhv60",
+    150: "r.h_div_hhv150",
+    250: "r.h_div_hhv250",
+}
+
+
 def _build_history_sql(version: str, cfg: dict, start_date: str, end_date: str) -> str:
     c = cfg[version]
 
@@ -26,6 +33,18 @@ def _build_history_sql(version: str, cfg: dict, start_date: str, end_date: str) 
             f"      AND r.h_div_hhv150 > {c['hhv_ratio_min']}"
         )
         hhv_col = "r.h_div_hhv150"
+    elif version == "short":
+        # Short-period: RPS5 / RPS10 / RPS20 all > threshold; near-high filter optional
+        hhv_col = _HHV_COL_MAP.get(int(c.get("hhv_period", 60)), "r.h_div_hhv60")
+        conds = [
+            f"r.rps5  > {c.get('rps5_min', 90)}",
+            f"r.rps10 > {c.get('rps10_min', 90)}",
+            f"r.rps20 > {c.get('rps20_min', 90)}",
+        ]
+        hhv_min = c.get("hhv_ratio_min")
+        if hhv_min is not None:
+            conds.append(f"{hhv_col} >= {hhv_min}")
+        qual_where = "\n      AND ".join(conds)
     else:
         # loose: any ONE of the three RPS periods >= rps_any_min; uses h_div_hhv250
         qual_where = (
@@ -46,6 +65,7 @@ WITH trading_days AS (
 qualified AS (
     SELECT
         r.trade_date, r.symbol, r.name,
+        r.rps5, r.rps10, r.rps20,
         r.rps50, r.rps120, r.rps250, {hhv_col} AS h_div_hhv150,
         r.close_bfq, r.floatmv, r.change_pct, r.turnover,
         t.td_idx
@@ -98,9 +118,17 @@ with_window AS (
         )                                                                      AS last_exit_date
     FROM with_streak s
 )
-INSERT OR REPLACE INTO sanxianhong_daily
+INSERT INTO sanxianhong_daily (
+    trade_date, symbol, name,
+    rps5, rps10, rps20,
+    rps50, rps120, rps250, h_div_hhv150,
+    formula_version,
+    join_date, consecutive_days, total_days_60d, enter_pool_count_60d, last_exit_date,
+    close_bfq, floatmv, change_pct, turnover
+)
 SELECT
     trade_date, symbol, name,
+    rps5, rps10, rps20,
     rps50, rps120, rps250, h_div_hhv150,
     '{version}'         AS formula_version,
     join_date,
@@ -126,10 +154,14 @@ def calc_sanxianhong_history(
         versions = ["strict"]
     total = 0
     for version in versions:
+        con.execute(
+            "DELETE FROM sanxianhong_daily WHERE trade_date BETWEEN $1 AND $2 AND formula_version = $3",
+            [start_date, end_date, version],
+        )
         con.execute(_build_history_sql(version, cfg, start_date, end_date))
         row = con.execute(
-            "SELECT COUNT(*) FROM sanxianhong_daily WHERE trade_date BETWEEN $1 AND $2",
-            [start_date, end_date],
+            "SELECT COUNT(*) FROM sanxianhong_daily WHERE trade_date BETWEEN $1 AND $2 AND formula_version = $3",
+            [start_date, end_date, version],
         ).fetchone()
         total += row[0] if row else 0
     return total

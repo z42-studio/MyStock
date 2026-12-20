@@ -9,6 +9,12 @@ sanxianhong:
     rps_any_min: 95
     hhv_period: 250
     hhv_ratio_min: 0.6
+  short:
+    rps5_min: 90
+    rps10_min: 90
+    rps20_min: 90
+    hhv_period: 60          # 近高比参考周期（60 / 150 / 250）
+    hhv_ratio_min: null     # 可选：填数值（如 0.85）则入榜过滤；null 则不限制，可在看板交互筛选
 block_rps:
   threshold: 90
   required_count: 3

@@ -532,18 +532,128 @@ def test_volume_surge_single_equals_history(con):
 
 
 def test_init_tables_migrates_legacy_rps_stock_daily(con):
-    """init_tables adds linear and Tukey volume surge columns to legacy rps_stock_daily."""
-    for col in ("amt_iqr_upper", "is_volume_surge", "amt_iqr_upper_tukey", "is_volume_surge_tukey"):
+    """init_tables adds new columns to legacy rps_stock_daily and sanxianhong_daily."""
+    for col in ("h_div_hhv60", "amt_iqr_upper", "is_volume_surge", "amt_iqr_upper_tukey", "is_volume_surge_tukey"):
         con.execute(f"ALTER TABLE rps_stock_daily DROP COLUMN {col}")
+    con.execute("DROP TABLE sanxianhong_daily")
+    con.execute("""
+        CREATE TABLE sanxianhong_daily (
+            trade_date DATE NOT NULL,
+            symbol VARCHAR NOT NULL,
+            name VARCHAR,
+            rps50 DOUBLE, rps120 DOUBLE, rps250 DOUBLE,
+            h_div_hhv150 DOUBLE,
+            formula_version VARCHAR,
+            join_date DATE, consecutive_days INTEGER, total_days_60d INTEGER,
+            enter_pool_count_60d INTEGER, last_exit_date DATE,
+            close_bfq DOUBLE, floatmv DOUBLE, change_pct DOUBLE, turnover DOUBLE,
+            PRIMARY KEY (trade_date, symbol, formula_version)
+        )
+    """)
     init_tables(con)
-    cols = {
+    rps_cols = {
         r[0]
         for r in con.execute(
             "SELECT column_name FROM information_schema.columns WHERE table_name = 'rps_stock_daily'"
         ).fetchall()
     }
+    szh_cols = {
+        r[0]
+        for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'sanxianhong_daily'"
+        ).fetchall()
+    }
     assert {
-        "amt_iqr_upper", "is_volume_surge", "amt_iqr_upper_tukey", "is_volume_surge_tukey"
-    }.issubset(cols)
+        "h_div_hhv60", "amt_iqr_upper", "is_volume_surge", "amt_iqr_upper_tukey", "is_volume_surge_tukey"
+    }.issubset(rps_cols)
+    assert {"rps5", "rps10", "rps20"}.issubset(szh_cols)
     assert calc_stock_rps(con, "2023-06-01") > 0
+    cfg = {"short": {"rps5_min": 90, "rps10_min": 90, "rps20_min": 90, "hhv_period": 60, "hhv_ratio_min": None}}
+    assert calc_sanxianhong(con, "2023-06-01", cfg, versions=["short"]) >= 0
+
+
+def test_sanxianhong_short_strict_gt_90_and_optional_hhv():
+    """Short version requires RPS5/10/20 all > 90; optional hhv_ratio_min filters cleanly."""
+    c = duckdb.connect(":memory:")
+    init_tables(c)
+    # Seed 1 day with 5 stocks testing boundaries & ST exclusion
+    c.executemany("""
+        INSERT INTO rps_stock_daily
+          (trade_date, symbol, name, rps5, rps10, rps20, rps50, rps120, rps250,
+           h_div_hhv60, h_div_hhv150, h_div_hhv250, close_bfq, floatmv, change_pct, turnover)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, [
+        ("2024-05-01", "S1", "合格高近高", 95.0, 92.0, 91.0, 50.0, 40.0, 30.0, 0.92, 0.88, 0.80, 10.0, 1e9, 3.0, 5.0),
+        ("2024-05-01", "S2", "合格低近高", 96.0, 93.0, 90.5, 50.0, 40.0, 30.0, 0.70, 0.65, 0.60, 10.0, 1e9, 3.0, 5.0),
+        ("2024-05-01", "S3", "边界等于90", 90.0, 95.0, 95.0, 50.0, 40.0, 30.0, 0.95, 0.90, 0.85, 10.0, 1e9, 3.0, 5.0),
+        ("2024-05-01", "S4", "*ST测试股",  99.0, 99.0, 99.0, 99.0, 99.0, 99.0, 0.99, 0.99, 0.99, 10.0, 1e9, 3.0, 5.0),
+        ("2024-05-01", "S5", "RPS20不达标", 95.0, 95.0, 89.9, 50.0, 40.0, 30.0, 0.95, 0.90, 0.85, 10.0, 1e9, 3.0, 5.0),
+    ])
+
+    cfg_no_hhv = {
+        "short": {"rps5_min": 90, "rps10_min": 90, "rps20_min": 90, "hhv_period": 60, "hhv_ratio_min": None}
+    }
+    n = calc_sanxianhong(c, "2024-05-01", cfg_no_hhv, versions=["short"])
+    assert n == 2
+    syms = {
+        r[0]: (r[1], r[2], r[3], r[4])
+        for r in c.execute(
+            "SELECT symbol, rps5, rps10, rps20, h_div_hhv150 FROM sanxianhong_daily "
+            "WHERE formula_version = 'short'"
+        ).fetchall()
+    }
+    assert set(syms) == {"S1", "S2"}
+    assert syms["S1"] == pytest.approx((95.0, 92.0, 91.0, 0.92))
+
+    # Re-run with optional hhv_ratio_min=0.85 -> stale row S2 must be removed cleanly
+    cfg_with_hhv = {
+        "short": {"rps5_min": 90, "rps10_min": 90, "rps20_min": 90, "hhv_period": 60, "hhv_ratio_min": 0.85}
+    }
+    n2 = calc_sanxianhong(c, "2024-05-01", cfg_with_hhv, versions=["short"])
+    assert n2 == 1
+    syms2 = [
+        r[0] for r in c.execute(
+            "SELECT symbol FROM sanxianhong_daily WHERE formula_version = 'short'"
+        ).fetchall()
+    ]
+    assert syms2 == ["S1"]
+
+
+def test_sanxianhong_short_daily_matches_history():
+    """Short version single-date compute must match bulk history streaks and 60d windows."""
+    import datetime
+
+    c = duckdb.connect(":memory:")
+    init_tables(c)
+    days = [(datetime.date(2024, 1, 1) + datetime.timedelta(days=i)).isoformat() for i in range(30)]
+    qual_idx = set(range(0, 4)) | set(range(8, 12))
+    rows = []
+    for i, d in enumerate(days):
+        v = 95.0 if i in qual_idx else 50.0
+        rows.append((d, "A", "短线A", v, v, v, 0.9, 10.0, 1e9, 2.0, 4.0))
+    c.executemany("""
+        INSERT INTO rps_stock_daily
+          (trade_date, symbol, name, rps5, rps10, rps20, h_div_hhv60,
+           close_bfq, floatmv, change_pct, turnover)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+    """, rows)
+
+    cfg = {"short": {"rps5_min": 90, "rps10_min": 90, "rps20_min": 90, "hhv_period": 60, "hhv_ratio_min": None}}
+    calc_sanxianhong_history(c, days[0], days[-1], cfg, versions=["short"])
+    hist = c.execute(
+        "SELECT trade_date::VARCHAR, symbol, consecutive_days, total_days_60d, "
+        "       enter_pool_count_60d, join_date::VARCHAR, last_exit_date::VARCHAR "
+        "FROM sanxianhong_daily WHERE formula_version = 'short' ORDER BY trade_date"
+    ).fetchall()
+    assert hist[-1] == (days[11], "A", 4, 8, 2, days[8], days[3])
+
+    c.execute("DELETE FROM sanxianhong_daily WHERE formula_version = 'short'")
+    for d in days:
+        calc_sanxianhong(c, d, cfg, versions=["short"])
+    daily = c.execute(
+        "SELECT trade_date::VARCHAR, symbol, consecutive_days, total_days_60d, "
+        "       enter_pool_count_60d, join_date::VARCHAR, last_exit_date::VARCHAR "
+        "FROM sanxianhong_daily WHERE formula_version = 'short' ORDER BY trade_date"
+    ).fetchall()
+    assert hist == daily
 

@@ -116,8 +116,9 @@ Pareto50% / 拐点仅用于对数分布图与门槛走势观察，不参与榜�
 
 | 版本 | RPS 条件 | 近高比 |
 |------|---------|--------|
-| `strict` | rps50 **且** rps120 **且** rps250 各自达标 | `high/hhv150` ≥ 0.85 |
+| `strict` | rps50 **且** rps120 **且** rps250 各自达标 | `high/hhv150` > 0.85 |
 | `loose` | rps50 **或** rps120 **或** rps250 **任一**达标 | `high/hhv250` ≥ 0.6 |
+| `short` | rps5 **且** rps10 **且** rps20 均 > 90 | 可选（默认不限，配置与看板均可按 60/150/250 日近高比叠加过滤） |
 
 阈值在 `config/thresholds.yaml` 调整。
 
@@ -127,7 +128,8 @@ Pareto50% / 拐点仅用于对数分布图与门槛走势观察，不参与榜�
 streamlit run ui/streamlit_app.py -- --db /path/to/your.duckdb
 ```
 
-模块：三线红榜单、自选筛选、市场宽度、资金主力区（成交额分布 + 在榜榜单 + K线弹窗）、
+模块：三线红榜单、短周期三线红（RPS5/10/20 > 90，近高比可选 + K线弹窗）、自选筛选、市场宽度、
+资金主力区（成交额分布 + 在榜榜单 + K线弹窗）、
 放量异动（支持 Tukey 二分法 / 线性插值 R-7 切换与倍数对照 + 行业聚集 + 60日走势 + K线弹窗）、
 数据管理（tdx2db 初始化/更新、本项目初始化历史/每日更新）。
 
@@ -145,6 +147,12 @@ sanxianhong:
     rps_any_min: 95
     hhv_period: 250
     hhv_ratio_min: 0.6
+  short:
+    rps5_min: 90
+    rps10_min: 90
+    rps20_min: 90
+    hhv_period: 60          # 近高比参考周期（60 / 150 / 250）
+    hhv_ratio_min: null     # 可选：填数值（如 0.85）则入榜过滤；null 则不限制
 block_rps:
   threshold: 90
   required_count: 3

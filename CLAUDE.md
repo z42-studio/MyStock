@@ -122,11 +122,12 @@ grouped AS (
 `calc_sanxianhong(date)` 直接调用 `calc_sanxianhong_history(date, date)`。
 窗口函数扫全表，只 INSERT 指定日期的行。保证单日和回填结果完全一致。
 
-### strict vs loose 版本
+### strict vs loose vs short 版本
 | 版本 | 条件 | 近高比列 |
 |------|------|---------|
 | strict | rps50 AND rps120 AND rps250 各自达标 | h_div_hhv150 |
 | loose | rps50 OR rps120 OR rps250 任一达标 | h_div_hhv250 |
+| short | rps5 > 90 AND rps10 > 90 AND rps20 > 90 | 可选（默认 h_div_hhv60，hhv_ratio_min=null 不限制） |
 
 配置在 `config/thresholds.yaml`。
 
