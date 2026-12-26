@@ -77,8 +77,10 @@ python -m cli.run_daily --db /path/to/your.duckdb --only-active
 | `--start` / `--end` | 配合 `--init-history` 指定区间 |
 | `--drop-tables` | 配合 `--init-history`，先 DROP 计算表再重建（彻底清零） |
 | `--only-active` | 仅重算 `active_pool_daily` 后退出 |
+| `--only-patterns` | 仅重算 `strategy_signals_daily`（形态选股）后退出 |
 | `--refresh-blocks` | 仅刷新股票池后退出 |
 | `--skip-sanxianhong` | 跳过三线红榜单计算 |
+| `--skip-patterns` | 跳过形态选股计算 |
 | `--cfg` | 配置文件路径，默认 `config/thresholds.yaml` |
 
 ## 输出表
@@ -90,9 +92,10 @@ python -m cli.run_daily --db /path/to/your.duckdb --only-active
 | `rps_block_daily` | 板块每日 RPS（5/10/15/20/50 周期） |
 | `block_breadth_daily` | 板块市场宽度（NH-NL、High-Low Index、MA20 宽度） |
 | `market_trin_daily` | 全市场 TRIN / 阿姆斯指标（全A/沪/深/北，含成交额口径、MA10、Open-10） |
-| `sanxianhong_daily` | 三线红榜单（strict + loose），含连续天数、60日在榜等 |
+| `sanxianhong_daily` | 三线红榜单（strict + loose + short），含连续天数、60日在榜等 |
 | `active_threshold_daily` | 每日成交额分布门槛（Pareto50% / 拐点，供分布图与走势） |
 | `active_pool_daily` | 资金主力区在榜个股（固定门槛），含连续天数、60日在榜、上榜次数、进退榜 |
+| `strategy_signals_daily` | 形态选股每日信号（整合自 Sequoia-X：海龟突破 / 均线放量 / 高窄旗形 / 涨停洗盘 / 上升跌停 / RPS 突破） |
 
 ## 资金主力区（成交额）
 
@@ -110,7 +113,7 @@ Pareto50% / 拐点仅用于对数分布图与门槛走势观察，不参与榜�
 | 代码以 `4` 开头 | 三板 |
 | 代码以 `9` 开头 | B股 |
 
-保留 ST 股、退市整理股、北交所（8x）。三线红内部再额外过滤 ST/退。
+保留 ST 股、退市整理股、北交所（8x）。三线红与形态选股内部再额外过滤 ST/退。
 
 ## 三线红版本
 
@@ -131,7 +134,8 @@ streamlit run ui/streamlit_app.py -- --db /path/to/your.duckdb
 模块：三线红榜单、短周期三线红（RPS5/10/20 > 90，近高比可选 + K线弹窗）、自选筛选、市场宽度、
 资金主力区（成交额分布 + 在榜榜单 + K线弹窗）、
 放量异动（支持 Tukey 二分法 / 线性插值 R-7 切换与倍数对照 + 行业聚集 + 60日走势 + K线弹窗）、
-数据管理（tdx2db 初始化/更新、本项目初始化历史/每日更新）。
+形态选股（Sequoia-X 6 形态策略 + 多策略共振合并 + 叠加三线红/放量 + 近60日走势 + K线弹窗）、
+数据管理（tdx2db 初始化/更新、本项目初始化历史/每日更新/仅补算形态选股）。
 
 ## 参数配置（`config/thresholds.yaml`）
 
@@ -163,6 +167,19 @@ active_pool:
 volume_surge:
   window: 20              # 放量统计窗口（含当日，有成交日线根数）
   iqr_multiplier: 1.5     # 放量门槛：成交额 > Q3 + k × IQR
+patterns:
+  turtle_min_amount_yi: 1.0
+  ma_volume_ratio: 1.5
+  flag_momentum_min: 1.6
+  flag_range_max: 1.15
+  flag_high_level_min: 0.8
+  flag_shrink_max: 0.6
+  shakeout_zt_ratio: 1.095
+  shakeout_vol_ratio: 2.0
+  limit_down_ratio: 0.905
+  limit_down_vol_ratio: 2.0
+  rps_breakout_min: 90
+  rps_breakout_high_ratio: 0.90
 ```
 
 ## 注意事项

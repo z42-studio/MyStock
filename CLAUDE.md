@@ -45,7 +45,8 @@ rps/
 | `rps_block_daily` | 板块每日 RPS | 每次运行 |
 | `block_breadth_daily` | 板块市场宽度 | 每次运行 |
 | `market_trin_daily` | 全市场 TRIN（阿姆斯指标） | 每次运行 |
-| `sanxianhong_daily` | 三线红榜单 | 每次运行 |
+| `sanxianhong_daily` | 三线红榜单（strict / loose / short） | 每次运行 |
+| `strategy_signals_daily` | 形态选股信号（Sequoia-X 6 个 K 线形态策略） | 每次运行 |
 
 ## stock_pool 过滤规则
 

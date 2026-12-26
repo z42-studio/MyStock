@@ -35,6 +35,7 @@ from core.rps_calculator import (
 )
 from core.sanxianhong import calc_sanxianhong, calc_sanxianhong_history
 from core.active_pool import calc_active, calc_active_history
+from core.pattern_strategies import calc_pattern_strategies, calc_pattern_strategies_history
 
 _DEFAULT_CFG = Path(__file__).parent.parent / "config" / "thresholds.yaml"
 
@@ -53,9 +54,11 @@ def _load_cfg(path: Path) -> dict:
 @click.option("--end", "end_date", default=None, help="History end date (used with --init-history)")
 @click.option("--cfg", "cfg_path", default=str(_DEFAULT_CFG), help="Path to thresholds.yaml")
 @click.option("--skip-sanxianhong", is_flag=True, help="Skip 三线红 step")
+@click.option("--skip-patterns", is_flag=True, help="Skip 形态选股 step")
 @click.option("--refresh-blocks", is_flag=True, help="Refresh stock_pool then exit")
 @click.option("--drop-tables", is_flag=True, help="Drop computed tables before --init-history (forces clean rebuild)")
 @click.option("--only-active", is_flag=True, help="Recompute only active_pool over history, then exit")
+@click.option("--only-patterns", is_flag=True, help="Recompute only strategy_signals_daily over history, then exit")
 def main(
     db: str,
     target_date: str | None,
@@ -64,9 +67,11 @@ def main(
     end_date: str | None,
     cfg_path: str,
     skip_sanxianhong: bool,
+    skip_patterns: bool,
     refresh_blocks: bool,
     drop_tables: bool,
     only_active: bool,
+    only_patterns: bool,
 ) -> None:
     if drop_tables and not init_history:
         raise click.UsageError("--drop-tables requires --init-history")
@@ -78,11 +83,22 @@ def main(
     vol_surge_cfg = cfg.get("volume_surge", {})
     vol_surge_window = int(vol_surge_cfg.get("window", 20))
     vol_surge_k = float(vol_surge_cfg.get("iqr_multiplier", 1.5))
+    patterns_cfg = cfg.get("patterns", {})
 
     con = get_connection(db)
 
     if drop_tables:
-        for tbl in ("block_daily_pct", "rps_stock_daily", "rps_block_daily", "block_breadth_daily", "market_trin_daily", "sanxianhong_daily", "active_threshold_daily", "active_pool_daily"):
+        for tbl in (
+            "block_daily_pct",
+            "rps_stock_daily",
+            "rps_block_daily",
+            "block_breadth_daily",
+            "market_trin_daily",
+            "sanxianhong_daily",
+            "active_threshold_daily",
+            "active_pool_daily",
+            "strategy_signals_daily",
+        ):
             con.execute(f"DROP TABLE IF EXISTS {tbl}")
             click.echo(f"[drop] {tbl}")
 
@@ -104,6 +120,20 @@ def main(
         click.echo(f"[活跃度门槛/在榜] recompute {start_date} → {end_date} (fixed={active_fixed}亿)")
         n = calc_active_history(con, start_date, end_date, fixed_amt_yi=active_fixed)
         click.echo(f"  {n} rows into active_pool_daily")
+        con.close()
+        return
+
+    if only_patterns:
+        if not end_date:
+            row = con.execute("SELECT MAX(date) FROM raw_kline_daily").fetchone()
+            end_date = str(row[0]) if row and row[0] else target_date
+        if not start_date:
+            start_date = con.execute(
+                "SELECT (CAST($1 AS DATE) - INTERVAL '2 years')::VARCHAR", [end_date]
+            ).fetchone()[0]
+        click.echo(f"[形态选股] recompute {start_date} → {end_date}")
+        n = calc_pattern_strategies_history(con, start_date, end_date, cfg=patterns_cfg)
+        click.echo(f"  {n} rows into strategy_signals_daily")
         con.close()
         return
 
@@ -148,6 +178,11 @@ def main(
             click.echo(f"[三线红] history {start_date} → {end_date} versions={versions}")
             n = calc_sanxianhong_history(con, start_date, end_date, szh_cfg, versions=versions)
             click.echo(f"  {n} rows")
+
+        if not skip_patterns:
+            click.echo(f"[形态选股] history {start_date} → {end_date}")
+            n = calc_pattern_strategies_history(con, start_date, end_date, cfg=patterns_cfg)
+            click.echo(f"  {n} rows into strategy_signals_daily")
 
         try:
             click.echo(f"[活跃度门槛/在榜] history {start_date} → {end_date}")
@@ -196,6 +231,11 @@ def main(
             click.echo(f"[三线红] {target_date} versions={versions}")
             n = calc_sanxianhong(con, target_date, szh_cfg, versions=versions)
             click.echo(f"  {n} rows")
+
+        if not skip_patterns:
+            click.echo(f"[形态选股] {target_date}")
+            n = calc_pattern_strategies(con, target_date, cfg=patterns_cfg)
+            click.echo(f"  {n} rows into strategy_signals_daily")
 
         try:
             click.echo(f"[活跃度门槛/在榜] {target_date}")

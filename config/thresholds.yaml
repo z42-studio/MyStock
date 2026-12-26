@@ -25,4 +25,18 @@ active_pool:
 volume_surge:
   window: 20              # 放量统计窗口（含当日，有成交日线根数）
   iqr_multiplier: 1.5     # 放量门槛：成交额 > Q3 + k × IQR
+patterns:
+  turtle_min_amount_yi: 1.0       # 海龟突破：最低成交额（亿）
+  ma_volume_ratio: 1.5            # 均线放量：当日量 / 20日均量
+  flag_momentum_min: 1.6          # 高窄旗形：40日 high/low 下限
+  flag_range_max: 1.15            # 高窄旗形：10日 high/low 上限
+  flag_high_level_min: 0.8        # 高窄旗形：10日 low / 40日 high 下限
+  flag_shrink_max: 0.6            # 高窄旗形：当日量 / 前20日均量 上限
+  shakeout_zt_ratio: 1.095        # 涨停洗盘：昨日涨停倍率
+  shakeout_vol_ratio: 2.0         # 涨停洗盘：今日量 / 昨日量
+  limit_down_ratio: 0.905         # 上升跌停：今日跌停倍率
+  limit_down_vol_ratio: 2.0       # 上升跌停：今日量 / 20日均量
+  rps_breakout_min: 90            # RPS 突破：RPS120 下限
+  rps_breakout_high_ratio: 0.90   # RPS 突破：收盘价 / 120日最高价下限
+
 

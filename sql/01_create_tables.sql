@@ -205,3 +205,21 @@ CREATE TABLE IF NOT EXISTS active_pool_daily (
     join_date        DATE,               -- 本轮进榜日
     PRIMARY KEY (trade_date, symbol, zone)
 );
+
+-- 形态选股每日信号（整合自 Sequoia-X 的 6 个 K 线技术形态策略）
+CREATE TABLE IF NOT EXISTS strategy_signals_daily (
+    trade_date    DATE    NOT NULL,
+    strategy      VARCHAR NOT NULL,      -- turtle / ma_volume / high_tight_flag / limit_up_shakeout / uptrend_limit_down / rps_breakout
+    symbol        VARCHAR NOT NULL,
+    name          VARCHAR,
+    close_bfq     DOUBLE,
+    change_pct    DOUBLE,
+    turnover      DOUBLE,
+    amount        DOUBLE,
+    floatmv       DOUBLE,
+    rps50         DOUBLE,
+    rps120        DOUBLE,
+    rps250        DOUBLE,
+    signal_note   VARCHAR,               -- 触发形态的关键数值摘要
+    PRIMARY KEY (trade_date, strategy, symbol)
+);
