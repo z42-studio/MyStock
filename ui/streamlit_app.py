@@ -854,21 +854,51 @@ def render_sanxianhong(con_id: int, db_path: str) -> None:
 
     st.divider()
 
-    st.dataframe(
-        df.reset_index(drop=True),
+    if st.session_state.get("szh_last_date") != selected_date:
+        st.session_state["szh_last_date"] = selected_date
+        st.session_state.pop("szh_shown_sym", None)
+
+    view = df.reset_index(drop=True)
+    sel_symbol = None
+    ev = st.dataframe(
+        view,
         use_container_width=True,
         height=600,
         column_config=_COL_CFG,
-        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="szh_tbl",
     )
+    try:
+        rows = ev.selection.rows
+    except Exception:
+        rows = (st.session_state.get("szh_tbl", {})
+                .get("selection", {}).get("rows", []))
+    if rows and rows[0] < len(view):
+        sel_symbol = str(view.iloc[rows[0]]["代码"])
 
-    csv = df.to_csv(index=False, encoding="utf-8-sig")
-    st.download_button(
+    c_pick, c_dl = st.columns([3, 1])
+    opts = ["（点击行或下拉选股看 K 线）"] + [
+        f"{r['代码']} {r['名称']}" for _, r in view.iterrows()
+    ]
+    pick = c_pick.selectbox("查看 K 线", opts, key="szh_pick", label_visibility="collapsed")
+    if sel_symbol is None and pick and not pick.startswith("（"):
+        sel_symbol = pick.split()[0]
+
+    csv = view.to_csv(index=False, encoding="utf-8-sig")
+    c_dl.download_button(
         label="下载 CSV",
         data=csv,
         file_name=f"sanxianhong_{selected_date}.csv",
         mime="text/csv",
+        use_container_width=True,
     )
+
+    if sel_symbol and st.session_state.get("szh_shown_sym") != sel_symbol:
+        st.session_state["szh_shown_sym"] = sel_symbol
+        nm = view.loc[view["代码"] == sel_symbol, "名称"]
+        title_name = str(nm.iloc[0]) if len(nm) else ""
+        _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date)
 
     st.divider()
 
@@ -1036,7 +1066,7 @@ def render_sanxianhong_short(con_id: int, db_path: str) -> None:
         st.session_state["szhs_shown_sym"] = sel_symbol
         nm = view.loc[view["代码"] == sel_symbol, "名称"]
         title_name = str(nm.iloc[0]) if len(nm) else ""
-        _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date)
+        _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date, default_sub="RPS_SHORT")
 
     st.divider()
 
@@ -1522,58 +1552,58 @@ def load_active_stocks(_con_id: int, db_path: str, trade_date: str,
 
 @st.cache_data(ttl=300)
 def load_kline(_con_id: int, db_path: str, symbol: str, end_date: str,
-               days: int = 250) -> pd.DataFrame:
-    """前复权日K（截止 end_date 往前 days 个交易日）。"""
+               days: int = 500) -> pd.DataFrame:
+    """前复权日K + 量额 + RPS + 20日IQR放量上界（截止 end_date 往前 days 个交易日）。"""
     con = get_con(db_path)
+    rps_cols = _table_columns(con, "rps_stock_daily")
+    if "amt_iqr_upper_tukey" in rps_cols and "amt_iqr_upper" in rps_cols:
+        iqr_expr = "COALESCE(r.amt_iqr_upper_tukey, r.amt_iqr_upper)"
+    elif "amt_iqr_upper" in rps_cols:
+        iqr_expr = "r.amt_iqr_upper"
+    else:
+        iqr_expr = "NULL::DOUBLE"
     try:
-        return con.execute("""
-            SELECT date, open, high, low, close
-            FROM v_stock_qfq
-            WHERE symbol = $1 AND date <= $2
-            ORDER BY date DESC LIMIT $3
+        return con.execute(f"""
+            SELECT
+                q.date,
+                q.open, q.high, q.low, q.close,
+                k.volume,
+                k.amount,
+                r.rps5, r.rps10, r.rps20,
+                r.rps50, r.rps120, r.rps250,
+                {iqr_expr} AS amt_iqr_upper
+            FROM v_stock_qfq q
+            LEFT JOIN raw_kline_daily k
+                   ON k.symbol = q.symbol AND k.date = q.date
+            LEFT JOIN rps_stock_daily r
+                   ON r.symbol = q.symbol AND r.trade_date = q.date
+            WHERE q.symbol = $1 AND q.date <= $2
+            ORDER BY q.date DESC LIMIT $3
         """, [symbol, end_date, days]).df().iloc[::-1].reset_index(drop=True)
     except Exception:
         return pd.DataFrame()
 
 
-def _resample_ohlc(df: pd.DataFrame, rule: str) -> pd.DataFrame:
-    """日K重采样到周/月。rule: 'W-FRI' / 'ME'。"""
-    if df.empty:
-        return df
-    d = df.copy()
-    d["date"] = pd.to_datetime(d["date"])
-    d = d.set_index("date")
-    out = d.resample(rule).agg({"open": "first", "high": "max",
-                                "low": "min", "close": "last"}).dropna()
-    return out.reset_index()
+@st.dialog("K 线（前复权 · KLineChart）", width="large")
+def _kline_dialog(
+    con_id: int,
+    db_path: str,
+    symbol: str,
+    name: str,
+    end_date: str,
+    default_sub: str = "RPS_LONG",
+):
+    import streamlit.components.v1 as components
+    from ui.kline_widget import build_kline_html
 
-
-def _candlestick(df: pd.DataFrame, title: str):
-    import plotly.graph_objects as go
-    fig = go.Figure(go.Candlestick(
-        x=df["date"].astype(str), open=df["open"], high=df["high"],
-        low=df["low"], close=df["close"],
-        increasing_line_color="#EF4444", decreasing_line_color="#10B981",
-    ))
-    fig.update_layout(
-        height=380, margin=dict(l=10, r=10, t=30, b=10), title=title,
-        xaxis_rangeslider_visible=False,
-        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-    )
-    fig.update_yaxes(gridcolor="rgba(128,128,128,0.2)")
-    return fig
-
-
-@st.dialog("K 线", width="large")
-def _kline_dialog(con_id: int, db_path: str, symbol: str, name: str, end_date: str):
-    daily = load_kline(con_id, db_path, symbol, end_date, days=250)
+    daily = load_kline(con_id, db_path, symbol, end_date, days=500)
     if daily.empty:
         st.info("无 K 线数据")
         return
-    kt = st.radio("周期", ["日", "周", "月"], horizontal=True, key="tv_dlg_period")
-    kdf = daily if kt == "日" else _resample_ohlc(daily, "W-FRI" if kt == "周" else "ME")
-    st.plotly_chart(_candlestick(kdf, f"{symbol} {name} · {kt}K（前复权）"),
-                    use_container_width=True)
+    html = build_kline_html(
+        daily, symbol, name, height=620, default_sub=default_sub
+    )
+    components.html(html, height=628, scrolling=False)
 
 
 @st.cache_data(ttl=60)
