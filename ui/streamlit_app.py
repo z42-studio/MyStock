@@ -28,6 +28,8 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent))  # 仓库根，供 import core.*
 
+from ui.stock_table import render_stock_table
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -734,30 +736,34 @@ def render_sentiment(con_id: int, db_path: str) -> None:
     # ── 当日股池详情 ──────────────────────────────────────────────────
     st.subheader(f"股池详情 — {selected_date}")
     tab_zt, tab_dt, tab_zb = st.tabs(["📈 涨停池", "📉 跌停池", "💥 炸板池"])
+    sent_clicked = None
 
     with tab_zt:
         d = load_pool_detail(con_id, db_path, selected_date, "涨停")
         if d.empty:
             st.info("当日无涨停数据（需先同步股池）")
         else:
-            st.caption(f"共 {len(d)} 只")
-            st.dataframe(d, use_container_width=True, height=500, hide_index=True)
+            c_zt = render_stock_table(d, key="sent_zt_tbl", height=500)
+            sent_clicked = sent_clicked or c_zt
 
     with tab_dt:
         d = load_pool_detail(con_id, db_path, selected_date, "跌停")
         if d.empty:
             st.info("当日无跌停数据")
         else:
-            st.caption(f"共 {len(d)} 只")
-            st.dataframe(d, use_container_width=True, height=500, hide_index=True)
+            c_dt = render_stock_table(d, key="sent_dt_tbl", height=500)
+            sent_clicked = sent_clicked or c_dt
 
     with tab_zb:
         d = load_pool_detail(con_id, db_path, selected_date, "炸板")
         if d.empty:
             st.info("当日无炸板数据")
         else:
-            st.caption(f"共 {len(d)} 只")
-            st.dataframe(d, use_container_width=True, height=500, hide_index=True)
+            c_zb = render_stock_table(d, key="sent_zb_tbl", height=500)
+            sent_clicked = sent_clicked or c_zb
+
+    if sent_clicked:
+        _kline_dialog(con_id, db_path, sent_clicked[0], sent_clicked[1], selected_date)
 
 
 # ---------------------------------------------------------------------------
@@ -854,37 +860,10 @@ def render_sanxianhong(con_id: int, db_path: str) -> None:
 
     st.divider()
 
-    if st.session_state.get("szh_last_date") != selected_date:
-        st.session_state["szh_last_date"] = selected_date
-        st.session_state.pop("szh_shown_sym", None)
-
     view = df.reset_index(drop=True)
-    sel_symbol = None
-    ev = st.dataframe(
-        view,
-        use_container_width=True,
-        height=600,
-        column_config=_COL_CFG,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="szh_tbl",
-    )
-    try:
-        rows = ev.selection.rows
-    except Exception:
-        rows = (st.session_state.get("szh_tbl", {})
-                .get("selection", {}).get("rows", []))
-    if rows and rows[0] < len(view):
-        sel_symbol = str(view.iloc[rows[0]]["代码"])
+    clicked = render_stock_table(view, key="szh_tbl", height=600)
 
-    c_pick, c_dl = st.columns([3, 1])
-    opts = ["（点击行或下拉选股看 K 线）"] + [
-        f"{r['代码']} {r['名称']}" for _, r in view.iterrows()
-    ]
-    pick = c_pick.selectbox("查看 K 线", opts, key="szh_pick", label_visibility="collapsed")
-    if sel_symbol is None and pick and not pick.startswith("（"):
-        sel_symbol = pick.split()[0]
-
+    c_sp, c_dl = st.columns([4, 1])
     csv = view.to_csv(index=False, encoding="utf-8-sig")
     c_dl.download_button(
         label="下载 CSV",
@@ -894,27 +873,28 @@ def render_sanxianhong(con_id: int, db_path: str) -> None:
         use_container_width=True,
     )
 
-    if sel_symbol and st.session_state.get("szh_shown_sym") != sel_symbol:
-        st.session_state["szh_shown_sym"] = sel_symbol
-        nm = view.loc[view["代码"] == sel_symbol, "名称"]
-        title_name = str(nm.iloc[0]) if len(nm) else ""
-        _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date)
-
     st.divider()
 
     with st.expander(f"🟢 今日新上榜 ({len(df_new)} 只)", expanded=True):
         if df_new.empty:
             st.info("今日无新上榜")
         else:
-            st.dataframe(df_new.reset_index(drop=True), use_container_width=True,
-                         column_config=_COL_CFG, hide_index=True)
+            c_new = render_stock_table(
+                df_new.reset_index(drop=True), key="szh_new_tbl", height=360, searchable=False
+            )
+            clicked = clicked or c_new
 
     with st.expander(f"🔴 今日退榜 ({len(df_exit)} 只)", expanded=True):
         if df_exit.empty:
             st.info("今日无退榜")
         else:
-            st.dataframe(df_exit.reset_index(drop=True), use_container_width=True,
-                         column_config=_COL_CFG, hide_index=True)
+            c_exit = render_stock_table(
+                df_exit.reset_index(drop=True), key="szh_exit_tbl", height=360, searchable=False
+            )
+            clicked = clicked or c_exit
+
+    if clicked:
+        _kline_dialog(con_id, db_path, clicked[0], clicked[1], selected_date)
 
 
 # ---------------------------------------------------------------------------
@@ -939,22 +919,15 @@ def render_sanxianhong_short(con_id: int, db_path: str) -> None:
     if d1.button("◀ 前一日", use_container_width=True, key="szhs_prev",
                  disabled=idx >= len(dates) - 1):
         st.session_state["szhs_date"] = dates[idx + 1]
-        st.session_state.pop("szhs_shown_sym", None)
         st.rerun()
     if d2.button("后一日 ▶", use_container_width=True, key="szhs_next",
                  disabled=idx <= 0):
         st.session_state["szhs_date"] = dates[idx - 1]
-        st.session_state.pop("szhs_shown_sym", None)
         st.rerun()
     if d4.button("最新", use_container_width=True, key="szhs_latest", disabled=idx == 0):
         st.session_state["szhs_date"] = dates[0]
-        st.session_state.pop("szhs_shown_sym", None)
         st.rerun()
     selected_date = d3.selectbox("日期", dates, key="szhs_date", label_visibility="collapsed")
-
-    if st.session_state.get("szhs_last_date") != selected_date:
-        st.session_state["szhs_last_date"] = selected_date
-        st.session_state.pop("szhs_shown_sym", None)
 
     # 筛选与排序条（含近高比可选）
     c1, c2, c3, c4, c5 = st.columns([2, 1.5, 1.3, 1.8, 0.9])
@@ -1027,32 +1000,9 @@ def render_sanxianhong_short(con_id: int, db_path: str) -> None:
     drop_cols = [] if hhv_opt == "250日近高比" else ["近高比250"]
     view = df.drop(columns=[c for c in drop_cols if c in df.columns])
 
-    sel_symbol = None
-    ev = st.dataframe(
-        view,
-        use_container_width=True,
-        height=600,
-        column_config=_COL_CFG,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="szhs_tbl",
-    )
-    try:
-        rows = ev.selection.rows
-    except Exception:
-        rows = (st.session_state.get("szhs_tbl", {})
-                .get("selection", {}).get("rows", []))
-    if rows and rows[0] < len(view):
-        sel_symbol = str(view.iloc[rows[0]]["代码"])
+    clicked = render_stock_table(view, key="szhs_tbl", height=600)
 
-    c_pick, c_dl = st.columns([3, 1])
-    opts = ["（点击行或下拉选股看 K 线）"] + [
-        f"{r['代码']} {r['名称']}" for _, r in view.iterrows()
-    ]
-    pick = c_pick.selectbox("查看 K 线", opts, key="szhs_pick", label_visibility="collapsed")
-    if sel_symbol is None and pick and not pick.startswith("（"):
-        sel_symbol = pick.split()[0]
-
+    c_sp, c_dl = st.columns([4, 1])
     csv = view.to_csv(index=False, encoding="utf-8-sig")
     c_dl.download_button(
         label="下载 CSV",
@@ -1061,12 +1011,6 @@ def render_sanxianhong_short(con_id: int, db_path: str) -> None:
         mime="text/csv",
         use_container_width=True,
     )
-
-    if sel_symbol and st.session_state.get("szhs_shown_sym") != sel_symbol:
-        st.session_state["szhs_shown_sym"] = sel_symbol
-        nm = view.loc[view["代码"] == sel_symbol, "名称"]
-        title_name = str(nm.iloc[0]) if len(nm) else ""
-        _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date, default_sub="RPS_SHORT")
 
     st.divider()
 
@@ -1077,15 +1021,24 @@ def render_sanxianhong_short(con_id: int, db_path: str) -> None:
         if new_view.empty:
             st.info("今日无新上榜")
         else:
-            st.dataframe(new_view.reset_index(drop=True), use_container_width=True,
-                         column_config=_COL_CFG, hide_index=True)
+            c_new = render_stock_table(
+                new_view.reset_index(drop=True), key="szhs_new_tbl", height=360, searchable=False
+            )
+            clicked = clicked or c_new
 
     with st.expander(f"🔴 今日退榜 ({len(exit_view)} 只)", expanded=True):
         if exit_view.empty:
             st.info("今日无退榜")
         else:
-            st.dataframe(exit_view.reset_index(drop=True), use_container_width=True,
-                         column_config=_COL_CFG, hide_index=True)
+            c_exit = render_stock_table(
+                exit_view.reset_index(drop=True), key="szhs_exit_tbl", height=360, searchable=False
+            )
+            clicked = clicked or c_exit
+
+    if clicked:
+        _kline_dialog(
+            con_id, db_path, clicked[0], clicked[1], selected_date, default_sub="RPS_SHORT"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1467,21 +1420,29 @@ def render_screen(con_id: int, db_path: str) -> None:
             f"自选独有 ({len(off_board)})",
             f"榜单独有 ({len(df_board_only)})",
         ])
+        sc_clicked = None
         with t1:
             if on_board.empty:
                 st.info("无")
             else:
-                st.dataframe(on_board, use_container_width=True, hide_index=True)
+                c_on = render_stock_table(on_board, key="sc_on_tbl", height=520)
+                sc_clicked = sc_clicked or c_on
         with t2:
             if off_board.empty:
                 st.info("无")
             else:
-                st.dataframe(off_board, use_container_width=True, hide_index=True)
+                c_off = render_stock_table(off_board, key="sc_off_tbl", height=520)
+                sc_clicked = sc_clicked or c_off
         with t3:
             if df_board_only.empty:
                 st.info("无")
             else:
-                st.dataframe(df_board_only, use_container_width=True, hide_index=True)
+                c_bd = render_stock_table(
+                    df_board_only.reset_index(drop=True), key="sc_board_tbl", height=520
+                )
+                sc_clicked = sc_clicked or c_bd
+        if sc_clicked:
+            _kline_dialog(con_id, db_path, sc_clicked[0], sc_clicked[1], selected_date)
 
 
 # ---------------------------------------------------------------------------
@@ -1811,46 +1772,36 @@ def render_turnover(con_id: int, db_path: str) -> None:
         new_in = pool[pool["新进榜"] == True] if not pool.empty else pool
         pool_show = pool.drop(columns=["新进榜"]) if not pool.empty else pool
         st.markdown(f"在榜 {len(pool)} 只（新进榜 {len(new_in)}）")
-        sel_symbol = None
-        # 不用 hide_index（部分版本 hide_index 会使行点选失效）
-        ev = st.dataframe(pool_show, use_container_width=True,
-                          on_select="rerun", selection_mode="single-row",
-                          key=f"tv_tbl_{zone}")
-        try:
-            rows = ev.selection.rows
-        except Exception:
-            rows = (st.session_state.get(f"tv_tbl_{zone}", {})
-                    .get("selection", {}).get("rows", []))
-        if rows:
-            sel_symbol = str(pool_show.iloc[rows[0]]["代码"])
+        clicked = None
+        if not pool_show.empty:
+            clicked = render_stock_table(
+                pool_show.reset_index(drop=True), key=f"tv_tbl_{zone}", height=520
+            )
 
-        # 双保险：可搜索下拉
-        opts = ["（或下拉选股）"] + [f"{r['代码']} {r['名称']}" for _, r in pool.iterrows()]
-        pick = st.selectbox("查看 K 线", opts, key=f"tv_pick_{zone}")
-        if sel_symbol is None and pick and not pick.startswith("（"):
-            sel_symbol = pick.split()[0]
         e1, e2 = st.columns(2)
         with e1:
             st.markdown(f"🆕 今日新进榜（{len(new_in)}）")
             if new_in.empty:
                 st.caption("无")
             else:
-                st.dataframe(new_in.drop(columns=["新进榜"]),
-                             use_container_width=True, hide_index=True)
+                c_new = render_stock_table(
+                    new_in.drop(columns=["新进榜"]).reset_index(drop=True),
+                    key=f"tv_new_{zone}", height=340, searchable=False,
+                )
+                clicked = clicked or c_new
         with e2:
             st.markdown(f"🚪 今日退榜（{len(exits)}）")
             if exits.empty:
                 st.caption("无")
             else:
-                st.dataframe(exits, use_container_width=True, hide_index=True)
+                c_exit = render_stock_table(
+                    exits.reset_index(drop=True),
+                    key=f"tv_exit_{zone}", height=340, searchable=False,
+                )
+                clicked = clicked or c_exit
 
-        # ── 选中个股 → 直接弹窗看多周期 K 线（每次新选中弹一次）─────────
-        shown_key = f"tv_shown_{zone}"
-        if sel_symbol and st.session_state.get(shown_key) != sel_symbol:
-            st.session_state[shown_key] = sel_symbol
-            name = pool.loc[pool["代码"] == sel_symbol, "名称"]
-            title_name = name.iloc[0] if len(name) else ""
-            _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date)
+        if clicked:
+            _kline_dialog(con_id, db_path, clicked[0], clicked[1], selected_date)
 
     # ── 对数刻度直方图 + 各门槛竖线 ────────────────────────────────────
     with tab_chart:
@@ -2223,22 +2174,15 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
     if b1.button("◀ 前一日", use_container_width=True, key="vs_prev",
                  disabled=idx >= len(dates) - 1):
         st.session_state["vs_date"] = dates[idx + 1]
-        st.session_state.pop("vs_shown_sym", None)
         st.rerun()
     if b2.button("后一日 ▶", use_container_width=True, key="vs_next",
                  disabled=idx <= 0):
         st.session_state["vs_date"] = dates[idx - 1]
-        st.session_state.pop("vs_shown_sym", None)
         st.rerun()
     if b4.button("最新", use_container_width=True, key="vs_latest", disabled=idx == 0):
         st.session_state["vs_date"] = dates[0]
-        st.session_state.pop("vs_shown_sym", None)
         st.rerun()
     selected_date = b3.selectbox("日期", dates, key="vs_date", label_visibility="collapsed")
-
-    if st.session_state.get("vs_last_date") != selected_date:
-        st.session_state["vs_last_date"] = selected_date
-        st.session_state.pop("vs_shown_sym", None)
 
     if method == "tukey":
         st.caption(
@@ -2320,37 +2264,12 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
                 view = view.sort_values(sort_col, ascending=False, na_position="last")
             view = view.reset_index(drop=True)
 
-            st.markdown(f"筛选结果：**{len(view)}** 只（点击行或下方下拉框查看多周期 K 线）")
             if view.empty:
                 st.info("当前筛选条件下无符合个股")
             else:
-                sel_symbol = None
-                ev = st.dataframe(
-                    view,
-                    use_container_width=True,
-                    height=560,
-                    column_config=_VOL_SURGE_COL_CFG,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                    key="vs_tbl",
-                )
-                try:
-                    rows = ev.selection.rows
-                except Exception:
-                    rows = (st.session_state.get("vs_tbl", {})
-                            .get("selection", {}).get("rows", []))
-                if rows and rows[0] < len(view):
-                    sel_symbol = str(view.iloc[rows[0]]["代码"])
+                clicked = render_stock_table(view, key="vs_tbl", height=560)
 
-                c_pick, c_dl = st.columns([3, 1])
-                opts = ["（或下拉选股看 K 线）"] + [
-                    f"{r['代码']} {r['名称']}" for _, r in view.iterrows()
-                ]
-                pick = c_pick.selectbox("查看 K 线", opts, key="vs_pick",
-                                        label_visibility="collapsed")
-                if sel_symbol is None and pick and not pick.startswith("（"):
-                    sel_symbol = pick.split()[0]
-
+                c_sp, c_dl = st.columns([4, 1])
                 csv = view.to_csv(index=False, encoding="utf-8-sig")
                 c_dl.download_button(
                     label="下载 CSV",
@@ -2360,11 +2279,8 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
                     use_container_width=True,
                 )
 
-                if sel_symbol and st.session_state.get("vs_shown_sym") != sel_symbol:
-                    st.session_state["vs_shown_sym"] = sel_symbol
-                    nm = view.loc[view["代码"] == sel_symbol, "名称"]
-                    title_name = str(nm.iloc[0]) if len(nm) else ""
-                    _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date)
+                if clicked:
+                    _kline_dialog(con_id, db_path, clicked[0], clicked[1], selected_date)
 
     # ── Tab 2: 行业聚集（通达信二级行业）───────────────────────────────
     with tab_ind:
@@ -2622,22 +2538,15 @@ def render_patterns(con_id: int, db_path: str) -> None:
     if b1.button("◀ 前一日", use_container_width=True, key="pt_prev",
                  disabled=idx >= len(dates) - 1):
         st.session_state["pt_date"] = dates[idx + 1]
-        st.session_state.pop("pt_shown_sym", None)
         st.rerun()
     if b2.button("后一日 ▶", use_container_width=True, key="pt_next",
                  disabled=idx <= 0):
         st.session_state["pt_date"] = dates[idx - 1]
-        st.session_state.pop("pt_shown_sym", None)
         st.rerun()
     if b4.button("最新", use_container_width=True, key="pt_latest", disabled=idx == 0):
         st.session_state["pt_date"] = dates[0]
-        st.session_state.pop("pt_shown_sym", None)
         st.rerun()
     selected_date = b3.selectbox("日期", dates, key="pt_date", label_visibility="collapsed")
-
-    if st.session_state.get("pt_last_date") != selected_date:
-        st.session_state["pt_last_date"] = selected_date
-        st.session_state.pop("pt_shown_sym", None)
 
     st.caption("整合自 Sequoia-X 的 6 个 K 线技术形态策略（前复权 OHLC + 合格股票池，已排除 ST/退与停牌日）。")
 
@@ -2736,37 +2645,12 @@ def render_patterns(con_id: int, db_path: str) -> None:
                 )
             view = view.reset_index(drop=True)
 
-            st.markdown(f"命中个股：**{len(view)}** 只（点击行或下方下拉框查看多周期 K 线）")
             if view.empty:
                 st.info("当前筛选条件下无符合个股")
             else:
-                sel_symbol = None
-                ev = st.dataframe(
-                    view,
-                    use_container_width=True,
-                    height=560,
-                    column_config=_PATTERN_COL_CFG,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                    key="pt_tbl",
-                )
-                try:
-                    rows = ev.selection.rows
-                except Exception:
-                    rows = (st.session_state.get("pt_tbl", {})
-                            .get("selection", {}).get("rows", []))
-                if rows and rows[0] < len(view):
-                    sel_symbol = str(view.iloc[rows[0]]["代码"])
+                clicked = render_stock_table(view, key="pt_tbl", height=560)
 
-                c_pick, c_dl = st.columns([3, 1])
-                opts = ["（或下拉选股看 K 线）"] + [
-                    f"{r['代码']} {r['名称']}" for _, r in view.iterrows()
-                ]
-                pick = c_pick.selectbox("查看 K 线", opts, key="pt_pick",
-                                        label_visibility="collapsed")
-                if sel_symbol is None and pick and not pick.startswith("（"):
-                    sel_symbol = pick.split()[0]
-
+                c_sp, c_dl = st.columns([4, 1])
                 csv = view.to_csv(index=False, encoding="utf-8-sig")
                 c_dl.download_button(
                     label="下载 CSV",
@@ -2776,11 +2660,8 @@ def render_patterns(con_id: int, db_path: str) -> None:
                     use_container_width=True,
                 )
 
-                if sel_symbol and st.session_state.get("pt_shown_sym") != sel_symbol:
-                    st.session_state["pt_shown_sym"] = sel_symbol
-                    nm = view.loc[view["代码"] == sel_symbol, "名称"]
-                    title_name = str(nm.iloc[0]) if len(nm) else ""
-                    _kline_dialog(con_id, db_path, sel_symbol, title_name, selected_date)
+                if clicked:
+                    _kline_dialog(con_id, db_path, clicked[0], clicked[1], selected_date)
 
     # ── Tab 2: 近 60 日各策略命中走势 ──────────────────────────────────
     with tab_trend:
