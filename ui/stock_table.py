@@ -100,35 +100,30 @@ def _infer_col_spec(col_name: str, series: pd.Series) -> dict[str, Any]:
 
 
 def _serialize_cell(val: Any) -> Any:
-    if val is None:
+    if val is None or val is pd.NaT or val is pd.NA:
         return None
     if isinstance(val, bool):
         return val
     # numpy.bool_
     if type(val).__name__ == "bool_":
         return bool(val)
-    if isinstance(val, (int,)):
+    if isinstance(val, int):
         return val
     if isinstance(val, float):
         return val if math.isfinite(val) else None
-    if isinstance(val, pd.Timestamp):
-        if pd.isna(val):
+    try:
+        na = pd.isna(val)
+        if isinstance(na, (bool, type(pd.isna(None)))) and bool(na):
             return None
-        if val.hour == 0 and val.minute == 0 and val.second == 0:
-            return val.strftime("%Y-%m-%d")
-        return val.strftime("%Y-%m-%d %H:%M:%S")
-    if isinstance(val, datetime.datetime):
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, (pd.Timestamp, datetime.datetime)):
         if val.hour == 0 and val.minute == 0 and val.second == 0:
             return val.strftime("%Y-%m-%d")
         return val.strftime("%Y-%m-%d %H:%M:%S")
     if isinstance(val, datetime.date):
         return val.isoformat()
-    try:
-        if pd.isna(val):
-            return None
-    except (TypeError, ValueError):
-        pass
-    # numpy numeric scalars
+    # numpy numeric scalars / Decimal
     if hasattr(val, "item"):
         try:
             native = val.item()
@@ -137,6 +132,9 @@ def _serialize_cell(val: Any) -> Any:
             return native
         except Exception:
             pass
+    if type(val).__name__ == "Decimal":
+        f = float(val)
+        return f if math.isfinite(f) else None
     return str(val)
 
 

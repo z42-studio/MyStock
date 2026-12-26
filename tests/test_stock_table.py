@@ -74,3 +74,28 @@ def test_prepare_table_payload_symbol_alias_and_empty():
     assert ep["rows"] == []
     assert ep["data_sig"] != p["data_sig"]
     assert not math.isnan(0.0)
+
+
+def test_prepare_table_payload_nat_and_decimal():
+    from decimal import Decimal
+
+    df = pd.DataFrame(
+        {
+            "代码": ["600519", "300750"],
+            "名称": ["贵州茅台", "宁德时代"],
+            "本轮入榜": pd.to_datetime(["2026-12-20", None]),
+            "上次离场": [pd.NaT, np.datetime64("NaT")],
+            "现价": [Decimal("1520.50"), Decimal("NaN")],
+            "备注": [pd.NA, "ok"],
+        }
+    )
+    p = prepare_table_payload(df)
+    r0, r1 = p["rows"]
+    assert r0[2] == "2026-12-20"
+    assert r1[2] is None
+    assert r0[3] is None
+    assert r1[3] is None
+    assert r0[4] == 1520.5
+    assert r1[4] is None
+    assert r0[5] is None
+    assert r1[5] == "ok"
