@@ -85,6 +85,12 @@ NAV_GROUPS: tuple[dict, ...] = (
                 "label": "数据与更新管理",
                 "subtitle": "tdx2db 行情同步、本地 DuckDB 路径配置与各派生数据表增量重算",
             },
+            {
+                "key": "sql_console",
+                "icon": "🗄️",
+                "label": "SQL 查询",
+                "subtitle": "本地 DuckDB 只读 SQL 诊断工作台（表结构速查、常用模板、流式行数保护、CSV 导出与个股 K 线联动）",
+            },
         ),
     },
 )
