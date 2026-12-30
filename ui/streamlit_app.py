@@ -1216,7 +1216,8 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
         f"{int(cur['eligible_total'] or 0)} / {int(cur['eligible_250_total'] or 0)}",
     )
     st.caption(
-        f"统计日期 {selected_date} · 沪深非 ST/非北交所动态有效分母；"
+        f"统计日期 {selected_date} · 沪深非 ST/非北交所分指标独立动态分母（MA50 满50日 / 强势股 满61日 / 二阶段与250日NH-NL 满251日，"
+        f"比通达信统一 MA50>0 分母更精确，二阶段占比约高 1%~2%）；"
         f"当日 250 日新高 {int(cur['nh250_count'] or 0)} 只 / 新低 {int(cur['nl250_count'] or 0)} 只"
         f"（净差 {int(cur['nh_nl_250_diff'] or 0):+d}）。"
     )
@@ -1268,15 +1269,30 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
         ),
         row=2, col=1,
     )
-    fig.add_hline(y=6.0, line_dash="dot", line_color="#16A34A", opacity=0.7, row=2, col=1)
-    fig.add_hline(y=20.0, line_dash="dot", line_color="#DC2626", opacity=0.7, row=2, col=1)
+    fig.add_hline(
+        y=6.0, line_dash="dot", line_color="#16A34A", opacity=0.7, row=2, col=1,
+        annotation_text="6% 冰点", annotation_position="top right",
+        annotation_font=dict(size=10, color="#16A34A"),
+    )
+    fig.add_hline(
+        y=20.0, line_dash="dot", line_color="#DC2626", opacity=0.7, row=2, col=1,
+        annotation_text="20% 活跃", annotation_position="top right",
+        annotation_font=dict(size=10, color="#DC2626"),
+    )
 
     nh_vals = plot_df["nh_nl_250_pct"].fillna(0.0)
     bar_colors = ["#EF4444" if v >= 0 else "#10B981" for v in nh_vals]
+    nh_custom = np.column_stack([
+        plot_df["nh250_count"].fillna(0).astype(int),
+        plot_df["nl250_count"].fillna(0).astype(int),
+        plot_df["nh_nl_250_diff"].fillna(0).astype(int),
+    ])
     fig.add_trace(
         go.Bar(
             x=x_dates, y=plot_df["nh_nl_250_pct"], name="250日NH-NL%",
             marker_color=bar_colors, opacity=0.85,
+            customdata=nh_custom,
+            hovertemplate="250日NH-NL%: %{y:.1f}% (新高 %{customdata[0]} / 新低 %{customdata[1]} / 净差 %{customdata[2]:+d})<extra></extra>",
         ),
         row=3, col=1,
     )
@@ -1291,9 +1307,12 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
             ),
             row=3, col=1,
         )
+    nh_low = float(radar_cfg["nh_nl_extreme_low"])
     fig.add_hline(
-        y=float(radar_cfg["nh_nl_extreme_low"]),
+        y=nh_low,
         line_dash="dash", line_color="#DC2626", opacity=0.75, row=3, col=1,
+        annotation_text=f"{nh_low:g}% 极值", annotation_position="bottom right",
+        annotation_font=dict(size=10, color="#DC2626"),
     )
 
     for col_name, lbl, clr, w in (
@@ -1309,9 +1328,23 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
             ),
             row=4, col=1,
         )
-    fig.add_hline(y=float(radar_cfg["ma50_value_zone"]), line_dash="dot", line_color="#16A34A", opacity=0.7, row=4, col=1)
-    fig.add_hline(y=25.0, line_dash="dot", line_color="#64748B", opacity=0.5, row=4, col=1)
-    fig.add_hline(y=float(radar_cfg["ma50_overheat"]), line_dash="dot", line_color="#DC2626", opacity=0.7, row=4, col=1)
+    ma50_val = float(radar_cfg["ma50_value_zone"])
+    ma50_hot = float(radar_cfg["ma50_overheat"])
+    fig.add_hline(
+        y=ma50_val, line_dash="dot", line_color="#16A34A", opacity=0.7, row=4, col=1,
+        annotation_text=f"{ma50_val:g}% 极低", annotation_position="bottom right",
+        annotation_font=dict(size=10, color="#16A34A"),
+    )
+    fig.add_hline(
+        y=25.0, line_dash="dot", line_color="#64748B", opacity=0.5, row=4, col=1,
+        annotation_text="25% 低位", annotation_position="top right",
+        annotation_font=dict(size=10, color="#64748B"),
+    )
+    fig.add_hline(
+        y=ma50_hot, line_dash="dot", line_color="#DC2626", opacity=0.7, row=4, col=1,
+        annotation_text=f"{ma50_hot:g}% 过热", annotation_position="top right",
+        annotation_font=dict(size=10, color="#DC2626"),
+    )
 
     fig.update_layout(
         height=800,
@@ -2892,11 +2925,11 @@ def render_patterns(con_id: int, db_path: str) -> None:
                         .rename(columns={"strategy_key": "命中数"})
                     )
                     df = _attach_industry(agg, industry_df)
-                    sort_opts = ["命中数", "成交额亿", "流通市值亿", "涨跌幅", "RPS120", "RPS50", "换手率"]
+                    sort_opts = ["命中数", "成交额亿", "流通市值亿", "涨跌幅", "RPS250", "RPS120", "RPS50", "换手率"]
                     default_sort = "命中数"
                 else:
                     df = _attach_industry(raw.drop(columns=["strategy_key", "触发策略"]), industry_df)
-                    sort_opts = ["流通市值亿", "成交额亿", "涨跌幅", "RPS120", "RPS50", "换手率"]
+                    sort_opts = ["流通市值亿", "成交额亿", "涨跌幅", "RPS250", "RPS120", "RPS50", "换手率"]
                     default_sort = _PATTERN_META[selected_strats[0]]["default_sort"]
 
                 s2, s3, s4, s5 = st.columns([2.0, 1.6, 1.0, 1.0])

@@ -199,31 +199,38 @@ def test_idempotency_market_breadth_and_xihu_strategies():
 
 def test_260_trading_days_over_390_calendar_days_stage2_and_monthly_reversal():
     c = _make_db()
-    # Exactly 260 weekday bars + 28-day simulated holiday -> ~392 calendar days (> 300d, < 550d)
-    dates = _weekday_dates(260, start=date(2024, 1, 2), holiday_at=120, holiday_days=28)
+    # 285 weekday bars + 28-day simulated holiday -> ~425 calendar days (> 300d, < 600d)
+    dates = _weekday_dates(285, start=date(2024, 1, 2), holiday_at=120, holiday_days=28)
     span_cal = (dates[-1] - dates[0]).days
-    assert span_cal >= 385
+    assert span_cal >= 415
     last_idx = len(dates) - 1
     d_last = dates[-1].isoformat()
 
-    # Stage 2 positive sample: smooth exponential uptrend over 260 bars
+    # Stage 2 positive sample: smooth exponential uptrend over 260 bars (starts at idx 25 -> 260 bars >= 251)
+    st2_dates = dates[25:]
     st2_bars = []
-    for i in range(260):
+    for i in range(len(st2_dates)):
         cl = 10.0 * (1.0032 ** i)
         st2_bars.append((cl * 0.995, cl * 1.01, cl * 0.99, cl, 150_000, cl * 150_000))
-    _insert_bars_on_dates(c, "sh600201", "二阶段样本", dates, st2_bars, rps_rows={last_idx: (92.0, 93.0, 94.0)})
+    _insert_bars_on_dates(c, "sh600201", "二阶段样本", st2_dates, st2_bars, rps_rows={len(st2_dates) - 1: (92.0, 93.0, 94.0)})
 
-    # Monthly reversal positive sample:
-    # Bars 0..249: drift down from 15 to 10 (ma250 ~ 12.5, below ma250)
-    # Bars 250..259 (last 10 days): rally from 13.0 to 15.5 (> ma250, hits 50d high, high >= 0.9*high120)
+    # Monthly reversal positive sample (285 bars >= 279 -> full 30-day window has valid ma250_full):
+    # Bars 0..274: drift down from 15 to 10 (below ma250_full)
+    # Bars 275..284 (last 10 days): rally from 13.0 to 15.5 (> ma250_full, hits 50d high, high >= 0.9*high120)
     mr_bars = []
-    for i in range(260):
-        if i < 250:
-            cl = 15.0 - (i / 250.0) * 5.0
+    for i in range(285):
+        if i < 275:
+            cl = 15.0 - (i / 275.0) * 5.0
         else:
-            cl = 13.0 + (i - 250) * 0.28  # above ma250 (~12.5) for 10 days (BETWEEN 3 AND 29)
+            cl = 13.0 + (i - 275) * 0.28  # above ma250_full for 10 days (BETWEEN 3 AND 29)
         mr_bars.append((cl - 0.1, cl + 0.15, cl - 0.15, cl, 180_000, cl * 180_000))
     _insert_bars_on_dates(c, "sz000202", "月线反转样本", dates, mr_bars, rps_rows={last_idx: (89.0, 80.0, 70.0)})
+
+    # Negative guard: 260-bar (<279) monotonic IPO must NOT false-trigger monthly_reversal
+    ipo_dates = dates[25:]
+    ipo_bars = [(10.0 + i * 0.05, 10.2 + i * 0.05, 9.9 + i * 0.05, 10.0 + i * 0.05, 150_000, 2e6)
+                for i in range(len(ipo_dates))]
+    _insert_bars_on_dates(c, "sz000203", "次新防误报", ipo_dates, ipo_bars, rps_rows={len(ipo_dates) - 1: (91.0, 85.0, 80.0)})
 
     refresh_stock_pool(c)
     calc_pattern_strategies(c, d_last)
@@ -235,6 +242,7 @@ def test_260_trading_days_over_390_calendar_days_stage2_and_monthly_reversal():
     }
     assert ("stage2_trend", "sh600201") in hits
     assert ("monthly_reversal", "sz000202") in hits
+    assert ("monthly_reversal", "sz000203") not in hits
 
 
 # ---------------------------------------------------------------------------
@@ -411,3 +419,132 @@ def test_double_break_3d_and_next_day_gap_stress_identity():
     assert len(odds) == 5
     sim = find_similar_history_days(all_b, bench_df, dt_next.isoformat(), top_n=5, exclude_recent=15)
     assert isinstance(sim, pd.DataFrame)
+
+
+# ---------------------------------------------------------------------------
+# P0 Re-Audit Fixes: First-occurrence tags, split midterm RPS120/250,
+# stage2 breadth/strategy parity, and configurable VCP thresholds
+# ---------------------------------------------------------------------------
+
+def test_p0_audit_fixes_alignment_and_first_tags():
+    c = _make_db()
+    dates = _weekday_dates(310, start=date(2024, 1, 2))
+    d_305 = dates[305].isoformat()
+    d_306 = dates[306].isoformat()
+    d_309 = dates[309].isoformat()
+
+    # Stock A: monthly_reversal triggers first on idx 305 (3rd day above ma250_full) and continues on idx 306
+    a_bars = []
+    for i in range(310):
+        if i < 303:
+            cl = 15.0 - (i / 303.0) * 5.0  # steadily below ma250_full
+        else:
+            cl = 13.5 + (i - 303) * 0.30   # crosses above ma250_full on idx 303 -> 3rd day on idx 305!
+        a_bars.append((cl - 0.1, cl + 0.15, cl - 0.15, cl, 180_000, cl * 180_000))
+    a_rps = {idx: (89.0, 82.0, 70.0) for idx in range(295, 310)}
+    _insert_bars_on_dates(c, "sz000501", "月反首现", dates, a_bars, rps_rows=a_rps)
+
+    # Stock B: rps_pullback triggers first on idx 305 (首踩) and again on idx 306 (再踩)
+    b_closes: list[float] = []
+    for i in range(310):
+        if i < 295:
+            cl = 10.0 * (1.002 ** i)
+        elif i < 305:
+            # Accelerate +2.5%/day so close stays >6% above MA10/20/30/50 every day before idx 305
+            cl = b_closes[-1] * 1.025
+        elif i in (305, 306):
+            # Pull back squarely onto MA10 (mean of last 9 closes -> cl == ma10)
+            cl = sum(b_closes[-9:]) / 9.0
+        else:
+            cl = b_closes[-1] * 1.01
+        b_closes.append(cl)
+    b_bars = [(cl * 0.995, cl * 1.01, cl * 0.99, cl, 150_000, cl * 150_000) for cl in b_closes]
+    b_rps = {idx: (94.0, 95.0, 96.0) for idx in range(295, 310)}
+    _insert_bars_on_dates(c, "sh600502", "首踩再踩", dates, b_bars, rps_rows=b_rps)
+
+    # Stock C: midterm_adjust with RPS120=84 (between 80 and 90), RPS250=93, RPS50=75, close slightly above MA50
+    c_bars = []
+    for i in range(310):
+        cl = 10.0 + i * 0.04 if i < 260 else 20.4 + (i - 260) * 0.005
+        if i == 309:
+            cl = 20.80  # ~ +1.3% above MA50
+        c_bars.append((cl, cl * 1.01, cl * 0.99, cl, 120_000, cl * 120_000))
+    _insert_bars_on_dates(c, "sz000503", "放宽中期", dates, c_bars, rps_rows={309: (75.0, 84.0, 93.0)})
+
+    # Stock D: stage2_trend steady exponential uptrend
+    d_bars = [(10.0 * (1.0035 ** i) * 0.995, 10.0 * (1.0035 ** i) * 1.01,
+               10.0 * (1.0035 ** i) * 0.99, 10.0 * (1.0035 ** i), 150_000, 2e6)
+              for i in range(310)]
+    _insert_bars_on_dates(c, "sh600504", "二阶段对齐", dates, d_bars, rps_rows={309: (92.0, 93.0, 94.0)})
+
+    refresh_stock_pool(c)
+
+    # 1. Monthly reversal 首现 vs 延续 & single-date == history idempotency
+    calc_pattern_strategies_history(c, d_305, d_306)
+    mr_305 = c.execute(
+        "SELECT signal_note FROM strategy_signals_daily WHERE trade_date=? AND symbol='sz000501' AND strategy='monthly_reversal'",
+        [d_305],
+    ).fetchone()
+    mr_306 = c.execute(
+        "SELECT signal_note FROM strategy_signals_daily WHERE trade_date=? AND symbol='sz000501' AND strategy='monthly_reversal'",
+        [d_306],
+    ).fetchone()
+    assert mr_305 is not None and mr_305[0].startswith("首现 · ")
+    assert mr_306 is not None and mr_306[0].startswith("延续 · ")
+
+    # Re-run single date d_306 and confirm it STILL sees d_305 and tags 延续 ·
+    calc_pattern_strategies(c, d_306)
+    mr_306_single = c.execute(
+        "SELECT signal_note FROM strategy_signals_daily WHERE trade_date=? AND symbol='sz000501' AND strategy='monthly_reversal'",
+        [d_306],
+    ).fetchone()
+    assert mr_306_single == mr_306
+
+    # 2. RPS pullback 首踩 vs 再踩
+    calc_pattern_strategies_history(c, d_305, d_306)
+    pb_305 = c.execute(
+        "SELECT signal_note FROM strategy_signals_daily WHERE trade_date=? AND symbol='sh600502' AND strategy='rps_pullback'",
+        [d_305],
+    ).fetchone()
+    pb_306 = c.execute(
+        "SELECT signal_note FROM strategy_signals_daily WHERE trade_date=? AND symbol='sh600502' AND strategy='rps_pullback'",
+        [d_306],
+    ).fetchone()
+    assert pb_305 is not None and pb_305[0].startswith("首踩 · ")
+    assert pb_306 is not None and pb_306[0].startswith("再踩 · ")
+
+    # 3. midterm_adjust independent RPS120/250 + signed MA50 deviation
+    calc_pattern_strategies(c, d_309)  # default midterm_rps120_min=90 -> sz000503 (RPS120=84) excluded
+    assert c.execute(
+        "SELECT COUNT(*) FROM strategy_signals_daily WHERE trade_date=? AND symbol='sz000503' AND strategy='midterm_adjust'",
+        [d_309],
+    ).fetchone()[0] == 0
+
+    calc_pattern_strategies(c, d_309, cfg={"midterm_rps120_min": 80.0, "midterm_rps250_min": 90.0})
+    mt_note = c.execute(
+        "SELECT signal_note FROM strategy_signals_daily WHERE trade_date=? AND symbol='sz000503' AND strategy='midterm_adjust'",
+        [d_309],
+    ).fetchone()
+    assert mt_note is not None and "MA50 (+" in mt_note[0]
+
+    # Backward compat with legacy midterm_rps_long_min
+    calc_pattern_strategies(c, d_309, cfg={"midterm_rps_long_min": 80.0})
+    assert c.execute(
+        "SELECT COUNT(*) FROM strategy_signals_daily WHERE trade_date=? AND symbol='sz000503' AND strategy='midterm_adjust'",
+        [d_309],
+    ).fetchone()[0] == 1
+
+    # 4. stage2_count in market_breadth_daily strictly matches stage2_trend count under custom pattern_cfg
+    custom_pcfg = {"stage2_up_days": 30, "stage2_above_low_min": 1.40, "stage2_near_high_min": 0.85}
+    calc_pattern_strategies(c, d_309, cfg=custom_pcfg)
+    calc_market_breadth(c, d_309, pattern_cfg=custom_pcfg)
+    strat_stage2 = c.execute(
+        "SELECT COUNT(*) FROM strategy_signals_daily WHERE trade_date=? AND strategy='stage2_trend'",
+        [d_309],
+    ).fetchone()[0]
+    breadth_stage2 = c.execute(
+        "SELECT stage2_count FROM market_breadth_daily WHERE trade_date=?",
+        [d_309],
+    ).fetchone()[0]
+    assert strat_stage2 == breadth_stage2 and strat_stage2 >= 1
+

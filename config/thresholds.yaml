@@ -49,12 +49,15 @@ patterns:
   pocket_pivot_ma_dist_max: 8.0    # 口袋支点：最低价距 MA10/MA20/MA50 最大偏离 %（防止高位加速段误触发）
   pullback_rps_min: 90.0           # RPS翻红回踩：双线/三线翻红阈值
   pullback_ma_tol_pct: 2.0         # RPS翻红回踩：距 MA10/20/30/50 均线偏离容差 %（严格可设 1.0）
-  midterm_rps_long_min: 90.0       # 中期调整：RPS120 与 RPS250 下限
+  midterm_rps120_min: 90.0         # 中期调整：RPS120 下限（按西湖原文可适当放宽至 80）
+  midterm_rps250_min: 90.0         # 中期调整：RPS250 下限
   midterm_rps50_max: 90.0          # 中期调整：RPS50 上限（短期充分休整）
   midterm_ma50_tol_pct: 3.5        # 中期调整：距 MA50 支撑偏离容差 %
   monthly_rev_rps50_min: 85.0      # 月线反转：RPS50 下限
   monthly_rev_near_h120: 0.90      # 月线反转：最高价 / 120日最高价 下限
   strong_new_high_ratio: 0.90      # 强势股新增：收盘价进入 250日最高价 90% 阈值
+  vcp_rps120_min: 85.0             # VCP波动收窄：RPS120 下限
+  vcp_near_h120: 0.85              # VCP波动收窄：收盘价 / 120日最高价 下限
   vcp_short_amp_ratio: 0.55        # VCP波动收窄：近10日振幅 / 近30日振幅 上限
   vcp_vol_shrink_max: 0.65         # VCP波动收窄：近5日均量 / 前20日均量 上限
 

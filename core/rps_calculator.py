@@ -607,13 +607,30 @@ def calc_market_trin(con: duckdb.DuckDBPyConnection, target_date: str) -> int:
 # Full-market breadth & 2026 double-extreme timing radar (market_breadth_daily)
 # ---------------------------------------------------------------------------
 
-_SQL_MARKET_BREADTH = """
-WITH stock_hist AS (
-    -- 扫全量 v_stock_qfq 确保 bar_cnt 与 250 日均线/极值无截断误差；
-    -- 仅限定 <= $end_date，保证单日与历史区间计算在 $end_date 当天完全一致
+_SQL_MARKET_BREADTH_TMPL = """
+WITH full_bars AS (
+    -- 全历史真实上市交易日数 true_bar_cnt，避免增量窗口低估上市天数
+    SELECT
+        k.symbol,
+        k.date                                                                 AS trade_date,
+        ROW_NUMBER() OVER (PARTITION BY k.symbol ORDER BY k.date)              AS true_bar_cnt
+    FROM raw_kline_daily k
+    JOIN stock_pool sp ON sp.symbol = k.symbol
+    WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
+      AND sp.name IS NOT NULL
+      AND sp.name NOT LIKE '%ST%'
+      AND sp.name NOT LIKE '%退%'
+      AND k.volume > 0
+      AND k.close  > 0
+      AND k.date  <= CAST($end_date AS DATE)
+),
+stock_hist AS (
+    -- 回看 750 自然日（≈500 交易日，2 倍年线缓冲）同时覆盖长期停牌、250 日均线/极值、MA200 连续 N 日斜率与 3 日双破窗口，
+    -- 单日增量无需全表重扫多年 v_stock_qfq，且与全历史回填严格一致
     SELECT
         q.date                                                                 AS trade_date,
         q.symbol,
+        fb.true_bar_cnt,
         CAST(q.close AS DOUBLE)                                                AS close_qfq,
         CAST(q.high  AS DOUBLE)                                                AS high_qfq,
         CAST(q.low   AS DOUBLE)                                                AS low_qfq,
@@ -630,13 +647,14 @@ WITH stock_hist AS (
     FROM v_stock_qfq q
     JOIN stock_pool      sp ON sp.symbol = q.symbol
     JOIN raw_kline_daily k  ON k.symbol  = q.symbol AND k.date = q.date
-    WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
+    JOIN full_bars       fb ON fb.symbol = q.symbol AND fb.trade_date = q.date
+    WHERE q.date BETWEEN CAST($start_date AS DATE) - INTERVAL 750 DAY AND CAST($end_date AS DATE)
+      AND (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
       AND sp.name IS NOT NULL
       AND sp.name NOT LIKE '%ST%'
       AND sp.name NOT LIKE '%退%'
       AND k.volume > 0
       AND q.close  > 0
-      AND q.date  <= CAST($end_date AS DATE)
     WINDOW w AS (PARTITION BY q.symbol ORDER BY q.date)
 ),
 slope_enriched AS (
@@ -644,8 +662,8 @@ slope_enriched AS (
         s.*,
         MIN(s.ma200 - s.prev_ma200) OVER (
             PARTITION BY s.symbol ORDER BY s.trade_date
-            ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
-        ) AS min_ma200_slope_20d
+            ROWS BETWEEN {stage2_up_preceding} PRECEDING AND CURRENT ROW
+        ) AS min_ma200_slope_nd
     FROM (
         SELECT
             sh.*,
@@ -654,30 +672,32 @@ slope_enriched AS (
     ) s
 ),
 daily_agg AS (
+    -- 仅聚合 [start_date - 30 天, end_date] 区间，确保跨春节长假后 LAG(1) 与 3 日滚动双破窗口无边界误差
     SELECT
         trade_date,
         COUNT(*)                                                                               AS eligible_total,
-        COUNT(*) FILTER (WHERE bar_cnt >= 20)                                                  AS eligible_ma20_total,
-        COUNT(*) FILTER (WHERE bar_cnt >= 50)                                                  AS eligible_ma50_total,
-        COUNT(*) FILTER (WHERE bar_cnt >= 120)                                                 AS eligible_ma120_total,
-        COUNT(*) FILTER (WHERE bar_cnt >  60)                                                  AS eligible_strong_total,
-        COUNT(*) FILTER (WHERE bar_cnt >  250)                                                 AS eligible_250_total,
-        COUNT(*) FILTER (WHERE bar_cnt >= 20  AND close_qfq > ma20)                            AS above_ma20_count,
-        COUNT(*) FILTER (WHERE bar_cnt >= 50  AND close_qfq > ma50)                            AS above_ma50_count,
-        COUNT(*) FILTER (WHERE bar_cnt >= 120 AND close_qfq > ma120)                           AS above_ma120_count,
-        COUNT(*) FILTER (WHERE bar_cnt >  250 AND close_qfq > ma250)                           AS above_ma250_count,
-        COUNT(*) FILTER (WHERE bar_cnt >  250 AND high_qfq >= hhv250)                          AS nh250_count,
-        COUNT(*) FILTER (WHERE bar_cnt >  250 AND low_qfq  <  prev_llv250)                     AS nl250_count,
-        COUNT(*) FILTER (WHERE bar_cnt >  60  AND close_qfq >= hhv250 * 0.9)                   AS strong_250_count,
+        COUNT(*) FILTER (WHERE true_bar_cnt >= 20  AND bar_cnt >= 20)                          AS eligible_ma20_total,
+        COUNT(*) FILTER (WHERE true_bar_cnt >= 50  AND bar_cnt >= 50)                          AS eligible_ma50_total,
+        COUNT(*) FILTER (WHERE true_bar_cnt >= 120 AND bar_cnt >= 120)                         AS eligible_ma120_total,
+        COUNT(*) FILTER (WHERE true_bar_cnt >  60  AND bar_cnt >  60)                          AS eligible_strong_total,
+        COUNT(*) FILTER (WHERE true_bar_cnt >  250 AND bar_cnt >  250)                         AS eligible_250_total,
+        COUNT(*) FILTER (WHERE true_bar_cnt >= 20  AND bar_cnt >= 20  AND close_qfq > ma20)    AS above_ma20_count,
+        COUNT(*) FILTER (WHERE true_bar_cnt >= 50  AND bar_cnt >= 50  AND close_qfq > ma50)    AS above_ma50_count,
+        COUNT(*) FILTER (WHERE true_bar_cnt >= 120 AND bar_cnt >= 120 AND close_qfq > ma120)   AS above_ma120_count,
+        COUNT(*) FILTER (WHERE true_bar_cnt >  250 AND bar_cnt >  250 AND close_qfq > ma250)   AS above_ma250_count,
+        COUNT(*) FILTER (WHERE true_bar_cnt >  250 AND bar_cnt >  250 AND high_qfq >= hhv250)  AS nh250_count,
+        COUNT(*) FILTER (WHERE true_bar_cnt >  250 AND bar_cnt >  250 AND low_qfq  <  prev_llv250) AS nl250_count,
+        COUNT(*) FILTER (WHERE true_bar_cnt >  60  AND bar_cnt >  60  AND close_qfq >= hhv250 * $strong_high_ratio) AS strong_250_count,
         COUNT(*) FILTER (
-            WHERE bar_cnt > 250
+            WHERE true_bar_cnt >= {stage2_min_bars} AND bar_cnt >= {stage2_min_bars}
               AND close_qfq > ma50 AND ma50 > ma150 AND ma150 > ma200
-              AND min_ma200_slope_20d > 0
+              AND min_ma200_slope_nd > 0
               AND llv200 > 0 AND hhv250 > 0
-              AND close_qfq >= llv200 * 1.30
-              AND close_qfq >= hhv250 * 0.75
+              AND close_qfq >= llv200 * $stage2_above_low_min
+              AND close_qfq >= hhv250 * $stage2_near_high_min
         )                                                                                      AS stage2_count
     FROM slope_enriched
+    WHERE trade_date >= CAST($start_date AS DATE) - INTERVAL 30 DAY
     GROUP BY trade_date
 ),
 metrics AS (
@@ -730,27 +750,43 @@ def calc_market_breadth_history(
     start_date: str,
     end_date: str,
     radar_cfg: dict | None = None,
+    pattern_cfg: dict | None = None,
 ) -> int:
     """计算全市场宽度全景图与双极值择时雷达（market_breadth_daily）。
 
     剔除北交所、ST/退市整理股，按个股真实上市交易日数动态归一化分母，
+    并与 strategy_signals_daily 的 stage2_trend 共享同一套参数与边界口径，
     保证单日增量与全量历史回填结果严格一致。
     """
-    cfg = radar_cfg or {}
-    ma50_low = float(cfg.get("ma50_extreme_low", 5.0))
-    nh_nl_low = float(cfg.get("nh_nl_extreme_low", -50.0))
+    rcfg = radar_cfg or {}
+    pcfg = pattern_cfg or {}
+    ma50_low = float(rcfg.get("ma50_extreme_low", 5.0))
+    nh_nl_low = float(rcfg.get("nh_nl_extreme_low", -50.0))
+    stage2_up_days = max(1, int(pcfg.get("stage2_up_days", 20)))
+    stage2_min_bars = max(251, 200 + stage2_up_days)
+    stage2_above_low_min = float(pcfg.get("stage2_above_low_min", 1.30))
+    stage2_near_high_min = float(pcfg.get("stage2_near_high_min", 0.75))
+    strong_high_ratio = float(pcfg.get("strong_new_high_ratio", 0.90))
+
+    sql = _SQL_MARKET_BREADTH_TMPL.format(
+        stage2_up_preceding=stage2_up_days - 1,
+        stage2_min_bars=stage2_min_bars,
+    )
 
     con.execute(
         "DELETE FROM market_breadth_daily WHERE trade_date BETWEEN $1 AND $2",
         [start_date, end_date],
     )
     con.execute(
-        _SQL_MARKET_BREADTH,
+        sql,
         {
             "start_date": start_date,
             "end_date": end_date,
             "ma50_extreme_low": ma50_low,
             "nh_nl_extreme_low": nh_nl_low,
+            "stage2_above_low_min": stage2_above_low_min,
+            "stage2_near_high_min": stage2_near_high_min,
+            "strong_high_ratio": strong_high_ratio,
         },
     )
     row = con.execute(
@@ -764,7 +800,10 @@ def calc_market_breadth(
     con: duckdb.DuckDBPyConnection,
     target_date: str,
     radar_cfg: dict | None = None,
+    pattern_cfg: dict | None = None,
 ) -> int:
     """单日计算 = 历史区间计算的单日子集，保证增量与回填完全一致。"""
-    return calc_market_breadth_history(con, target_date, target_date, radar_cfg=radar_cfg)
+    return calc_market_breadth_history(
+        con, target_date, target_date, radar_cfg=radar_cfg, pattern_cfg=pattern_cfg
+    )
 

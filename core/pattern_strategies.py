@@ -47,19 +47,19 @@ STRATEGY_META: dict[str, dict[str, str]] = {
     "rps_pullback": {
         "label": "RPS翻红回踩",
         "group": "xihu",
-        "desc": "RPS50/120/250 至少双线翻红(≥90) + 收盘回踩 MA10/20/30/50 均线容差带内",
+        "desc": "RPS50/120/250 至少双线翻红(≥90) + 收盘回踩 MA10/20/30/50 均线容差带，自动标注10日内首踩/再踩",
         "default_sort": "RPS120",
     },
     "midterm_adjust": {
         "label": "中期调整潜伏",
         "group": "xihu",
-        "desc": "长强短休：RPS120 & RPS250 ≥ 90 且 RPS50 < 90 + 贴近 MA50 支撑位",
+        "desc": "长强短休：RPS120/RPS250 独立高强且 RPS50 < 90 + 贴近 MA50 支撑位（显示正负偏离）",
         "default_sort": "RPS250",
     },
     "monthly_reversal": {
         "label": "月线反转",
         "group": "xihu",
-        "desc": "RPS50 ≥ 85 + 站上年线(近30日站上3~29天) + 近30日创50日新高 + 接近120日高点",
+        "desc": "RPS50 ≥ 85 + 满年线后站上 MA250(近30日站上3~29天) + 近30日创50日新高 + 接近120日高点，标注30日首现/延续",
         "default_sort": "RPS50",
     },
     "strong_new_entry": {
@@ -143,17 +143,22 @@ DEFAULT_PATTERN_CFG: dict[str, float] = {
     "pocket_pivot_ma_dist_max": 8.0,
     "pullback_rps_min": 90.0,
     "pullback_ma_tol_pct": 2.0,
-    "midterm_rps_long_min": 90.0,
+    "midterm_rps120_min": 90.0,
+    "midterm_rps250_min": 90.0,
     "midterm_rps50_max": 90.0,
     "midterm_ma50_tol_pct": 3.5,
     "monthly_rev_rps50_min": 85.0,
     "monthly_rev_near_h120": 0.90,
     "strong_new_high_ratio": 0.90,
+    "vcp_rps120_min": 85.0,
+    "vcp_near_h120": 0.85,
     "vcp_short_amp_ratio": 0.55,
     "vcp_vol_shrink_max": 0.65,
 }
 
-# 550 自然日 ≈ 360 个交易日，确保单日增量计算也能完整覆盖 MA250 + 60 日窗口（309 根 K 线）及长假/停牌缓冲
+# 750 自然日 ≈ 500 个交易日（2 倍年线缓冲），确保单日增量计算在长假/较长停牌下也能完整覆盖：
+# - MA250 + 60 日窗口（回踩年线需 309 根 K 线）
+# - 月线反转 30 日首现回看（279 + 30 = 309 根 K 线）
 _SQL_PATTERN_STRATEGIES_TMPL = """
 WITH full_bars AS (
     -- 按全历史有成交日线计算个股真实上市交易日数 true_bar_cnt，避免局部日期回看截断上市天数
@@ -187,7 +192,7 @@ base AS (
     JOIN stock_pool      sp ON sp.symbol = q.symbol
     JOIN raw_kline_daily k  ON k.symbol  = q.symbol AND k.date = q.date
     JOIN full_bars       fb ON fb.symbol = q.symbol AND fb.trade_date = q.date
-    WHERE q.date BETWEEN CAST($start_date AS DATE) - INTERVAL 550 DAY AND CAST($end_date AS DATE)
+    WHERE q.date BETWEEN CAST($start_date AS DATE) - INTERVAL 750 DAY AND CAST($end_date AS DATE)
       AND (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
       AND sp.name IS NOT NULL
       AND sp.name NOT LIKE '%ST%'
@@ -240,8 +245,9 @@ win2 AS (
         LAG(w1.high250, 1) OVER w2                                             AS prev_high250,
         -- MA200 单日斜率（供二阶段连续 N 日抬升校验）
         w1.ma200 - LAG(w1.ma200, 1) OVER w2                                    AS ma200_diff,
-        -- 月线反转辅助标志
-        CASE WHEN w1.close_qfq > w1.ma250  THEN 1 ELSE 0 END                   AS is_above_ma250,
+        -- 月线反转辅助标志：严格使用满 250 日的 ma250_full，杜绝未满年线的伪年线污染 30 日计数
+        CASE WHEN w1.ma250_full IS NOT NULL AND w1.close_qfq > w1.ma250_full
+             THEN 1 ELSE 0 END                                                 AS is_above_ma250,
         CASE WHEN w1.high_qfq >= w1.high50 THEN 1 ELSE 0 END                   AS is_nh50,
         -- 口袋支点：前 10 个交易日内真跌日(close < prev_close)的最大成交量；
         -- 前 10 日全阳时返回 NULL（严禁回退为 0，避免零值边界误触发）
@@ -276,7 +282,10 @@ win3 AS (
     FROM win2 w2
     WINDOW w3 AS (PARTITION BY w2.symbol ORDER BY w2.trade_date)
 ),
-feat AS (
+win_rps AS (
+    -- 额外回看 100 自然日（≈68 个交易日，跨春节+停牌仍稳覆 30 交易日）关联 RPS，以便计算：
+    -- 1. 月线反转 30 日首现（西湖公式 9：BARSSINCEN(cond, 30) = 0）
+    -- 2. RPS 翻红回踩 10 日首踩（解决通达信无法区分首次/再踩的痛点）
     SELECT
         w3.*,
         COALESCE(r.close_bfq,  bfq.close)      AS close_bfq,
@@ -285,27 +294,67 @@ feat AS (
         COALESCE(r.floatmv,    bfq.floatmv)    AS floatmv,
         r.rps50,
         r.rps120,
-        r.rps250
+        r.rps250,
+        CASE WHEN w3.true_bar_cnt >= 279 AND w3.bar_cnt >= 279
+              AND r.rps50 >= $monthly_rev_rps50_min
+              AND w3.ma250_full IS NOT NULL AND w3.close_qfq > w3.ma250_full
+              AND w3.nh50_cnt_30d >= 1
+              AND w3.above_ma250_cnt_30d BETWEEN 3 AND 29
+              AND w3.high120 > 0
+              AND w3.high_qfq >= w3.high120 * $monthly_rev_near_h120
+             THEN 1 ELSE 0 END                 AS is_monthly_rev_day,
+        CASE WHEN w3.bar_cnt >= 50
+              AND w3.ma10 > 0 AND w3.ma20 > 0 AND w3.ma30 > 0 AND w3.ma50 > 0
+              AND (
+                    CASE WHEN COALESCE(r.rps50,  0) >= $pullback_rps_min THEN 1 ELSE 0 END
+                  + CASE WHEN COALESCE(r.rps120, 0) >= $pullback_rps_min THEN 1 ELSE 0 END
+                  + CASE WHEN COALESCE(r.rps250, 0) >= $pullback_rps_min THEN 1 ELSE 0 END
+              ) >= 2
+              AND LEAST(
+                      ABS(w3.close_qfq / w3.ma10 - 1),
+                      ABS(w3.close_qfq / w3.ma20 - 1),
+                      ABS(w3.close_qfq / w3.ma30 - 1),
+                      ABS(w3.close_qfq / w3.ma50 - 1)
+                  ) * 100 <= $pullback_ma_tol_pct
+             THEN 1 ELSE 0 END                 AS is_rps_pullback_day
     FROM win3 w3
     LEFT JOIN rps_stock_daily r
            ON r.symbol = w3.symbol AND r.trade_date = w3.trade_date
     LEFT JOIN v_stock_bfq bfq
            ON bfq.symbol = w3.symbol AND bfq.date = w3.trade_date
-    WHERE w3.trade_date BETWEEN CAST($start_date AS DATE) AND CAST($end_date AS DATE)
+    WHERE w3.trade_date BETWEEN CAST($start_date AS DATE) - INTERVAL 100 DAY AND CAST($end_date AS DATE)
+),
+feat_win AS (
+    SELECT
+        wr.*,
+        COALESCE(SUM(wr.is_monthly_rev_day) OVER (
+            PARTITION BY wr.symbol ORDER BY wr.trade_date
+            ROWS BETWEEN 29 PRECEDING AND 1 PRECEDING
+        ), 0)                                                                  AS monthly_rev_prev_29d,
+        COALESCE(SUM(wr.is_rps_pullback_day) OVER (
+            PARTITION BY wr.symbol ORDER BY wr.trade_date
+            ROWS BETWEEN 9 PRECEDING AND 1 PRECEDING
+        ), 0)                                                                  AS rps_pullback_prev_9d
+    FROM win_rps wr
+),
+feat AS (
+    SELECT *
+    FROM feat_win
+    WHERE trade_date BETWEEN CAST($start_date AS DATE) AND CAST($end_date AS DATE)
 ),
 signals AS (
     -- =======================================================================
     -- 西湖趋势买点（7 个策略）
     -- =======================================================================
 
-    -- 1. 股票魔法师二阶段
+    -- 1. 股票魔法师二阶段（与 market_breadth_daily.stage2_count 严格同口径）
     SELECT
         trade_date, 'stage2_trend' AS strategy, symbol, name,
         close_bfq, change_pct, turnover, amount, floatmv, rps50, rps120, rps250,
         '二阶段 · 距年高' || CAST(ROUND(close_qfq / NULLIF(high250, 0) * 100, 1) AS VARCHAR) || '%'
             AS signal_note
     FROM feat
-    WHERE true_bar_cnt >= 250 AND bar_cnt >= 250
+    WHERE true_bar_cnt >= {stage2_min_bars} AND bar_cnt >= {stage2_min_bars}
       AND close_qfq > ma50 AND ma50 > ma150 AND ma150 > ma200
       AND min_ma200_diff_nd > 0
       AND low200 > 0 AND high250 > 0
@@ -339,14 +388,15 @@ signals AS (
 
     UNION ALL
 
-    -- 3. RPS 翻红回踩均线买点
+    -- 3. RPS 翻红回踩均线买点（区分 10 日内首踩 / 再踩，并标注三线红回踩 MA50 偏弱提示）
     SELECT
         trade_date, 'rps_pullback' AS strategy, symbol, name,
         close_bfq, change_pct, turnover, amount, floatmv, rps50, rps120, rps250,
-        CASE WHEN COALESCE(rps50, 0)  >= $pullback_rps_min
-              AND COALESCE(rps120, 0) >= $pullback_rps_min
-              AND COALESCE(rps250, 0) >= $pullback_rps_min
-             THEN '三线红回踩' ELSE '双线红回踩' END
+        CASE WHEN rps_pullback_prev_9d = 0 THEN '首踩 · ' ELSE '再踩 · ' END
+        || CASE WHEN COALESCE(rps50, 0)  >= $pullback_rps_min
+                 AND COALESCE(rps120, 0) >= $pullback_rps_min
+                 AND COALESCE(rps250, 0) >= $pullback_rps_min
+                THEN '三线红回踩' ELSE '双线红回踩' END
         || CASE
              WHEN ABS(close_qfq / ma10 - 1) <= ABS(close_qfq / ma20 - 1)
               AND ABS(close_qfq / ma10 - 1) <= ABS(close_qfq / ma30 - 1)
@@ -362,56 +412,45 @@ signals AS (
                   || CAST(ROUND((close_qfq / ma30 - 1) * 100, 1) AS VARCHAR) || '%)'
              ELSE 'MA50 (' || CASE WHEN close_qfq >= ma50 THEN '+' ELSE '' END
                   || CAST(ROUND((close_qfq / ma50 - 1) * 100, 1) AS VARCHAR) || '%)'
+                  || CASE WHEN COALESCE(rps50, 0)  >= $pullback_rps_min
+                           AND COALESCE(rps120, 0) >= $pullback_rps_min
+                           AND COALESCE(rps250, 0) >= $pullback_rps_min
+                          THEN '[偏弱]' ELSE '' END
            END
             AS signal_note
     FROM feat
-    WHERE bar_cnt >= 50
-      AND ma10 > 0 AND ma20 > 0 AND ma30 > 0 AND ma50 > 0
-      AND (
-            CASE WHEN COALESCE(rps50,  0) >= $pullback_rps_min THEN 1 ELSE 0 END
-          + CASE WHEN COALESCE(rps120, 0) >= $pullback_rps_min THEN 1 ELSE 0 END
-          + CASE WHEN COALESCE(rps250, 0) >= $pullback_rps_min THEN 1 ELSE 0 END
-      ) >= 2
-      AND LEAST(
-              ABS(close_qfq / ma10 - 1),
-              ABS(close_qfq / ma20 - 1),
-              ABS(close_qfq / ma30 - 1),
-              ABS(close_qfq / ma50 - 1)
-          ) * 100 <= $pullback_ma_tol_pct
+    WHERE is_rps_pullback_day = 1
 
     UNION ALL
 
-    -- 4. 强势股中期调整潜伏
+    -- 4. 强势股中期调整潜伏（RPS120 / RPS250 独立可配 + 显式标注 MA50 正负偏离）
     SELECT
         trade_date, 'midterm_adjust' AS strategy, symbol, name,
         close_bfq, change_pct, turnover, amount, floatmv, rps50, rps120, rps250,
-        '长强短休(RPS50=' || CAST(ROUND(rps50, 1) AS VARCHAR) || ') · 贴MA50'
+        '长强短休(RPS50=' || CAST(ROUND(rps50, 1) AS VARCHAR) || ') · MA50 ('
+        || CASE WHEN close_qfq >= ma50 THEN '+' ELSE '' END
+        || CAST(ROUND((close_qfq / ma50 - 1) * 100, 1) AS VARCHAR) || '%)'
             AS signal_note
     FROM feat
-    WHERE bar_cnt >= 50
+    WHERE true_bar_cnt >= 250 AND bar_cnt >= 50
       AND ma50 > 0
-      AND rps120 >= $midterm_rps_long_min
-      AND rps250 >= $midterm_rps_long_min
+      AND rps120 >= $midterm_rps120_min
+      AND rps250 >= $midterm_rps250_min
       AND rps50  <  $midterm_rps50_max
       AND ABS(close_qfq / ma50 - 1) * 100 <= $midterm_ma50_tol_pct
 
     UNION ALL
 
-    -- 5. 月线反转
+    -- 5. 月线反转（严格 ma250_full + 满 279 根 K 线 + 标注 30 日首现/延续）
     SELECT
         trade_date, 'monthly_reversal' AS strategy, symbol, name,
         close_bfq, change_pct, turnover, amount, floatmv, rps50, rps120, rps250,
-        '站上年线' || CAST(above_ma250_cnt_30d AS VARCHAR) || '天 · RPS50='
+        CASE WHEN monthly_rev_prev_29d = 0 THEN '首现 · ' ELSE '延续 · ' END
+        || '站上年线' || CAST(above_ma250_cnt_30d AS VARCHAR) || '天 · RPS50='
         || CAST(ROUND(rps50, 1) AS VARCHAR)
             AS signal_note
     FROM feat
-    WHERE true_bar_cnt >= 250 AND bar_cnt >= 250
-      AND rps50 >= $monthly_rev_rps50_min
-      AND close_qfq > ma250
-      AND nh50_cnt_30d >= 1
-      AND above_ma250_cnt_30d BETWEEN 3 AND 29
-      AND high120 > 0
-      AND high_qfq >= high120 * $monthly_rev_near_h120
+    WHERE is_monthly_rev_day = 1
 
     UNION ALL
 
@@ -429,7 +468,7 @@ signals AS (
 
     UNION ALL
 
-    -- 7. VCP 波动收窄
+    -- 7. VCP 波动收窄（全部阈值由 YAML 配置驱动）
     SELECT
         trade_date, 'vcp_contraction' AS strategy, symbol, name,
         close_bfq, change_pct, turnover, amount, floatmv, rps50, rps120, rps250,
@@ -438,9 +477,9 @@ signals AS (
             AS signal_note
     FROM feat
     WHERE bar_cnt >= 120
-      AND COALESCE(rps120, 0) >= 85
+      AND COALESCE(rps120, 0) >= $vcp_rps120_min
       AND high120 > 0
-      AND close_qfq >= high120 * 0.85
+      AND close_qfq >= high120 * $vcp_near_h120
       AND low10 > 0 AND low30 > 0 AND high30 > low30
       AND (high10 / low10 - 1) <= (high30 / low30 - 1) * $vcp_short_amp_ratio
       AND vol_ma20_prev > 0
@@ -583,9 +622,18 @@ FROM signals
 def _resolve_params(
     start_date: str, end_date: str, cfg: dict[str, Any] | None
 ) -> tuple[str, dict[str, Any]]:
-    merged = {**DEFAULT_PATTERN_CFG, **(cfg or {})}
+    raw_cfg = dict(cfg or {})
+    # 兼容旧配置键 midterm_rps_long_min
+    if "midterm_rps_long_min" in raw_cfg:
+        raw_cfg.setdefault("midterm_rps120_min", raw_cfg["midterm_rps_long_min"])
+        raw_cfg.setdefault("midterm_rps250_min", raw_cfg["midterm_rps_long_min"])
+    merged = {**DEFAULT_PATTERN_CFG, **raw_cfg}
     stage2_up_days = max(1, int(merged["stage2_up_days"]))
-    sql = _SQL_PATTERN_STRATEGIES_TMPL.format(stage2_up_preceding=stage2_up_days - 1)
+    stage2_min_bars = max(251, 200 + stage2_up_days)
+    sql = _SQL_PATTERN_STRATEGIES_TMPL.format(
+        stage2_up_preceding=stage2_up_days - 1,
+        stage2_min_bars=stage2_min_bars,
+    )
     params = {
         "start_date": start_date,
         "end_date": end_date,
@@ -609,12 +657,15 @@ def _resolve_params(
         "pocket_pivot_ma_dist_max": float(merged["pocket_pivot_ma_dist_max"]),
         "pullback_rps_min": float(merged["pullback_rps_min"]),
         "pullback_ma_tol_pct": float(merged["pullback_ma_tol_pct"]),
-        "midterm_rps_long_min": float(merged["midterm_rps_long_min"]),
+        "midterm_rps120_min": float(merged["midterm_rps120_min"]),
+        "midterm_rps250_min": float(merged["midterm_rps250_min"]),
         "midterm_rps50_max": float(merged["midterm_rps50_max"]),
         "midterm_ma50_tol_pct": float(merged["midterm_ma50_tol_pct"]),
         "monthly_rev_rps50_min": float(merged["monthly_rev_rps50_min"]),
         "monthly_rev_near_h120": float(merged["monthly_rev_near_h120"]),
         "strong_new_high_ratio": float(merged["strong_new_high_ratio"]),
+        "vcp_rps120_min": float(merged["vcp_rps120_min"]),
+        "vcp_near_h120": float(merged["vcp_near_h120"]),
         "vcp_short_amp_ratio": float(merged["vcp_short_amp_ratio"]),
         "vcp_vol_shrink_max": float(merged["vcp_vol_shrink_max"]),
     }

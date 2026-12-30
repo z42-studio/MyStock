@@ -163,7 +163,9 @@ def main(
             row = con.execute("SELECT MIN(date) FROM raw_kline_daily").fetchone()
             start_date = str(row[0]) if row and row[0] else end_date
         click.echo(f"[全市场择时宽度] recompute {start_date} → {end_date}")
-        n = calc_market_breadth_history(con, start_date, end_date, radar_cfg=radar_cfg)
+        n = calc_market_breadth_history(
+            con, start_date, end_date, radar_cfg=radar_cfg, pattern_cfg=patterns_cfg
+        )
         click.echo(f"  {n} rows into market_breadth_daily")
         con.close()
         return
@@ -209,14 +211,16 @@ def main(
         n = calc_market_trin_history(con, start_date, end_date)
         click.echo(f"  {n} rows into market_trin_daily")
 
-        # market_breadth_daily 每年仅 ~240 行且本身全量扫描；未显式指定 --start 时落全历史供五档赔率与相似日检索
+        # market_breadth_daily 每年仅 ~240 行；未显式指定 --start 时落全历史供五档赔率与相似日检索
         if explicit_start:
             breadth_start = start_date
         else:
             min_row = con.execute("SELECT MIN(date) FROM raw_kline_daily").fetchone()
             breadth_start = str(min_row[0]) if min_row and min_row[0] else start_date
         click.echo(f"[全市场择时宽度] history {breadth_start} → {end_date}")
-        n = calc_market_breadth_history(con, breadth_start, end_date, radar_cfg=radar_cfg)
+        n = calc_market_breadth_history(
+            con, breadth_start, end_date, radar_cfg=radar_cfg, pattern_cfg=patterns_cfg
+        )
         click.echo(f"  {n} rows into market_breadth_daily")
 
         if not skip_sanxianhong:
@@ -273,7 +277,9 @@ def main(
         click.echo(f"  {n} rows")
 
         click.echo(f"[全市场择时宽度] {target_date}")
-        n = calc_market_breadth(con, target_date, radar_cfg=radar_cfg)
+        n = calc_market_breadth(
+            con, target_date, radar_cfg=radar_cfg, pattern_cfg=patterns_cfg
+        )
         click.echo(f"  {n} rows into market_breadth_daily")
 
         if not skip_sanxianhong:
