@@ -17,6 +17,7 @@ MyStock\
 ├── ui\
 ├── sql\
 ├── config\
+├── .streamlit\          可选：浅色投研主题配置（config.toml）
 ├── tdx2db.exe           行情数据同步程序（你提供）
 ├── data\                数据库目录（初始化后生成 tdx.db）
 ├── 启动.bat             一键启动脚本（放在根目录）
@@ -41,7 +42,7 @@ MyStock\
 
 ### 2. 拷贝项目代码
 
-把仓库的 `cli/ core/ ui/ sql/ config/` 直接拷进绿色文件夹**根目录**。
+把仓库的 `cli/ core/ ui/ sql/ config/ .streamlit/` 直接拷进绿色文件夹**根目录**。
 > 运行入口从仓库根目录执行：`python -m cli.run_daily`、
 > `python -m streamlit run ui\streamlit_app.py`，
 > 依赖 cwd 在仓库根（启动.bat 已 `cd /d %~dp0` 处理）。

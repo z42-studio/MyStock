@@ -29,15 +29,26 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent))  # 仓库根，供 import core.*
 
 from ui.stock_table import render_stock_table
+from ui.theme import (
+    apply_plotly_theme,
+    inject_theme_css,
+    render_date_nav,
+    render_page_header,
+    render_sidebar_brand,
+    render_sidebar_db_card,
+    render_sidebar_nav,
+    render_strategy_chips,
+)
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
 st.set_page_config(
-    page_title="A股情绪周期看板",
+    page_title="MyStock · A股动量与择时工作台",
     page_icon="📈",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
 # 通达信二级行业过滤口径（与 load_industry 一致）
@@ -59,6 +70,17 @@ def _db_path_from_args() -> str | None:
         idx = args.index("--db")
         return args[idx + 1]
     except (ValueError, IndexError):
+        return None
+
+
+@st.cache_data(ttl=300)
+def _load_latest_trade_date(_con_id: int, db_path: str) -> str | None:
+    """Return latest trade date in raw_kline_daily (YYYY-MM-DD), or None."""
+    try:
+        con = get_con(db_path)
+        row = con.execute("SELECT CAST(MAX(date) AS VARCHAR) FROM raw_kline_daily").fetchone()
+        return str(row[0])[:10] if row and row[0] else None
+    except Exception:
         return None
 
 
@@ -729,6 +751,7 @@ def render_sentiment(con_id: int, db_path: str) -> None:
                       legend=dict(orientation="h", y=-0.05),
                       margin=dict(l=40, r=20, t=40, b=40),
                       barmode="relative")
+    apply_plotly_theme(fig)
     st.plotly_chart(fig, use_container_width=True)
 
     st.divider()
@@ -819,9 +842,11 @@ def render_sanxianhong(con_id: int, db_path: str) -> None:
         st.warning("sanxianhong_daily 暂无数据，请先运行 `--init-history`")
         return
 
-    # 顶部筛选条
-    c1, c2, c3, c4, c5 = st.columns([2, 1.5, 2, 2, 1])
-    selected_date = c1.selectbox("日期", dates, index=0, key="szh_date")
+    # 顶部日期切换（统一前一日 / 后一日 / 下拉 / 最新）
+    selected_date = render_date_nav(dates, "szh_date", key_prefix="szh")
+
+    # 筛选与排序条
+    c2, c3, c4, c5 = st.columns([1.4, 2.2, 2.0, 0.9])
     version = c2.selectbox("版本", ["strict", "loose"], index=0, key="szh_ver",
                            help="strict: rps50/120/250 全部达标 + h_div_hhv150\nloose: 任一RPS ≥ 阈值 + h_div_hhv250")
     blocks = load_blocks(con_id, db_path, selected_date, version)
@@ -911,23 +936,7 @@ def render_sanxianhong_short(con_id: int, db_path: str) -> None:
         return
 
     # ── 顶部日期切换 + 板块 / 排序 ─────────────────────────────────────
-    if st.session_state.get("szhs_date") not in dates:
-        st.session_state["szhs_date"] = dates[0]
-    idx = dates.index(st.session_state["szhs_date"])
-
-    d1, d2, d3, d4 = st.columns([1, 1, 3, 1])
-    if d1.button("◀ 前一日", use_container_width=True, key="szhs_prev",
-                 disabled=idx >= len(dates) - 1):
-        st.session_state["szhs_date"] = dates[idx + 1]
-        st.rerun()
-    if d2.button("后一日 ▶", use_container_width=True, key="szhs_next",
-                 disabled=idx <= 0):
-        st.session_state["szhs_date"] = dates[idx - 1]
-        st.rerun()
-    if d4.button("最新", use_container_width=True, key="szhs_latest", disabled=idx == 0):
-        st.session_state["szhs_date"] = dates[0]
-        st.rerun()
-    selected_date = d3.selectbox("日期", dates, key="szhs_date", label_visibility="collapsed")
+    selected_date = render_date_nav(dates, "szhs_date", key_prefix="szhs")
 
     # 筛选与排序条（含近高比可选）
     c1, c2, c3, c4, c5 = st.columns([2, 1.5, 1.3, 1.8, 0.9])
@@ -1304,11 +1313,12 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
     fig.add_hline(y=float(radar_cfg["ma50_overheat"]), line_dash="dot", line_color="#DC2626", opacity=0.7, row=4, col=1)
 
     fig.update_layout(
-        height=780,
+        height=800,
         hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        margin=dict(l=48, r=20, t=55, b=30),
+        legend=dict(orientation="h", yanchor="bottom", y=1.05, xanchor="left", x=0),
+        margin=dict(l=48, r=20, t=82, b=30),
     )
+    apply_plotly_theme(fig)
     fig.update_xaxes(type="category", nticks=10)
     st.plotly_chart(fig, use_container_width=True)
 
@@ -1978,26 +1988,7 @@ def render_turnover(con_id: int, db_path: str) -> None:
         st.warning("raw_kline_daily 暂无数据，请先到 ⚙️ 数据管理 初始化行情")
         return
 
-    # dates 按降序（最新在前）。以 selectbox 的 state key(tv_date) 为唯一真相，
-    # 前/后一日按钮直接改写它（keyed widget 实例化前写入才生效）
-    if st.session_state.get("tv_date") not in dates:
-        st.session_state["tv_date"] = dates[0]
-    idx = dates.index(st.session_state["tv_date"])
-
-    bcol1, bcol2, bcol3, bcol4 = st.columns([1, 1, 3, 1])
-    if bcol1.button("◀ 前一日", use_container_width=True, key="tv_prev",
-                    disabled=idx >= len(dates) - 1):
-        st.session_state["tv_date"] = dates[idx + 1]
-        st.rerun()
-    if bcol2.button("后一日 ▶", use_container_width=True, key="tv_next",
-                    disabled=idx <= 0):
-        st.session_state["tv_date"] = dates[idx - 1]
-        st.rerun()
-    if bcol4.button("最新", use_container_width=True, key="tv_latest", disabled=idx == 0):
-        st.session_state["tv_date"] = dates[0]
-        st.rerun()
-    selected_date = bcol3.selectbox("日期", dates, key="tv_date",
-                                    label_visibility="collapsed")
+    selected_date = render_date_nav(dates, "tv_date", key_prefix="tv")
 
     vals = load_turnover_values(con_id, db_path, selected_date)
     if vals.size == 0:
@@ -2139,8 +2130,8 @@ def render_turnover(con_id: int, db_path: str) -> None:
                          ticktext=[f"{t:g}亿" for t in ticks_yi],
                          title="成交额（对数刻度）")
         fig.update_yaxes(title="个股数", gridcolor="rgba(128,128,128,0.2)")
-        fig.update_layout(height=440, margin=dict(l=10, r=10, t=40, b=10),
-                          plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+        fig.update_layout(height=440, margin=dict(l=10, r=10, t=40, b=10))
+        apply_plotly_theme(fig)
         st.plotly_chart(fig, use_container_width=True)
         st.caption(
             f"P50={pcts[50]:.2f} · P90={pcts[90]:.2f} · P95={pcts[95]:.2f}亿 ｜ "
@@ -2165,9 +2156,8 @@ def render_turnover(con_id: int, db_path: str) -> None:
             tfig.update_layout(
                 height=260, margin=dict(l=10, r=10, t=10, b=10),
                 yaxis_title="拐点（亿）", xaxis_title="",
-                plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
             )
-            tfig.update_yaxes(gridcolor="rgba(128,128,128,0.2)")
+            apply_plotly_theme(tfig)
             st.plotly_chart(tfig, use_container_width=True)
             st.caption("断点表示当天未检出有效拐点（分布无明显肩部）。")
 
@@ -2188,9 +2178,8 @@ def render_turnover(con_id: int, db_path: str) -> None:
         fig2.update_layout(
             height=420, margin=dict(l=10, r=10, t=30, b=10),
             yaxis_title=metric, xaxis_title="成交额区间",
-            plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
         )
-        fig2.update_yaxes(gridcolor="rgba(128,128,128,0.2)")
+        apply_plotly_theme(fig2)
         st.plotly_chart(fig2, use_container_width=True)
         with st.expander("明细表"):
             st.dataframe(df, use_container_width=True, hide_index=True)
@@ -2443,23 +2432,7 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
         return
 
     # ── 顶部日期切换（前一日 / 后一日 / 下拉 / 最新）────────────────────
-    if st.session_state.get("vs_date") not in dates:
-        st.session_state["vs_date"] = dates[0]
-    idx = dates.index(st.session_state["vs_date"])
-
-    b1, b2, b3, b4 = st.columns([1, 1, 3, 1])
-    if b1.button("◀ 前一日", use_container_width=True, key="vs_prev",
-                 disabled=idx >= len(dates) - 1):
-        st.session_state["vs_date"] = dates[idx + 1]
-        st.rerun()
-    if b2.button("后一日 ▶", use_container_width=True, key="vs_next",
-                 disabled=idx <= 0):
-        st.session_state["vs_date"] = dates[idx - 1]
-        st.rerun()
-    if b4.button("最新", use_container_width=True, key="vs_latest", disabled=idx == 0):
-        st.session_state["vs_date"] = dates[0]
-        st.rerun()
-    selected_date = b3.selectbox("日期", dates, key="vs_date", label_visibility="collapsed")
+    selected_date = render_date_nav(dates, "vs_date", key_prefix="vs")
 
     if method == "tukey":
         st.caption(
@@ -2597,10 +2570,10 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
                 margin=dict(l=10, r=40, t=20, b=20),
                 xaxis_title="放量占比 (%)" if rank_by == "放量占比" else "放量家数",
                 yaxis_title="",
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
             )
-            bar_fig.update_xaxes(gridcolor="rgba(128,128,128,0.2)")
+            apply_plotly_theme(bar_fig)
+            bar_fig.update_xaxes(showgrid=True, gridcolor="#F1F5F9")
+            bar_fig.update_yaxes(showgrid=False)
             st.plotly_chart(bar_fig, use_container_width=True)
 
             st.dataframe(
@@ -2648,14 +2621,11 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
                 height=420,
                 margin=dict(l=10, r=10, t=30, b=10),
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
                 hovermode="x unified",
             )
-            tfig.update_yaxes(title_text="放量家数", gridcolor="rgba(128,128,128,0.2)",
-                              secondary_y=False)
-            tfig.update_yaxes(title_text="全市场放量占比 (%)", showgrid=False,
-                              secondary_y=True)
+            apply_plotly_theme(tfig)
+            tfig.update_yaxes(title_text="放量家数", secondary_y=False)
+            tfig.update_yaxes(title_text="全市场放量占比 (%)", showgrid=False, secondary_y=True)
             st.plotly_chart(tfig, use_container_width=True)
             st.caption("堆叠柱：当日放量上涨（红）与放量下跌/平盘（绿）家数；蓝线：放量家数占当日全市场个股比例。")
 
@@ -2817,23 +2787,7 @@ def render_patterns(con_id: int, db_path: str) -> None:
         return
 
     # ── 顶部日期切换 ────────────────────────────────────────────────────
-    if st.session_state.get("pt_date") not in dates:
-        st.session_state["pt_date"] = dates[0]
-    idx = dates.index(st.session_state["pt_date"])
-
-    b1, b2, b3, b4 = st.columns([1, 1, 3, 1])
-    if b1.button("◀ 前一日", use_container_width=True, key="pt_prev",
-                 disabled=idx >= len(dates) - 1):
-        st.session_state["pt_date"] = dates[idx + 1]
-        st.rerun()
-    if b2.button("后一日 ▶", use_container_width=True, key="pt_next",
-                 disabled=idx <= 0):
-        st.session_state["pt_date"] = dates[idx - 1]
-        st.rerun()
-    if b4.button("最新", use_container_width=True, key="pt_latest", disabled=idx == 0):
-        st.session_state["pt_date"] = dates[0]
-        st.rerun()
-    selected_date = b3.selectbox("日期", dates, key="pt_date", label_visibility="collapsed")
+    selected_date = render_date_nav(dates, "pt_date", key_prefix="pt")
 
     xihu_keys = [k for k, v in _PATTERN_META.items() if v.get("group") == "xihu"]
     seq_keys = [k for k, v in _PATTERN_META.items() if v.get("group") != "xihu"]
@@ -2843,17 +2797,16 @@ def render_patterns(con_id: int, db_path: str) -> None:
         "基于前复权 OHLC，已剔除北交所、ST/退与停牌日。"
     )
 
-    # ── 当日各策略命中家数概览（按西湖 / Sequoia-X 分组展示）────────────
+    # ── 当日各策略命中家数概览（按西湖 / Sequoia-X 分组卡片展示，不截断标签）──
     counts = load_pattern_counts(con_id, db_path, selected_date)
-    st.markdown("**西湖趋势买点**")
-    xm_cols = st.columns(len(xihu_keys))
-    for col, skey in zip(xm_cols, xihu_keys):
-        col.metric(_PATTERN_META[skey]["label"], f"{counts.get(skey, 0)}")
-
-    st.markdown("**Sequoia-X K线形态**")
-    sm_cols = st.columns(len(seq_keys))
-    for col, skey in zip(sm_cols, seq_keys):
-        col.metric(_PATTERN_META[skey]["label"], f"{counts.get(skey, 0)}")
+    render_strategy_chips(
+        f"西湖趋势买点（{len(xihu_keys)}）",
+        [(_PATTERN_META[k]["label"], counts.get(k, 0)) for k in xihu_keys],
+    )
+    render_strategy_chips(
+        f"Sequoia-X K线形态（{len(seq_keys)}）",
+        [(_PATTERN_META[k]["label"], counts.get(k, 0)) for k in seq_keys],
+    )
 
     tab_list, tab_trend = st.tabs([
         "📋 策略选股明细",
@@ -3024,11 +2977,9 @@ def render_patterns(con_id: int, db_path: str) -> None:
                 margin=dict(l=10, r=10, t=30, b=10),
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
                 yaxis_title="命中家数",
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
                 hovermode="x unified",
             )
-            pfig.update_yaxes(gridcolor="rgba(128,128,128,0.2)")
+            apply_plotly_theme(pfig)
             st.plotly_chart(pfig, use_container_width=True)
             st.caption("点击图例可单独隐藏/显示某一策略曲线，观察不同市场阶段各形态的信号密度。")
 
@@ -3367,6 +3318,8 @@ def render_data_mgmt(db_path: str) -> None:
 def main() -> None:
     import os
 
+    inject_theme_css()
+
     db_path = _db_path_from_args()
     if not db_path:
         # 默认数据库：仓库 data/tdx.db，无需用户选择
@@ -3374,59 +3327,34 @@ def main() -> None:
         os.makedirs(os.path.join(repo_root, "data"), exist_ok=True)
         db_path = os.path.join(repo_root, "data", "tdx.db")
 
-    with st.sidebar:
-        st.header("数据源")
-        if os.path.exists(db_path):
-            st.success(f"已连接: `{db_path}`")
-        else:
-            st.warning(f"数据库未初始化\n\n`{db_path}`\n\n请到 ⚙️ 数据管理 初始化")
+    db_exists = os.path.exists(db_path)
 
     # 数据库可能尚未初始化（首次使用），连接失败时仍允许进入数据管理模块
     con_id: int | None = None
     con_err: str | None = None
+    latest_date: str | None = None
     try:
         con = get_con(db_path)
         con_id = id(con)
+        if db_exists:
+            latest_date = _load_latest_trade_date(con_id, db_path)
     except Exception as e:
         con_err = str(e)
 
-    _MODULES = {
-        "sanxianhong":       ("📈", "三线红榜单"),
-        "sanxianhong_short": ("⚡", "短周期三线红"),
-        "screen":            ("🔍", "自选筛选"),
-        "breadth":           ("🌡️", "市场宽度"),
-        "turnover":          ("💰", "成交额分布"),
-        "volume_surge":      ("📊", "放量异动"),
-        "patterns":          ("🎯", "形态选股"),
-        # "sentiment":         ("🔥", "情绪周期"),  # 暂时隐藏
-        "data_mgmt":         ("⚙️", "数据管理"),
-    }
-    db_exists = os.path.exists(db_path)
     if "module" not in st.session_state:
         # 首次启动若数据库尚未初始化，直接引导到数据管理
         st.session_state.module = "sanxianhong" if db_exists else "data_mgmt"
 
     with st.sidebar:
-        st.divider()
-        st.markdown("#### 模块导航")
-        for key, (icon, label) in _MODULES.items():
-            active = st.session_state.module == key
-            btn_style = (
-                "background:#1f77b4;color:#fff;border:none;border-radius:6px;"
-                "padding:8px 12px;width:100%;text-align:left;font-size:15px;cursor:pointer;margin-bottom:4px;"
-                if active else
-                "background:transparent;color:inherit;border:1px solid #ccc;border-radius:6px;"
-                "padding:8px 12px;width:100%;text-align:left;font-size:15px;cursor:pointer;margin-bottom:4px;"
-            )
-            if st.button(f"{icon} {label}", key=f"nav_{key}",
-                         use_container_width=True,
-                         type="primary" if active else "secondary"):
-                st.session_state.module = key
-                st.rerun()
+        render_sidebar_brand()
+        new_mod = render_sidebar_nav(st.session_state.module)
+        if new_mod != st.session_state.module:
+            st.session_state.module = new_mod
+            st.rerun()
+        render_sidebar_db_card(db_path, db_exists, latest_date=latest_date)
 
     module = st.session_state.module
-    icon, label = _MODULES[module]
-    st.title(f"{icon} {label}")
+    render_page_header(module, latest_date=latest_date)
 
     if module == "data_mgmt":
         render_data_mgmt(db_path)
@@ -3434,7 +3362,7 @@ def main() -> None:
 
     if con_id is None:
         st.error(f"无法连接数据库: {con_err}")
-        st.info("如果是首次使用，请先到 ⚙️ 数据管理 初始化数据。")
+        st.info("如果是首次使用，请先到 ⚙️ 数据与更新管理 初始化数据。")
         return
 
     if module == "sanxianhong":
