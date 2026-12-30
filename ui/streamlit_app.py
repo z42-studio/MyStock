@@ -1159,6 +1159,11 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
         return
 
     radar_cfg = _load_market_radar_cfg()
+    hist_start = str(radar_cfg.get("history_start_date") or "2005-01-01")
+    df_modern = df_all[df_all["trade_date"] >= hist_start].reset_index(drop=True)
+    if not df_modern.empty:
+        df_all = df_modern
+
     dates_desc = df_all["trade_date"].iloc[::-1].tolist()
     if st.session_state.get("radar_date") not in dates_desc:
         st.session_state["radar_date"] = dates_desc[0]
@@ -1362,15 +1367,19 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
     left_col, right_col = st.columns([1.35, 1.0])
 
     with left_col:
+        min_elig_250 = int(radar_cfg.get("min_eligible_250", 500))
         st.markdown("##### 📊 MA50 占比五档历史赔率表")
-        odds_df = calc_ma50_bucket_odds(df_all, bench_df)
+        odds_df = calc_ma50_bucket_odds(df_all, bench_df, min_eligible_250=min_elig_250)
         if odds_df.empty:
             st.info("历史样本或基准数据不足，暂无法统计五档赔率。")
         else:
             st.dataframe(odds_df, use_container_width=True, hide_index=True)
 
         st.markdown("##### 🔎 Top-5 历史最相似日及前瞻表现")
-        sim_df = find_similar_history_days(df_all, bench_df, selected_date, top_n=5, exclude_recent=15)
+        sim_df = find_similar_history_days(
+            df_all, bench_df, selected_date,
+            top_n=5, exclude_recent=15, min_eligible_250=min_elig_250,
+        )
         if sim_df.empty:
             st.info("历史样本不足（需距今超过 15 个交易日且具备有效 250 日宽度）。")
         else:

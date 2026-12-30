@@ -149,6 +149,16 @@ def main(
         con.close()
         return
 
+    breadth_default_start = str(radar_cfg.get("history_start_date") or "2005-01-01")[:10]
+
+    def _resolve_breadth_start(db_min: str | None, end_d: str) -> str:
+        end_s = str(end_d)[:10]
+        if not db_min:
+            return end_s
+        min_s = str(db_min)[:10]
+        cand = max(min_s, breadth_default_start)
+        return cand if cand <= end_s else min_s
+
     if only_breadth:
         if not end_date:
             row = con.execute("SELECT MAX(date) FROM raw_kline_daily").fetchone()
@@ -161,7 +171,10 @@ def main(
             click.echo(f"[stock_pool] {refresh_stock_pool(con)} symbols")
         if not start_date:
             row = con.execute("SELECT MIN(date) FROM raw_kline_daily").fetchone()
-            start_date = str(row[0]) if row and row[0] else end_date
+            db_min = str(row[0]) if row and row[0] else None
+            start_date = _resolve_breadth_start(db_min, end_date)
+            # 清理早于默认起始日（如 1990~2004）的历史残留行
+            con.execute("DELETE FROM market_breadth_daily WHERE trade_date < $1", [start_date])
         click.echo(f"[全市场择时宽度] recompute {start_date} → {end_date}")
         n = calc_market_breadth_history(
             con, start_date, end_date, radar_cfg=radar_cfg, pattern_cfg=patterns_cfg
@@ -211,12 +224,14 @@ def main(
         n = calc_market_trin_history(con, start_date, end_date)
         click.echo(f"  {n} rows into market_trin_daily")
 
-        # market_breadth_daily 每年仅 ~240 行；未显式指定 --start 时落全历史供五档赔率与相似日检索
+        # market_breadth_daily 每年仅 ~240 行；未显式指定 --start 时自 history_start_date（默认 2005-01-01）起落库
         if explicit_start:
             breadth_start = start_date
         else:
             min_row = con.execute("SELECT MIN(date) FROM raw_kline_daily").fetchone()
-            breadth_start = str(min_row[0]) if min_row and min_row[0] else start_date
+            db_min = str(min_row[0]) if min_row and min_row[0] else None
+            breadth_start = _resolve_breadth_start(db_min, end_date)
+            con.execute("DELETE FROM market_breadth_daily WHERE trade_date < $1", [breadth_start])
         click.echo(f"[全市场择时宽度] history {breadth_start} → {end_date}")
         n = calc_market_breadth_history(
             con, breadth_start, end_date, radar_cfg=radar_cfg, pattern_cfg=patterns_cfg

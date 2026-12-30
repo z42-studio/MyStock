@@ -548,3 +548,42 @@ def test_p0_audit_fixes_alignment_and_first_tags():
     ).fetchone()[0]
     assert strat_stage2 == breadth_stage2 and strat_stage2 >= 1
 
+
+def test_radar_min_eligible_250_filters_early_small_samples():
+    """Verify early tiny-sample rows (e.g. 1992 with 20 stocks) are excluded when modern rows exist."""
+    dates = [f"1992-01-{d:02d}" for d in range(1, 21)] + [f"2024-01-{d:02d}" for d in range(1, 25)]
+    n_early = 20
+    n_modern = 24
+    breadth = pd.DataFrame({
+        "trade_date": dates,
+        "eligible_250_total": [20] * n_early + [3000] * n_modern,
+        "pct_above_ma50": [50.0] * n_early + [50.0] * n_modern,
+        "nh_nl_250_pct": [0.0] * n_early + [0.0] * n_modern,
+    })
+    bench = pd.DataFrame({
+        "trade_date": dates,
+        "close": [1000.0] * len(dates),
+        "ret_5d": [1.0] * len(dates),
+        "ret_10d": [2.0] * len(dates),
+        "ret_20d": [3.0] * len(dates),
+        "ret_60d": [5.0] * len(dates),
+    })
+
+    odds = calc_ma50_bucket_odds(breadth, bench, min_eligible_250=500)
+    total_samples = int(odds["样本天数"].sum())
+    assert total_samples == n_modern
+
+    sim = find_similar_history_days(
+        breadth, bench, dates[-1], top_n=5, exclude_recent=15, min_eligible_250=500
+    )
+    assert not sim.empty
+    assert all(d.startswith("2024-") for d in sim["历史相似日"])
+
+    # Boundary case: target_date is only 5 days into modern era (cutoff lands strictly in 1992 slice)
+    # -> must return empty rather than leaking 1992 tiny-sample rows!
+    sim_boundary = find_similar_history_days(
+        breadth, bench, "2024-01-05", top_n=5, exclude_recent=15, min_eligible_250=500
+    )
+    assert sim_boundary.empty
+
+

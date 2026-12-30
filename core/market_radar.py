@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 
 DEFAULT_RADAR_CFG: dict = {
+    "history_start_date": "2005-01-01",
+    "min_eligible_250": 500,
     "ma50_extreme_low": 5.0,
     "ma50_value_zone": 10.0,
     "ma50_overheat": 75.0,
@@ -316,12 +318,38 @@ def _attach_forward_returns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def calc_ma50_bucket_odds(breadth_df: pd.DataFrame, bench_df: pd.DataFrame) -> pd.DataFrame:
+def _filter_min_eligible(
+    df: pd.DataFrame,
+    min_eligible_250: int,
+    *,
+    reference_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """过滤早期小样本交易日。
+
+    依据 reference_df（默认 df 本身）判断当前库是否属于全市场量级（存在 >= min_eligible_250 的行）；
+    若属于全市场库则严格过滤，绝不回退泄漏古早小样本行；若整个库为精简测试库则宽容保留。
+    """
+    if min_eligible_250 <= 0 or "eligible_250_total" not in df.columns:
+        return df
+    ref = reference_df if reference_df is not None else df
+    if "eligible_250_total" not in ref.columns:
+        return df
+    if not (ref["eligible_250_total"].fillna(0) >= int(min_eligible_250)).any():
+        return df
+    return df[df["eligible_250_total"].fillna(0) >= int(min_eligible_250)]
+
+
+def calc_ma50_bucket_odds(
+    breadth_df: pd.DataFrame,
+    bench_df: pd.DataFrame,
+    *,
+    min_eligible_250: int = 0,
+) -> pd.DataFrame:
     """按 pct_above_ma50 划分五档历史赔率统计表。"""
     if breadth_df.empty or bench_df.empty:
         return pd.DataFrame()
 
-    b = breadth_df.copy()
+    b = _filter_min_eligible(breadth_df.copy(), min_eligible_250)
     b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
     merged = b.merge(bench_df, on="trade_date", how="inner")
     merged = merged.dropna(subset=["pct_above_ma50"])
@@ -363,6 +391,7 @@ def find_similar_history_days(
     *,
     top_n: int = 5,
     exclude_recent: int = 15,
+    min_eligible_250: int = 0,
 ) -> pd.DataFrame:
     """基于 (MA50占比, 250日NH-NL%, 近5日NH-NL变化) 标准化欧氏距离检索 Top-N 历史相似日。"""
     if breadth_df.empty:
@@ -381,11 +410,12 @@ def find_similar_history_days(
     if pd.isna(cur["pct_above_ma50"]) or pd.isna(cur["nh_nl_250_pct"]):
         return pd.DataFrame()
 
-    # 排除目标日及近 exclude_recent 个交易日重叠样本
+    # 排除目标日及近 exclude_recent 个交易日重叠样本，并按全库量级严格过滤早期小样本交易日
     cutoff_idx = cur_idx - int(exclude_recent)
     if cutoff_idx <= 0:
         return pd.DataFrame()
     hist = b.iloc[:cutoff_idx].dropna(subset=["pct_above_ma50", "nh_nl_250_pct"]).copy()
+    hist = _filter_min_eligible(hist, min_eligible_250, reference_df=b)
     if hist.empty:
         return pd.DataFrame()
 

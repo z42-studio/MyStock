@@ -62,6 +62,8 @@ patterns:
   vcp_vol_shrink_max: 0.65         # VCP波动收窄：近5日均量 / 前20日均量 上限
 
 market_radar:
+  history_start_date: "2005-01-01" # 全市场宽度默认历史起始日（股改后现代A股结构，避开1990-2004极小样本与无涨跌停期）
+  min_eligible_250: 500            # 五档赔率与历史相似日的最小满250日样本门槛（自动过滤早期小样本失真日）
   ma50_extreme_low: 5.0            # 双破极值阈值 1：MA50 占比 < 5%
   ma50_value_zone: 10.0            # 高赔率极低区：MA50 占比 < 10%
   ma50_overheat: 75.0              # 常态过热警戒线：MA50 占比 > 75%
