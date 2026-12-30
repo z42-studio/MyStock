@@ -128,36 +128,50 @@ def load_gap_stress_snapshot(
     con: duckdb.DuckDBPyConnection,
     target_date: str,
 ) -> pd.DataFrame:
-    """加载 target_date 当日全市场合格个股的 49 日收盘和与 250 日高低边界快照（便于缓存复用）。"""
-    return con.execute(
-        """
-        WITH stock_hist AS (
-            SELECT
-                q.date                                                                   AS trade_date,
-                q.symbol,
-                CAST(q.close AS DOUBLE)                                                  AS close_t,
-                ROW_NUMBER() OVER w                                                      AS bar_cnt,
-                SUM(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 48  PRECEDING AND CURRENT ROW) AS sum49_close,
-                MIN(CAST(q.low   AS DOUBLE)) OVER (w ROWS BETWEEN 249 PRECEDING AND CURRENT ROW) AS llv250_incl,
-                MAX(CAST(q.high  AS DOUBLE)) OVER (w ROWS BETWEEN 248 PRECEDING AND CURRENT ROW) AS hhv249_incl
-            FROM v_stock_qfq q
-            JOIN stock_pool      sp ON sp.symbol = q.symbol
-            JOIN raw_kline_daily k  ON k.symbol  = q.symbol AND k.date = q.date
-            WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
-              AND sp.name IS NOT NULL
-              AND sp.name NOT LIKE '%ST%'
-              AND sp.name NOT LIKE '%退%'
-              AND k.volume > 0
-              AND q.close  > 0
-              AND q.date  <= CAST($1 AS DATE)
-            WINDOW w AS (PARTITION BY q.symbol ORDER BY q.date)
-        )
-        SELECT close_t, bar_cnt, sum49_close, llv250_incl, hhv249_incl
-        FROM stock_hist
-        WHERE trade_date = CAST($1 AS DATE)
-        """,
-        [target_date],
-    ).df()
+    """加载 target_date 当日全市场合格个股的 49 日收盘和与 250 日高低边界快照（便于缓存复用）。
+
+    使用独立 cursor 避免 Streamlit 并发 rerun 共享同一 DuckDB 连接时结果集串台；
+    同时将回看窗口收敛至 750 自然日（约 500 交易日，远大于 250 交易日需求），避免全表扫描 1990 年至今历史。
+    """
+    cur = con.cursor()
+    try:
+        return cur.execute(
+            """
+            WITH stock_hist AS (
+                SELECT
+                    q.date                                                                   AS trade_date,
+                    q.symbol,
+                    CAST(q.close AS DOUBLE)                                                  AS close_t,
+                    ROW_NUMBER() OVER w                                                      AS bar_cnt,
+                    SUM(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 48  PRECEDING AND CURRENT ROW) AS sum49_close,
+                    MIN(CAST(q.low   AS DOUBLE)) OVER (w ROWS BETWEEN 249 PRECEDING AND CURRENT ROW) AS llv250_incl,
+                    MAX(CAST(q.high  AS DOUBLE)) OVER (w ROWS BETWEEN 248 PRECEDING AND CURRENT ROW) AS hhv249_incl
+                FROM v_stock_qfq q
+                JOIN stock_pool      sp ON sp.symbol = q.symbol
+                JOIN raw_kline_daily k  ON k.symbol  = q.symbol AND k.date = q.date
+                WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
+                  AND sp.name IS NOT NULL
+                  AND sp.name NOT LIKE '%ST%'
+                  AND sp.name NOT LIKE '%退%'
+                  AND k.volume > 0
+                  AND q.close  > 0
+                  AND k.date  >= CAST($1 AS DATE) - INTERVAL 750 DAY
+                  AND k.date  <= CAST($1 AS DATE)
+                  AND q.date  >= CAST($1 AS DATE) - INTERVAL 750 DAY
+                  AND q.date  <= CAST($1 AS DATE)
+                WINDOW w AS (PARTITION BY q.symbol ORDER BY q.date)
+            )
+            SELECT close_t, bar_cnt, sum49_close, llv250_incl, hhv249_incl
+            FROM stock_hist
+            WHERE trade_date = CAST($1 AS DATE)
+            """,
+            [target_date],
+        ).df()
+    finally:
+        cur.close()
+
+
+_SNAPSHOT_REQUIRED_COLS = {"close_t", "bar_cnt", "sum49_close", "llv250_incl", "hhv249_incl"}
 
 
 def eval_gap_stress_from_snapshot(
@@ -171,7 +185,7 @@ def eval_gap_stress_from_snapshot(
     nh_nl_low = float(c["nh_nl_extreme_low"])
 
     gaps = [float(g) for g in gap_pcts]
-    if not gaps or snap is None or snap.empty:
+    if not gaps or snap is None or snap.empty or not _SNAPSHOT_REQUIRED_COLS.issubset(snap.columns):
         return pd.DataFrame()
 
     close_t = snap["close_t"].to_numpy(dtype=float)
@@ -257,53 +271,57 @@ def load_benchmark_series(
     date_cond = "AND date <= CAST($1 AS DATE)" if end_date else ""
     params = [end_date] if end_date else []
 
-    for code, label in _BENCHMARK_CANDIDATES:
+    cur = con.cursor()
+    try:
+        for code, label in _BENCHMARK_CANDIDATES:
+            try:
+                df = cur.execute(
+                    f"""
+                    SELECT date AS trade_date, CAST(close AS DOUBLE) AS close
+                    FROM raw_kline_daily
+                    WHERE LOWER(symbol) = '{code}'
+                      AND close > 0
+                      {date_cond}
+                    ORDER BY date
+                    """,
+                    params,
+                ).df()
+                if len(df) >= 20:
+                    return label, _attach_forward_returns(df)
+            except Exception:
+                continue
+
+        # 回退：基于 raw_basic_daily + raw_kline_daily(volume>0) 沪深非 ST 等权日涨幅合成全 A 基准净值
         try:
-            df = con.execute(
+            date_cond_b = "AND b.date <= CAST($1 AS DATE)" if end_date else ""
+            eq = cur.execute(
                 f"""
-                SELECT date AS trade_date, CAST(close AS DOUBLE) AS close
-                FROM raw_kline_daily
-                WHERE LOWER(symbol) = '{code}'
-                  AND close > 0
-                  {date_cond}
-                ORDER BY date
+                SELECT
+                    b.date AS trade_date,
+                    AVG(CAST(b.change_pct AS DOUBLE)) AS avg_pct
+                FROM raw_basic_daily b
+                JOIN stock_pool sp ON sp.symbol = b.symbol
+                JOIN raw_kline_daily k ON k.symbol = b.symbol AND k.date = b.date
+                WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
+                  AND sp.name IS NOT NULL
+                  AND sp.name NOT LIKE '%ST%'
+                  AND sp.name NOT LIKE '%退%'
+                  AND k.volume > 0
+                  AND b.change_pct IS NOT NULL
+                  {date_cond_b}
+                GROUP BY b.date
+                ORDER BY b.date
                 """,
                 params,
             ).df()
-            if len(df) >= 20:
-                return label, _attach_forward_returns(df)
+            if not eq.empty:
+                eq["avg_pct"] = eq["avg_pct"].clip(-20.0, 20.0)
+                eq["close"] = 1000.0 * (1.0 + eq["avg_pct"] / 100.0).cumprod()
+                return "全A等权合成基准（基点1000）", _attach_forward_returns(eq[["trade_date", "close"]])
         except Exception:
-            continue
-
-    # 回退：基于 raw_basic_daily + raw_kline_daily(volume>0) 沪深非 ST 等权日涨幅合成全 A 基准净值
-    try:
-        date_cond_b = "AND b.date <= CAST($1 AS DATE)" if end_date else ""
-        eq = con.execute(
-            f"""
-            SELECT
-                b.date AS trade_date,
-                AVG(CAST(b.change_pct AS DOUBLE)) AS avg_pct
-            FROM raw_basic_daily b
-            JOIN stock_pool sp ON sp.symbol = b.symbol
-            JOIN raw_kline_daily k ON k.symbol = b.symbol AND k.date = b.date
-            WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
-              AND sp.name IS NOT NULL
-              AND sp.name NOT LIKE '%ST%'
-              AND sp.name NOT LIKE '%退%'
-              AND k.volume > 0
-              AND b.change_pct IS NOT NULL
-              {date_cond_b}
-            GROUP BY b.date
-            ORDER BY b.date
-            """,
-            params,
-        ).df()
-        if not eq.empty:
-            eq["avg_pct"] = eq["avg_pct"].clip(-20.0, 20.0)
-            eq["close"] = 1000.0 * (1.0 + eq["avg_pct"] / 100.0).cumprod()
-            return "全A等权合成基准（基点1000）", _attach_forward_returns(eq[["trade_date", "close"]])
-    except Exception:
-        pass
+            pass
+    finally:
+        cur.close()
 
     return "无基准数据", pd.DataFrame(columns=["trade_date", "close", "ret_5d", "ret_10d", "ret_20d", "ret_60d"])
 

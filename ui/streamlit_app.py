@@ -1118,14 +1118,16 @@ def _load_market_radar_cfg() -> dict:
 @st.cache_data(ttl=60)
 def load_market_breadth_all(_con_id: int, db_path: str) -> pd.DataFrame:
     """加载全部 market_breadth_daily 日度择时宽度序列（按日期升序）。"""
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     try:
-        df = con.execute("SELECT * FROM market_breadth_daily ORDER BY trade_date").df()
+        df = cur.execute("SELECT * FROM market_breadth_daily ORDER BY trade_date").df()
         if not df.empty:
             df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
         return df
     except Exception:
         return pd.DataFrame()
+    finally:
+        cur.close()
 
 
 @st.cache_data(ttl=300)
