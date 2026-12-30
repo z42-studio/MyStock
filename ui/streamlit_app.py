@@ -2406,6 +2406,8 @@ _PATTERN_COLORS = {
     "limit_up_shakeout":  "#EF4444",
     "uptrend_limit_down": "#10B981",
     "rps_breakout":       "#EC4899",
+    "pocket_pivot":       "#06B6D4",
+    "backtrace_ma250":    "#6366F1",
 }
 
 
@@ -2548,13 +2550,19 @@ def render_patterns(con_id: int, db_path: str) -> None:
         st.rerun()
     selected_date = b3.selectbox("日期", dates, key="pt_date", label_visibility="collapsed")
 
-    st.caption("整合自 Sequoia-X 的 6 个 K 线技术形态策略（前复权 OHLC + 合格股票池，已排除 ST/退与停牌日）。")
+    st.caption(
+        f"整合自 Sequoia-X 的 {len(_PATTERN_META)} 个 K 线技术形态策略"
+        "（前复权 OHLC + 合格股票池，已排除 ST/退与停牌日）。"
+    )
 
-    # ── 当日 6 策略命中家数概览 ─────────────────────────────────────────
+    # ── 当日各策略命中家数概览（每行 4 列，避免 8 列过挤）────────────────
     counts = load_pattern_counts(con_id, db_path, selected_date)
-    mcols = st.columns(len(_PATTERN_META))
-    for col, (skey, meta) in zip(mcols, _PATTERN_META.items()):
-        col.metric(meta["label"], f"{counts.get(skey, 0)}")
+    meta_items = list(_PATTERN_META.items())
+    for row_start in range(0, len(meta_items), 4):
+        chunk = meta_items[row_start : row_start + 4]
+        mcols = st.columns(4)
+        for col, (skey, meta) in zip(mcols, chunk):
+            col.metric(meta["label"], f"{counts.get(skey, 0)}")
 
     tab_list, tab_trend = st.tabs([
         "📋 策略选股明细",

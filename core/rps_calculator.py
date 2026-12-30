@@ -530,8 +530,8 @@ WITH base AS (
     FROM raw_basic_daily  b
     JOIN stock_pool       sp ON sp.symbol = b.symbol
     JOIN raw_kline_daily  k  ON k.symbol = b.symbol AND k.date = b.date
-    -- 回看 30 个自然日：MA10 / Open-10 需要前 9 个交易日，足够覆盖长假
-    WHERE b.date BETWEEN CAST($start_date AS DATE) - INTERVAL 30 DAY AND CAST($end_date AS DATE)
+    -- 回看 45 个自然日：MA10 / Open-10 需要前 9 个交易日，确保跨春节长假也不截断
+    WHERE b.date BETWEEN CAST($start_date AS DATE) - INTERVAL 45 DAY AND CAST($end_date AS DATE)
       AND k.volume > 0
       AND b.change_pct IS NOT NULL
 ),

@@ -230,3 +230,194 @@ def test_rps_breakout_and_single_equals_history():
         [dates[-1]],
     ).fetchall()
     assert single == hist
+
+
+def test_lookback_covers_250_trading_days():
+    """450-day calendar lookback must cover >= 250 weekday trading bars (including holidays/suspensions)."""
+    c = _make_db()
+    # Generate 260 weekday-only bars (~364 calendar days) plus a 30-day gap (~394 calendar days total)
+    trade_dates: list[date] = []
+    cur = date(2024, 1, 2)
+    while len(trade_dates) < 260:
+        if cur.weekday() < 5:
+            trade_dates.append(cur)
+        cur += timedelta(days=1)
+        if len(trade_dates) == 100:
+            cur += timedelta(days=30)  # simulate extended holiday / suspension
+
+    c.execute("INSERT INTO raw_symbol_class VALUES ('sh600099', 'stock')")
+    c.execute("INSERT INTO raw_symbol_name  VALUES ('sh600099', '长回看测试', 'stock')")
+    prev_close = 10.0
+    for i, dt in enumerate(trade_dates):
+        # Put a high spike at bar 145 (115 bars before the end, > 300 calendar days if earlier, within 120 bars)
+        cl = 10.0 + i * 0.05
+        hi = cl + 0.1
+        lo = cl - 0.1
+        c.execute(
+            "INSERT INTO raw_kline_daily VALUES ('sh600099', ?, ?, ?, ?, 2e8, 200000, ?)",
+            [cl - 0.05, hi, lo, cl, dt],
+        )
+        pct = (cl / prev_close - 1) * 100
+        c.execute(
+            "INSERT INTO raw_basic_daily VALUES (?, 'sh600099', ?, ?, ?, 2.0, 3.0, 5e9, 8e9)",
+            [dt, cl, prev_close, pct],
+        )
+        c.execute("INSERT INTO raw_adjust_factor VALUES ('sh600099', ?, 1.0)", [dt])
+        prev_close = cl
+    c.execute(
+        "INSERT INTO rps_stock_daily (trade_date, symbol, name, rps120, close_bfq, floatmv, change_pct, turnover, amount) "
+        "VALUES (?, 'sh600099', '长回看测试', 95.0, ?, 5e9, 1.0, 3.0, 2e8)",
+        [trade_dates[-1].isoformat(), prev_close],
+    )
+    refresh_stock_pool(c)
+
+    # Verify the 450-day lookback window captures >= 250 trading bars for the last date
+    cnt = c.execute(
+        """
+        SELECT COUNT(*) FROM raw_kline_daily
+        WHERE symbol = 'sh600099'
+          AND date BETWEEN CAST(? AS DATE) - INTERVAL 450 DAY AND CAST(? AS DATE)
+        """,
+        [trade_dates[-1].isoformat(), trade_dates[-1].isoformat()],
+    ).fetchone()[0]
+    assert cnt >= 250
+
+    last_d = trade_dates[-1].isoformat()
+    calc_pattern_strategies(c, last_d)
+    single = c.execute(
+        "SELECT strategy, symbol, signal_note FROM strategy_signals_daily "
+        "WHERE trade_date = ? ORDER BY strategy, symbol",
+        [last_d],
+    ).fetchall()
+    assert any(s == "rps_breakout" for s, _, _ in single)
+
+    calc_pattern_strategies_history(c, trade_dates[0].isoformat(), last_d)
+    hist = c.execute(
+        "SELECT strategy, symbol, signal_note FROM strategy_signals_daily "
+        "WHERE trade_date = ? ORDER BY strategy, symbol",
+        [last_d],
+    ).fetchall()
+    assert single == hist
+
+
+def test_pocket_pivot_and_all_yang_zero_boundary():
+    """Pocket pivot must trigger when volume > prior 10d max down-day volume,
+    and MUST NOT trigger when prior 10 days are all up (zero down days -> NULL, not 0).
+    """
+    c = _make_db()
+    # Base 40 flat days at 10.0 so MA50 ≈ 10.0
+    base40 = [(10.0, 10.1, 9.9, 10.0, 100_000, 5e7) for _ in range(40)]
+
+    # Case 1 (HIT): prior 10 days contain a down day with vol=180k, today +4% yang candle with vol=220k near MA10/MA50
+    prior10_with_down = [
+        (10.0, 10.1, 9.9, 10.05, 100_000, 5e7),
+        (10.05, 10.1, 9.8, 9.85, 180_000, 9e7),   # down day (close < prev_close), max down vol = 180k
+        (9.85, 10.0, 9.8, 9.95, 110_000, 5.5e7),
+        (9.95, 10.05, 9.9, 10.0, 100_000, 5e7),
+        (10.0, 10.1, 9.9, 10.02, 100_000, 5e7),
+        (10.02, 10.1, 9.9, 9.98, 120_000, 6e7),   # smaller down day, vol = 120k
+        (9.98, 10.05, 9.9, 10.0, 95_000, 4.8e7),
+        (10.0, 10.08, 9.95, 10.02, 95_000, 4.8e7),
+        (10.02, 10.08, 9.95, 10.04, 95_000, 4.8e7),
+        (10.04, 10.08, 9.98, 10.05, 95_000, 4.8e7),
+    ]
+    today_hit = [(10.1, 10.55, 10.05, 10.48, 220_000, 1.2e8)]        # +4.28%, vol 220k > 180k
+    today_low_vol = [(10.1, 10.55, 10.05, 10.48, 160_000, 8.5e7)]    # vol 160k <= 180k -> miss
+
+    # Case 2 (ALL-YANG ZERO BOUNDARY): prior 10 days ALL up (zero down days!)
+    prior10_all_yang = [
+        (10.0 + i * 0.01, 10.02 + i * 0.01, 9.99 + i * 0.01, 10.01 + i * 0.01, 100_000, 5e7)
+        for i in range(10)
+    ]
+    # Even with tiny volume (or any volume), must NOT trigger against a fake 0 threshold
+    today_all_yang = [(10.12, 10.6, 10.10, 10.55, 50_000, 2.5e7)]
+
+    # Case 3 (EXTENDED): far above MA10/MA50 (low > GREATEST(ma10, ma50) * 1.05) -> miss
+    today_extended = [(11.2, 11.8, 11.1, 11.6, 250_000, 1.4e8)]
+
+    dates = _insert_series(c, "sz000050", "口袋支点合格", base40 + prior10_with_down + today_hit)
+    _insert_series(c, "sz000051", "口袋支点量不足", base40 + prior10_with_down + today_low_vol)
+    _insert_series(c, "sz000052", "前十日全阳边界", base40 + prior10_all_yang + today_all_yang)
+    _insert_series(c, "sz000053", "远离均线起爆", base40 + prior10_with_down + today_extended)
+
+    calc_pattern_strategies(c, dates[-1])
+    hits = [
+        r[0] for r in c.execute(
+            "SELECT symbol FROM strategy_signals_daily WHERE trade_date = ? AND strategy = 'pocket_pivot'",
+            [dates[-1]],
+        ).fetchall()
+    ]
+    assert hits == ["sz000050"]
+
+
+def test_backtrace_ma250_and_single_equals_history():
+    """Backtrace MA250 must trigger on a 60d breakout-from-below + shrunk pullback holding >= MA250,
+    and single-day incremental run must equal full history run on a weekday calendar > 450 calendar days.
+    """
+    c = _make_db()
+    # 330 weekday trading bars (~462 calendar days + 20-day gap = ~482 calendar days < 550-day lookback)
+    trade_dates: list[date] = []
+    cur = date(2024, 1, 2)
+    while len(trade_dates) < 330:
+        if cur.weekday() < 5:
+            trade_dates.append(cur)
+        cur += timedelta(days=1)
+        if len(trade_dates) == 150:
+            cur += timedelta(days=20)
+
+    def _insert_ma250_stock(symbol: str, name: str, break_ma250: bool = False) -> None:
+        c.execute("INSERT INTO raw_symbol_class VALUES (?, 'stock')", [symbol])
+        c.execute("INSERT INTO raw_symbol_name  VALUES (?, ?, 'stock')", [symbol, name])
+        prev_cl = 10.0
+        for i, dt in enumerate(trade_dates):
+            if i < 270:
+                # 270 bars flat at 10.0 -> ma250 == 10.0
+                cl, vol = 10.0, 100_000
+            elif i < 290:
+                # Start of 60-bar window (i=270..289): below MA250 (9.5 < ~10.0)
+                cl, vol = 9.5, 100_000
+            elif i < 312:
+                # Rally from 9.5 up to peak 16.0 at i=311 (18 bars before last bar 329)
+                step = (i - 290) / 21.0
+                cl = 9.8 + step * 6.2
+                vol = 500_000 if i == 311 else 250_000
+            else:
+                # Pullback from 16.0 down to 11.5 (still > ma250 ~ 10.5), shrinking volume to 120k (< 500k/2)
+                step = (i - 312) / 17.0
+                cl = 15.5 - step * 4.0
+                if break_ma250 and i == 320:
+                    cl = 9.0  # dip below MA250 during pullback -> invalidates strategy
+                vol = 120_000
+            hi, lo = cl + 0.1, cl - 0.1
+            pct = (cl / prev_cl - 1) * 100
+            c.execute(
+                "INSERT INTO raw_kline_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [symbol, cl, hi, lo, cl, cl * vol, vol, dt],
+            )
+            c.execute(
+                "INSERT INTO raw_basic_daily VALUES (?, ?, ?, ?, ?, 2.0, 3.0, 5e9, 8e9)",
+                [dt, symbol, cl, prev_cl, pct],
+            )
+            c.execute("INSERT INTO raw_adjust_factor VALUES (?, ?, 1.0)", [symbol, dt])
+            prev_cl = cl
+
+    _insert_ma250_stock("sh600080", "回踩年线合格", break_ma250=False)
+    _insert_ma250_stock("sh600081", "回踩破年线", break_ma250=True)
+    refresh_stock_pool(c)
+
+    last_d = trade_dates[-1].isoformat()
+    calc_pattern_strategies(c, last_d)
+    single = c.execute(
+        "SELECT symbol, signal_note FROM strategy_signals_daily "
+        "WHERE trade_date = ? AND strategy = 'backtrace_ma250' ORDER BY symbol",
+        [last_d],
+    ).fetchall()
+    assert [s for s, _ in single] == ["sh600080"]
+
+    calc_pattern_strategies_history(c, trade_dates[0].isoformat(), last_d)
+    hist = c.execute(
+        "SELECT symbol, signal_note FROM strategy_signals_daily "
+        "WHERE trade_date = ? AND strategy = 'backtrace_ma250' ORDER BY symbol",
+        [last_d],
+    ).fetchall()
+    assert single == hist

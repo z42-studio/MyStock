@@ -16,6 +16,7 @@ Features:
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from pathlib import Path
 
@@ -30,9 +31,18 @@ def _load_klinecharts_js() -> str:
 
 
 def _safe_float(val) -> float | None:
-    if val is None or pd.isna(val):
+    if val is None:
         return None
-    return float(val)
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _df_to_bars(df: pd.DataFrame) -> list[dict]:
@@ -43,6 +53,8 @@ def _df_to_bars(df: pd.DataFrame) -> list[dict]:
 
     for row in df.itertuples(index=False):
         dt = pd.Timestamp(row.date)
+        if pd.isna(dt):
+            continue
         # Use UTC midnight timestamp so KLineChart renders the exact calendar date
         ts_ms = int(dt.tz_localize("UTC").timestamp() * 1000) if dt.tzinfo is None else int(dt.timestamp() * 1000)
         op = _safe_float(getattr(row, "open", None))

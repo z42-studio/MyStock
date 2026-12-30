@@ -38,5 +38,9 @@ patterns:
   limit_down_vol_ratio: 2.0       # 上升跌停：今日量 / 20日均量
   rps_breakout_min: 90            # RPS 突破：RPS120 下限
   rps_breakout_high_ratio: 0.90   # RPS 突破：收盘价 / 120日最高价下限
+  pp_min_gain_ratio: 1.03         # 口袋支点：当日最低涨幅倍率（1.03 = +3%）
+  pp_ma_dist_max: 1.05            # 口袋支点：最低价距 MA10/MA50 上限倍率
+  ma250_back_ratio_max: 0.80      # 回踩年线：当前收盘 / 60日峰值收盘上限
+  ma250_vol_ratio_min: 2.0        # 回踩年线：峰值成交量 / 当日成交量下限
 
 
