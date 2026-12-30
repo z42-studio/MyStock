@@ -280,6 +280,33 @@ section[data-testid="stSidebar"] .stButton > button[data-testid="stBaseButton-pr
   background: #DBEAFE !important;
 }
 
+section[data-testid="stSidebar"] .stButton > button:disabled,
+section[data-testid="stSidebar"] button[data-testid^="stBaseButton"]:disabled {
+  cursor: not-allowed !important;
+  opacity: 0.48 !important;
+  pointer-events: none !important;
+}
+
+section[data-testid="stSidebar"] .stButton > button[kind="primary"]:disabled,
+section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"]:disabled {
+  opacity: 0.92 !important;
+}
+
+.ms-nav-lock {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 4px 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #FFFBEB;
+  border: 1px solid #FDE68A;
+  color: #92400E;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
 /* 侧边栏底部数据源紧凑状态卡 */
 .ms-db-card {
   margin-top: 14px;
@@ -564,8 +591,20 @@ def render_sidebar_brand() -> None:
     )
 
 
-def render_sidebar_nav(current_module: str) -> str:
-    """渲染 4 组复盘动线侧边栏导航，点击后即时切换模块。"""
+def render_sidebar_nav(
+    current_module: str,
+    *,
+    locked: bool = False,
+    lock_reason: str = "",
+) -> str:
+    """渲染 4 组复盘动线侧边栏导航；locked=True 时禁用全部导航按钮防止误切出。"""
+    if locked:
+        reason = lock_reason or "任务执行中，暂不可切换页面"
+        st.markdown(
+            f'<div class="ms-nav-lock">🔒 {html.escape(reason)}</div>',
+            unsafe_allow_html=True,
+        )
+
     selected = current_module
     for grp in NAV_GROUPS:
         st.markdown(
@@ -580,9 +619,50 @@ def render_sidebar_nav(current_module: str) -> str:
                 key=f"nav_{key}",
                 use_container_width=True,
                 type="primary" if active else "secondary",
+                disabled=locked,
             ):
-                selected = key
+                if not locked:
+                    selected = key
     return selected
+
+
+def set_page_leave_guard(enabled: bool) -> None:
+    """通过浏览器 beforeunload 事件防止执行耗时任务时误关闭或刷新页面。"""
+    import streamlit.components.v1 as components
+
+    if enabled:
+        js = """
+        <script>
+        (function() {
+          try {
+            var w = window.parent || window;
+            if (!w.__msBeforeUnload) {
+              w.__msBeforeUnload = function(e) {
+                e.preventDefault();
+                e.returnValue = "数据任务正在执行中，确定要离开吗？";
+                return e.returnValue;
+              };
+            }
+            w.addEventListener("beforeunload", w.__msBeforeUnload);
+          } catch (err) {}
+        })();
+        </script>
+        """
+    else:
+        js = """
+        <script>
+        (function() {
+          try {
+            var w = window.parent || window;
+            if (w.__msBeforeUnload) {
+              w.removeEventListener("beforeunload", w.__msBeforeUnload);
+              w.__msBeforeUnload = null;
+            }
+          } catch (err) {}
+        })();
+        </script>
+        """
+    components.html(js, height=0)
 
 
 def render_sidebar_db_card(db_path: str, db_exists: bool, latest_date: str | None = None) -> None:

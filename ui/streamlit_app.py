@@ -38,6 +38,7 @@ from ui.theme import (
     render_sidebar_db_card,
     render_sidebar_nav,
     render_strategy_chips,
+    set_page_leave_guard,
 )
 
 # ---------------------------------------------------------------------------
@@ -3261,11 +3262,21 @@ def render_data_mgmt(db_path: str) -> None:
             st.session_state.pop("dm_confirm_rps_init", None)
             st.rerun()
 
-    # ── 任务执行（按钮已禁用状态下运行）────────────────────────────────
+    # ── 任务执行（侧边栏与页面按钮均已锁定状态下运行）──────────────────
+    _TASK_LABELS = {
+        "init": "tdx2db 全量初始化行情",
+        "rps_init": "本项目初始化历史",
+        "rps_daily": "日常增量刷新",
+        "only_patterns": "仅补算形态选股",
+        "only_breadth": "仅补算全市场择时宽度",
+    }
     task = st.session_state.get("dm_task")
     if running and task:
-        st.info(f"⏳ 正在执行：{task}，请勿关闭页面…")
-        # 先插一次渲染让弹窗关闭、按钮置灰，再跑阻塞命令
+        task_label = _TASK_LABELS.get(task, task)
+        st.warning(f"🔒 正在执行：**{task_label}**。执行期间已锁定页面切换，请勿关闭或刷新浏览器…")
+        st.session_state["dm_guard_armed"] = True
+        set_page_leave_guard(True)
+        # 先插一次渲染让弹窗关闭、侧边栏和按钮全部置灰锁定，再跑阻塞命令
         if not st.session_state.get("dm_started"):
             st.session_state["dm_started"] = True
             st.rerun()
@@ -3307,8 +3318,14 @@ def render_data_mgmt(db_path: str) -> None:
             st.session_state["dm_running"] = False
             st.session_state.pop("dm_task", None)
             st.session_state.pop("dm_started", None)
-        # 不自动 rerun，保留命令输出；用按钮恢复界面（解禁其它按钮）
-        st.button("✅ 完成，返回", type="primary", key="dm_done")
+            st.session_state.pop("dm_guard_armed", None)
+            set_page_leave_guard(False)
+            st.cache_data.clear()
+        # 不自动 rerun，保留命令输出；用按钮恢复界面（解锁侧边栏与操作按钮）
+        st.info("任务已结束。点击下方按钮解锁侧边栏导航并刷新最新数据状态。")
+        st.button("✅ 完成，解锁导航并返回", type="primary", key="dm_done")
+    elif st.session_state.pop("dm_guard_armed", False):
+        set_page_leave_guard(False)
 
 
 # ---------------------------------------------------------------------------
@@ -3328,27 +3345,38 @@ def main() -> None:
         db_path = os.path.join(repo_root, "data", "tdx.db")
 
     db_exists = os.path.exists(db_path)
+    dm_running = bool(st.session_state.get("dm_running"))
 
-    # 数据库可能尚未初始化（首次使用），连接失败时仍允许进入数据管理模块
+    # 数据库可能尚未初始化（首次使用），连接失败时仍允许进入数据管理模块；
+    # 数据管理任务运行期间不主动建立只读连接，避免与写入子进程争用 DuckDB 文件锁。
     con_id: int | None = None
     con_err: str | None = None
     latest_date: str | None = None
-    try:
-        con = get_con(db_path)
-        con_id = id(con)
-        if db_exists:
-            latest_date = _load_latest_trade_date(con_id, db_path)
-    except Exception as e:
-        con_err = str(e)
+    if not dm_running:
+        try:
+            con = get_con(db_path)
+            con_id = id(con)
+            if db_exists:
+                latest_date = _load_latest_trade_date(con_id, db_path)
+        except Exception as e:
+            con_err = str(e)
 
     if "module" not in st.session_state:
         # 首次启动若数据库尚未初始化，直接引导到数据管理
         st.session_state.module = "sanxianhong" if db_exists else "data_mgmt"
 
+    # 执行数据任务时强制停留在数据管理页，禁止切出
+    if dm_running:
+        st.session_state.module = "data_mgmt"
+
     with st.sidebar:
         render_sidebar_brand()
-        new_mod = render_sidebar_nav(st.session_state.module)
-        if new_mod != st.session_state.module:
+        new_mod = render_sidebar_nav(
+            st.session_state.module,
+            locked=dm_running,
+            lock_reason="数据任务执行中，已锁定页面切换",
+        )
+        if not dm_running and new_mod != st.session_state.module:
             st.session_state.module = new_mod
             st.rerun()
         render_sidebar_db_card(db_path, db_exists, latest_date=latest_date)
