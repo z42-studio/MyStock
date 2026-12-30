@@ -1145,9 +1145,14 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
     from core.market_radar import (
+        calc_extreme_episodes,
+        calc_first_dip_event_stats,
+        calc_historical_rank,
         calc_ma50_bucket_odds,
         classify_radar_regime,
+        detect_panic_divergence,
         find_similar_history_days,
+        get_historical_extremes,
     )
 
     df_all = load_market_breadth_all(con_id, db_path)
@@ -1160,6 +1165,7 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
 
     radar_cfg = _load_market_radar_cfg()
     hist_start = str(radar_cfg.get("history_start_date") or "2005-01-01")
+    min_elig_250 = int(radar_cfg.get("min_eligible_250", 500))
     df_modern = df_all[df_all["trade_date"] >= hist_start].reset_index(drop=True)
     if not df_modern.empty:
         df_all = df_modern
@@ -1169,7 +1175,7 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
         st.session_state["radar_date"] = dates_desc[0]
     idx = dates_desc.index(st.session_state["radar_date"])
 
-    c1, c2, c3, c4, c5 = st.columns([0.9, 0.9, 2.2, 0.8, 1.4])
+    c1, c2, c3, c4, c5, c6 = st.columns([0.85, 0.85, 1.8, 0.75, 1.35, 1.65])
     if c1.button("◀ 前一日", use_container_width=True, key="radar_prev",
                  disabled=idx >= len(dates_desc) - 1):
         st.session_state["radar_date"] = dates_desc[idx + 1]
@@ -1186,10 +1192,27 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
         "全景窗口", ["近1年 (250日)", "近2年 (500日)", "近3年 (750日)", "全部历史"],
         index=1, key="radar_span", label_visibility="collapsed",
     )
+    stat_scope_label = c6.selectbox(
+        "统计基准期",
+        ["2015-07 至今（现代口径）", "2005 至今（含2008极值）"],
+        index=0,
+        key="radar_stat_scope",
+        label_visibility="collapsed",
+    )
+
+    # 统计基准期切片（若所选日期早于 2015-07 或库内无 2015-07 之后样本，自动回退全库）
+    if stat_scope_label.startswith("2015-07") and selected_date >= "2015-07-01":
+        _sub = df_all[df_all["trade_date"] >= "2015-07-01"].reset_index(drop=True)
+        df_stat = _sub if not _sub.empty else df_all
+        stat_scope_short = "2015-07 至今"
+    else:
+        df_stat = df_all
+        stat_scope_short = f"{str(df_stat['trade_date'].iloc[0])[:7]} 至今"
 
     df_upto = df_all[df_all["trade_date"] <= selected_date].reset_index(drop=True)
     cur = df_upto.iloc[-1]
     prev = df_upto.iloc[-2] if len(df_upto) > 1 else None
+    bench_label, bench_df = load_radar_benchmark(con_id, db_path)
 
     def _fmt_pct(v) -> str:
         return "—" if v is None or pd.isna(v) else f"{float(v):.1f}%"
@@ -1199,7 +1222,7 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
             return None
         return f"{float(cur[col]) - float(prev[col]):+.1f}%"
 
-    # ── 顶部状态横幅 + 核心指标卡 ──────────────────────────────────────
+    # ── 顶部状态横幅 + 恐慌底背离提示 + 核心指标卡 ──────────────────────
     badge, level, desc = classify_radar_regime(cur, radar_cfg)
     if level == "extreme_low":
         st.error(f"**{badge}** — {desc}")
@@ -1209,6 +1232,21 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
         st.warning(f"**{badge}** — {desc}")
     else:
         st.info(f"**{badge}** — {desc}")
+
+    div_info = detect_panic_divergence(df_all, bench_df, selected_date)
+    if div_info is not None:
+        low_txt = "再创新低" if div_info["is_price_new_low"] else "二次探底"
+        p_date = div_info["prior_price_low_date"]
+        p_close = div_info["prior_price_low_close"]
+        t_date = div_info["prior_date"]
+        trough_ref = f"前恐慌谷底 {t_date}" if t_date != p_date else f"前低 {t_date}"
+        st.success(
+            f"**🟢 恐慌底背离（双底右侧特征）** — 基准指数（{bench_label}）{low_txt}"
+            f"（{div_info['cur_close']} vs 前低 {p_date} 的 {p_close}），"
+            f"但 250 日 NH-NL% 较{trough_ref}浅了 **+{div_info['shallow_diff']:.1f}pct**"
+            f"（{div_info['cur_nhnl']:.1f}% vs {div_info['prior_nhnl']:.1f}%），"
+            "符合「价格创新低、恐慌不创新低」的双底结构。"
+        )
 
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("站上 MA50 占比", _fmt_pct(cur["pct_above_ma50"]), _delta_pct("pct_above_ma50"))
@@ -1220,6 +1258,32 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
         "有效样本 (全A / 满250日)",
         f"{int(cur['eligible_total'] or 0)} / {int(cur['eligible_250_total'] or 0)}",
     )
+
+    rank_info = calc_historical_rank(df_stat, selected_date, min_eligible_250=min_elig_250)
+    rank_parts: list[str] = []
+    if rank_info["ma50_lower_days"] is not None:
+        m_pct = rank_info["ma50_pct_rank"]
+        if m_pct <= 25.0:
+            m_desc = f"仅 **{rank_info['ma50_lower_days']}** 天更低"
+        elif m_pct >= 75.0:
+            m_desc = f"仅 **{rank_info['ma50_higher_days']}** 天更高"
+        else:
+            m_desc = f"有 **{rank_info['ma50_lower_days']}** 天更低"
+        rank_parts.append(
+            f"MA50 占比在 {stat_scope_short} 共 {rank_info['total_days']} 日中{m_desc}（{m_pct:.1f}% 分位）"
+        )
+    if rank_info["nhnl_lower_days"] is not None:
+        n_pct = rank_info["nhnl_pct_rank"]
+        if n_pct <= 25.0:
+            n_desc = f"仅 **{rank_info['nhnl_lower_days']}** 天更惨"
+        elif n_pct >= 75.0:
+            n_desc = f"仅 **{rank_info['nhnl_higher_days']}** 天更强"
+        else:
+            n_desc = f"有 **{rank_info['nhnl_lower_days']}** 天更低"
+        rank_parts.append(f"250日 NH-NL% {n_desc}（{n_pct:.1f}% 分位）")
+    if rank_parts:
+        st.caption("📍 历史排位：" + " ｜ ".join(rank_parts))
+
     st.caption(
         f"统计日期 {selected_date} · 沪深非 ST/非北交所分指标独立动态分母（MA50 满50日 / 强势股 满61日 / 二阶段与250日NH-NL 满251日，"
         f"比通达信统一 MA50>0 分母更精确，二阶段占比约高 1%~2%）；"
@@ -1228,7 +1292,6 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
     )
 
     # ── 全景四联图（共享时间横轴）───────────────────────────────────────
-    bench_label, bench_df = load_radar_benchmark(con_id, db_path)
     span_map = {"近1年 (250日)": 250, "近2年 (500日)": 500, "近3年 (750日)": 750, "全部历史": None}
     n_show = span_map[span_label]
     plot_df = df_upto.tail(n_show).reset_index(drop=True) if n_show else df_upto
@@ -1367,17 +1430,47 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
     left_col, right_col = st.columns([1.35, 1.0])
 
     with left_col:
-        min_elig_250 = int(radar_cfg.get("min_eligible_250", 500))
-        st.markdown("##### 📊 MA50 占比五档历史赔率表")
-        odds_df = calc_ma50_bucket_odds(df_all, bench_df, min_eligible_250=min_elig_250)
+        st.markdown(f"##### 📊 MA50 占比五档历史赔率表（{stat_scope_short}）")
+        odds_df = calc_ma50_bucket_odds(
+            df_stat, bench_df,
+            min_eligible_250=min_elig_250,
+            current_ma50=cur.get("pct_above_ma50"),
+        )
         if odds_df.empty:
             st.info("历史样本或基准数据不足，暂无法统计五档赔率。")
         else:
             st.dataframe(odds_df, use_container_width=True, hide_index=True)
 
-        st.markdown("##### 🔎 Top-5 历史最相似日及前瞻表现")
+        dip_th = float(radar_cfg.get("ma50_value_zone", 10.0))
+        dip_stats = calc_first_dip_event_stats(
+            df_stat, bench_df, threshold=dip_th, min_eligible_250=min_elig_250
+        )
+        if dip_stats["event_count"] > 0 and dip_stats["win_rate_60d"] is not None:
+            matured_txt = (
+                f"（其中 {dip_stats['valid_60d']} 次满 60 日）"
+                if dip_stats["valid_60d"] < dip_stats["event_count"]
+                else ""
+            )
+            loss_yr_txt = (
+                f"；60日亏损年份：{', '.join(dip_stats['loss_years_60d'])}"
+                if dip_stats["loss_years_60d"]
+                else "；60日无亏损年份"
+            )
+            st.caption(
+                f"📌 独立事件统计（去重）：共 **{dip_stats['event_count']}** 次「首次跌破 {dip_th:g}%」{matured_txt}"
+                f"→ 后 60 日胜率 **{dip_stats['win_rate_60d']:.1f}%**、均值 **{dip_stats['avg_ret_60d']:+.2f}%**"
+                f"{loss_yr_txt}。（极低区 = 高赔率区域，不等于精确见底）"
+            )
+        elif dip_stats["event_count"] > 0 and dip_stats["win_rate_20d"] is not None:
+            st.caption(
+                f"📌 独立事件统计（去重）：共 **{dip_stats['event_count']}** 次「首次跌破 {dip_th:g}%」"
+                f"（满 20 日 {dip_stats['valid_20d']} 次）→ 后 20 日胜率 **{dip_stats['win_rate_20d']:.1f}%**、"
+                f"均值 **{dip_stats['avg_ret_20d']:+.2f}%**。（极低区 = 高赔率区域，不等于精确见底）"
+            )
+
+        st.markdown(f"##### 🔎 Top-5 历史最相似日及前瞻表现（{stat_scope_short}）")
         sim_df = find_similar_history_days(
-            df_all, bench_df, selected_date,
+            df_stat, bench_df, selected_date,
             top_n=5, exclude_recent=15, min_eligible_250=min_elig_250,
         )
         if sim_df.empty:
@@ -1409,6 +1502,53 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
                 f"基于 {selected_date} 收盘精确恒等式 `c_next > sum49_close / 49.0` 推算次日全市场同步涨跌后的宽度落点"
                 f"（双破阈值：MA50<{radar_cfg['ma50_extreme_low']:g}% 且 NH-NL%<{radar_cfg['nh_nl_extreme_low']:g}%）。"
             )
+
+    # ── 底部扩展区：历史极值段聚合复盘 & 历史最惨 Top-10 排行榜 ──────────
+    st.divider()
+    st.markdown(f"##### 📜 历史极值段聚合复盘与极端 Top-10 排行（{stat_scope_short}）")
+    ep_tab1, ep_tab2, ep_tab3 = st.tabs([
+        "🔴 双破极值段（3日滚动共振）",
+        f"🟡 单指标 MA50 < {radar_cfg['ma50_extreme_low']:g}% 极值段",
+        "🏆 历史最惨 Top-10 交易日",
+    ])
+    with ep_tab1:
+        ep_db = calc_extreme_episodes(
+            df_stat, bench_df, mode="double_3d", cfg=radar_cfg, min_eligible_250=min_elig_250
+        )
+        if ep_db.empty:
+            st.info(f"{stat_scope_short} 内暂无双破极值共振段。")
+        else:
+            st.dataframe(ep_db, use_container_width=True, hide_index=True)
+            st.caption("将间隔 ≤ 5 个交易日的双破共振日自动归并为独立历史段；后 10/20/60 日收益按每段起始日测算（重叠首日通常非精确底，底常落在第 3~7 天）。")
+    with ep_tab2:
+        ep_ma = calc_extreme_episodes(
+            df_stat, bench_df, mode="ma50_low", cfg=radar_cfg, min_eligible_250=min_elig_250
+        )
+        if ep_ma.empty:
+            st.info(f"{stat_scope_short} 内暂无 MA50 < {radar_cfg['ma50_extreme_low']:g}% 极值段。")
+        else:
+            st.dataframe(ep_ma, use_container_width=True, hide_index=True)
+            st.caption("单看 MA50 占比极低时，需对照「NH-NL最低%」：若 NH-NL 未同步跌破极值线，往往只是下跌中继而非恐慌出清。")
+    with ep_tab3:
+        ex1, ex2 = st.columns(2)
+        with ex1:
+            st.markdown("**250日 NH-NL% 最惨 Top-10**")
+            ext_nh = get_historical_extremes(
+                df_stat, bench_df, col="nh_nl_250_pct", top_n=10, min_eligible_250=min_elig_250
+            )
+            if ext_nh.empty:
+                st.info("暂无数据")
+            else:
+                st.dataframe(ext_nh, use_container_width=True, hide_index=True)
+        with ex2:
+            st.markdown("**MA50 占比最低 Top-10**")
+            ext_ma = get_historical_extremes(
+                df_stat, bench_df, col="pct_above_ma50", top_n=10, min_eligible_250=min_elig_250
+            )
+            if ext_ma.empty:
+                st.info("暂无数据")
+            else:
+                st.dataframe(ext_ma, use_container_width=True, hide_index=True)
 
 
 def _render_industry_breadth_tab(con_id: int, db_path: str) -> None:

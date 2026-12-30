@@ -339,23 +339,37 @@ def _filter_min_eligible(
     return df[df["eligible_250_total"].fillna(0) >= int(min_eligible_250)]
 
 
+def _norm_bench_dates(bench_df: pd.DataFrame) -> pd.DataFrame:
+    """确保 bench_df 的 trade_date 为 YYYY-MM-DD 字符串，避免与 breadth_df 合并时类型不匹配。"""
+    if bench_df.empty or "trade_date" not in bench_df.columns:
+        return bench_df
+    if pd.api.types.is_string_dtype(bench_df["trade_date"]):
+        return bench_df
+    out = bench_df.copy()
+    out["trade_date"] = pd.to_datetime(out["trade_date"]).dt.strftime("%Y-%m-%d")
+    return out
+
+
 def calc_ma50_bucket_odds(
     breadth_df: pd.DataFrame,
     bench_df: pd.DataFrame,
     *,
     min_eligible_250: int = 0,
+    current_ma50: float | None = None,
 ) -> pd.DataFrame:
-    """按 pct_above_ma50 划分五档历史赔率统计表。"""
+    """按 pct_above_ma50 划分五档历史赔率统计表，可选标记当前所在档位。"""
     if breadth_df.empty or bench_df.empty:
         return pd.DataFrame()
 
     b = _filter_min_eligible(breadth_df.copy(), min_eligible_250)
     b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
-    merged = b.merge(bench_df, on="trade_date", how="inner")
+    bench = _norm_bench_dates(bench_df)
+    merged = b.merge(bench, on="trade_date", how="inner")
     merged = merged.dropna(subset=["pct_above_ma50"])
     if merged.empty:
         return pd.DataFrame()
 
+    cur_v = float(current_ma50) if current_ma50 is not None and not pd.isna(current_ma50) else None
     buckets = [
         ("[0, 10%) 极低高赔率", 0.0, 10.0, False),
         ("[10%, 25%) 低位区", 10.0, 25.0, False),
@@ -367,13 +381,15 @@ def calc_ma50_bucket_odds(
     for label, lo, hi, incl_hi in buckets:
         if incl_hi:
             sub = merged[(merged["pct_above_ma50"] >= lo) & (merged["pct_above_ma50"] <= hi)]
+            is_cur = cur_v is not None and (lo <= cur_v <= hi)
         else:
             sub = merged[(merged["pct_above_ma50"] >= lo) & (merged["pct_above_ma50"] < hi)]
+            is_cur = cur_v is not None and (lo <= cur_v < hi)
         s20 = sub["ret_20d"].dropna()
         s60 = sub["ret_60d"].dropna()
         rows.append(
             {
-                "MA50占比档位": label,
+                "MA50占比档位": f"👉 {label}（当前）" if is_cur else label,
                 "样本天数": int(len(sub)),
                 "后20日均收益%": round(float(s20.mean()), 2) if len(s20) else None,
                 "后20日胜率%": round(float((s20 > 0).mean() * 100.0), 1) if len(s20) else None,
@@ -382,6 +398,332 @@ def calc_ma50_bucket_odds(
             }
         )
     return pd.DataFrame(rows)
+
+
+def calc_first_dip_event_stats(
+    breadth_df: pd.DataFrame,
+    bench_df: pd.DataFrame,
+    *,
+    threshold: float = 10.0,
+    min_eligible_250: int = 0,
+) -> dict:
+    """按独立事件统计「首次跌破 threshold%（默认 10%）」的后 20/60 日胜率与均值。
+
+    避免熊市连续多日停留在 10% 以下被重复计数。
+    """
+    empty = {
+        "threshold": float(threshold),
+        "event_count": 0,
+        "valid_20d": 0,
+        "valid_60d": 0,
+        "win_rate_20d": None,
+        "avg_ret_20d": None,
+        "win_rate_60d": None,
+        "avg_ret_60d": None,
+        "loss_years_60d": [],
+    }
+    if breadth_df.empty or bench_df.empty:
+        return empty
+
+    b = _filter_min_eligible(breadth_df.copy(), min_eligible_250)
+    b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
+    b = b.sort_values("trade_date").dropna(subset=["pct_above_ma50"]).reset_index(drop=True)
+    if b.empty:
+        return empty
+
+    below = b["pct_above_ma50"] < float(threshold)
+    prev_below = below.shift(1, fill_value=False)
+    events = b[below & (~prev_below)].copy()
+    if events.empty:
+        return empty
+
+    bench = _norm_bench_dates(bench_df)
+    merged = events.merge(bench[["trade_date", "ret_20d", "ret_60d"]], on="trade_date", how="left")
+    s20 = merged["ret_20d"].dropna()
+    s60 = merged["ret_60d"].dropna()
+    loss_rows = merged[merged["ret_60d"].notna() & (merged["ret_60d"] < 0)]
+    loss_years = sorted({str(d)[:4] for d in loss_rows["trade_date"]}, reverse=True)
+
+    return {
+        "threshold": float(threshold),
+        "event_count": int(len(events)),
+        "valid_20d": int(len(s20)),
+        "valid_60d": int(len(s60)),
+        "win_rate_20d": round(float((s20 > 0).mean() * 100.0), 1) if len(s20) else None,
+        "avg_ret_20d": round(float(s20.mean()), 2) if len(s20) else None,
+        "win_rate_60d": round(float((s60 > 0).mean() * 100.0), 1) if len(s60) else None,
+        "avg_ret_60d": round(float(s60.mean()), 2) if len(s60) else None,
+        "loss_years_60d": loss_years,
+    }
+
+
+def calc_historical_rank(
+    breadth_df: pd.DataFrame,
+    target_date: str,
+    *,
+    min_eligible_250: int = 0,
+) -> dict:
+    """计算 target_date 当日 MA50 占比与 250 日 NH-NL% 在截至当日历史序列中的排位与分位。"""
+    out = {
+        "total_days": 0,
+        "ma50_lower_days": None,
+        "ma50_higher_days": None,
+        "ma50_pct_rank": None,
+        "nhnl_total_days": 0,
+        "nhnl_lower_days": None,
+        "nhnl_higher_days": None,
+        "nhnl_pct_rank": None,
+    }
+    if breadth_df.empty:
+        return out
+
+    b = breadth_df.copy()
+    b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
+    t_str = str(target_date)[:10]
+    b_upto = b[b["trade_date"] <= t_str].sort_values("trade_date").reset_index(drop=True)
+    if b_upto.empty:
+        return out
+
+    cur = b_upto.iloc[-1]
+    if str(cur["trade_date"]) != t_str:
+        return out
+    pool = _filter_min_eligible(b_upto, min_eligible_250, reference_df=b)
+
+    ma50_series = pool["pct_above_ma50"].dropna()
+    if not ma50_series.empty and pd.notna(cur.get("pct_above_ma50")):
+        cur_m = float(cur["pct_above_ma50"])
+        lower_m = int((ma50_series < cur_m).sum())
+        higher_m = int((ma50_series > cur_m).sum())
+        out["total_days"] = int(len(ma50_series))
+        out["ma50_lower_days"] = lower_m
+        out["ma50_higher_days"] = higher_m
+        out["ma50_pct_rank"] = round(lower_m * 100.0 / len(ma50_series), 1)
+
+    nhnl_series = pool["nh_nl_250_pct"].dropna()
+    if not nhnl_series.empty and pd.notna(cur.get("nh_nl_250_pct")):
+        cur_n = float(cur["nh_nl_250_pct"])
+        lower_n = int((nhnl_series < cur_n).sum())
+        higher_n = int((nhnl_series > cur_n).sum())
+        out["nhnl_total_days"] = int(len(nhnl_series))
+        out["nhnl_lower_days"] = lower_n
+        out["nhnl_higher_days"] = higher_n
+        out["nhnl_pct_rank"] = round(lower_n * 100.0 / len(nhnl_series), 1)
+
+    return out
+
+
+def get_historical_extremes(
+    breadth_df: pd.DataFrame,
+    bench_df: pd.DataFrame,
+    *,
+    col: str = "nh_nl_250_pct",
+    top_n: int = 10,
+    min_eligible_250: int = 0,
+) -> pd.DataFrame:
+    """列出历史最极端的 Top-N 交易日（按 MA50 占比或 250 日 NH-NL% 从低到高）及后 20/60 日走势。"""
+    if breadth_df.empty or col not in breadth_df.columns:
+        return pd.DataFrame()
+
+    b = _filter_min_eligible(breadth_df.copy(), min_eligible_250)
+    b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
+    b = b.dropna(subset=[col])
+    if b.empty:
+        return pd.DataFrame()
+
+    top = b.nsmallest(int(top_n), col).copy()
+    if not bench_df.empty:
+        bench = _norm_bench_dates(bench_df)
+        top = top.merge(bench[["trade_date", "ret_20d", "ret_60d"]], on="trade_date", how="left")
+    else:
+        top["ret_20d"] = np.nan
+        top["ret_60d"] = np.nan
+
+    return pd.DataFrame(
+        {
+            "日期": top["trade_date"].values,
+            "MA50占比%": top["pct_above_ma50"].round(1).values,
+            "250日NH-NL%": top["nh_nl_250_pct"].round(1).values,
+            "新高/新低": [
+                f"{int(nh or 0)} / {int(nl or 0)}"
+                for nh, nl in zip(
+                    top["nh250_count"].fillna(0) if "nh250_count" in top.columns else [0] * len(top),
+                    top["nl250_count"].fillna(0) if "nl250_count" in top.columns else [0] * len(top),
+                )
+            ],
+            "后20日%": top["ret_20d"].round(2).values,
+            "后60日%": top["ret_60d"].round(2).values,
+        }
+    )
+
+
+def calc_extreme_episodes(
+    breadth_df: pd.DataFrame,
+    bench_df: pd.DataFrame,
+    *,
+    mode: str = "double_3d",
+    gap_merge_days: int = 5,
+    cfg: dict | None = None,
+    min_eligible_250: int = 0,
+) -> pd.DataFrame:
+    """将连续（或间隔 <= gap_merge_days 个交易日）的极值交易日归并为独立历史极值段。
+
+    Args:
+        mode: "double_3d"（3日滚动双破）| "double_same"（同日双破）| "ma50_low"（单指标 MA50 < 极值线）
+    """
+    if breadth_df.empty:
+        return pd.DataFrame()
+
+    c = {**DEFAULT_RADAR_CFG, **(cfg or {})}
+    b = _filter_min_eligible(breadth_df.copy(), min_eligible_250)
+    b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
+    b = b.sort_values("trade_date").reset_index(drop=True)
+    if b.empty:
+        return pd.DataFrame()
+
+    same_s = (
+        b["is_double_break_same"].fillna(0).astype(int) == 1
+        if "is_double_break_same" in b.columns
+        else pd.Series(False, index=b.index)
+    )
+    d3_s = (
+        b["is_double_break_3d"].fillna(0).astype(int) == 1
+        if "is_double_break_3d" in b.columns
+        else pd.Series(False, index=b.index)
+    )
+
+    if mode == "double_same":
+        flag = same_s
+    elif mode == "ma50_low":
+        flag = b["pct_above_ma50"].notna() & (b["pct_above_ma50"] < float(c["ma50_extreme_low"]))
+    else:
+        flag = d3_s | same_s
+
+    hit_idx = np.flatnonzero(flag.to_numpy())
+    if hit_idx.size == 0:
+        return pd.DataFrame()
+
+    # 将交易日序号间隔 <= gap_merge_days 的触发点归入同一段
+    episodes: list[list[int]] = [[int(hit_idx[0])]]
+    for idx_pos in hit_idx[1:]:
+        if int(idx_pos) - episodes[-1][-1] <= int(gap_merge_days):
+            episodes[-1].append(int(idx_pos))
+        else:
+            episodes.append([int(idx_pos)])
+
+    ret_lookup: dict[str, tuple[float | None, float | None, float | None]] = {}
+    if not bench_df.empty:
+        bench = _norm_bench_dates(bench_df)
+        r10_col = bench["ret_10d"] if "ret_10d" in bench.columns else pd.Series(np.nan, index=bench.index)
+        r20_col = bench["ret_20d"] if "ret_20d" in bench.columns else pd.Series(np.nan, index=bench.index)
+        r60_col = bench["ret_60d"] if "ret_60d" in bench.columns else pd.Series(np.nan, index=bench.index)
+        for d, v10, v20, v60 in zip(bench["trade_date"], r10_col, r20_col, r60_col):
+            ret_lookup[str(d)[:10]] = (
+                None if pd.isna(v10) else round(float(v10), 2),
+                None if pd.isna(v20) else round(float(v20), 2),
+                None if pd.isna(v60) else round(float(v60), 2),
+            )
+
+    rows: list[dict] = []
+    for ep in episodes:
+        seg = b.iloc[ep[0] : ep[-1] + 1]
+        start_d = str(seg["trade_date"].iloc[0])
+        end_d = str(seg["trade_date"].iloc[-1])
+        span_days = int(ep[-1] - ep[0] + 1)
+        min_ma50 = seg["pct_above_ma50"].min()
+        min_nhnl = seg["nh_nl_250_pct"].min()
+        has_same = bool(same_s.iloc[ep[0] : ep[-1] + 1].any())
+        r10, r20, r60 = ret_lookup.get(start_d, (None, None, None))
+        rows.append(
+            {
+                "起始日": start_d,
+                "结束日": end_d,
+                "持续天数": span_days,
+                "MA50最低%": round(float(min_ma50), 1) if pd.notna(min_ma50) else None,
+                "NH-NL最低%": round(float(min_nhnl), 1) if pd.notna(min_nhnl) else None,
+                "含同日双破": "是" if has_same else "否",
+                "后10日%": r10,
+                "后20日%": r20,
+                "后60日%": r60,
+            }
+        )
+
+    return pd.DataFrame(rows).iloc[::-1].reset_index(drop=True)
+
+
+def detect_panic_divergence(
+    breadth_df: pd.DataFrame,
+    bench_df: pd.DataFrame,
+    target_date: str,
+    *,
+    lookback_days: int = 60,
+    min_gap_days: int = 5,
+    min_nhnl_shallow_pct: float = 5.0,
+    panic_ceiling: float = -20.0,
+) -> dict | None:
+    """检测「价格创新低（或二次探底）、恐慌不创新低」的双底右侧背离特征。
+
+    判定口径（复刻 2008-09-18 vs 2008-10-28 1664 双底结构）：
+    1. target_date 当日具备有效基准收盘价与 250 日 NH-NL%，且收盘创近 lookback_days 日新低（或距前低 <= 0.5% 二次探底）；
+    2. 在至少 min_gap_days 个交易日之前曾出现过显著恐慌谷底（nh_nl_250_pct <= panic_ceiling）；
+    3. 当日 nh_nl_250_pct 仍 < 0，但较该前低谷底明显变浅（差值 >= min_nhnl_shallow_pct 个百分点）。
+    """
+    if breadth_df.empty or bench_df.empty:
+        return None
+
+    b = breadth_df[["trade_date", "nh_nl_250_pct", "pct_above_ma50"]].copy()
+    b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
+    bench = _norm_bench_dates(bench_df)
+    m = b.merge(bench[["trade_date", "close"]], on="trade_date", how="inner")
+    m = m.sort_values("trade_date").dropna(subset=["close", "nh_nl_250_pct"]).reset_index(drop=True)
+
+    t_str = str(target_date)[:10]
+    m_upto = m[m["trade_date"] <= t_str].tail(int(lookback_days)).reset_index(drop=True)
+    if len(m_upto) <= int(min_gap_days) + 1:
+        return None
+
+    cur = m_upto.iloc[-1]
+    if str(cur["trade_date"]) != t_str:
+        return None
+    prior = m_upto.iloc[: -int(min_gap_days)]
+    if prior.empty:
+        return None
+
+    cur_close = float(cur["close"])
+    cur_nhnl = float(cur["nh_nl_250_pct"])
+    price_low_idx = int(prior["close"].idxmin())
+    price_low_row = prior.loc[price_low_idx]
+    prior_min_close = float(price_low_row["close"])
+    if prior_min_close <= 0:
+        return None
+
+    # 条件 1：价格创新低或二次探底（<= 前低 * 1.005）
+    if cur_close > prior_min_close * 1.005:
+        return None
+
+    # 条件 2：前期存在显著恐慌谷底
+    trough_idx = int(prior["nh_nl_250_pct"].idxmin())
+    trough = prior.loc[trough_idx]
+    prior_nhnl = float(trough["nh_nl_250_pct"])
+    if prior_nhnl > float(panic_ceiling):
+        return None
+
+    # 条件 3：当前仍处于弱势区（< 0）但恐慌显著变浅（>= min_nhnl_shallow_pct）
+    shallow_diff = cur_nhnl - prior_nhnl
+    if cur_nhnl >= 0.0 or shallow_diff < float(min_nhnl_shallow_pct):
+        return None
+
+    return {
+        "cur_date": str(cur["trade_date"]),
+        "cur_close": round(cur_close, 2),
+        "cur_nhnl": round(cur_nhnl, 1),
+        "prior_date": str(trough["trade_date"]),
+        "prior_close": round(float(trough["close"]), 2),
+        "prior_price_low_date": str(price_low_row["trade_date"]),
+        "prior_price_low_close": round(prior_min_close, 2),
+        "prior_nhnl": round(prior_nhnl, 1),
+        "shallow_diff": round(shallow_diff, 1),
+        "is_price_new_low": cur_close <= prior_min_close,
+    }
 
 
 def find_similar_history_days(

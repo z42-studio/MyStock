@@ -22,10 +22,15 @@ import pytest
 
 from core.db import refresh_stock_pool
 from core.market_radar import (
+    calc_extreme_episodes,
+    calc_first_dip_event_stats,
+    calc_historical_rank,
     calc_ma50_bucket_odds,
     calc_next_day_gap_stress,
     classify_radar_regime,
+    detect_panic_divergence,
     find_similar_history_days,
+    get_historical_extremes,
     load_benchmark_series,
 )
 from core.pattern_strategies import (
@@ -587,3 +592,111 @@ def test_radar_min_eligible_250_filters_early_small_samples():
     assert sim_boundary.empty
 
 
+def test_radar_article_analytics_suite():
+    """Verify the 5 radar analytics from the 2026-11-22 article:
+    1) historical rank & Top-N extremes
+    2) current-bucket marker + independent first-dip (<10%) event deduplication
+    3) extreme episode aggregation (gap-and-islands)
+    4) panic bottom divergence (2008 1896/-82.3% vs 1664/-73.9% double-bottom pattern)
+    """
+    dates = [d.isoformat() for d in _weekday_dates(45, start=date(2024, 1, 2))]
+    # Construct 2 distinct dip episodes below 10% (days 5..8 and days 25..28)
+    # and a double-bottom panic divergence on day 40 (price new low vs day 26, but NH-NL shallower by +12pct!)
+    ma50 = [40.0] * 45
+    nhnl = [5.0] * 45
+    db_same = [0] * 45
+    db_3d = [0] * 45
+    close = [2000.0] * 45
+
+    # Episode 1: days 5..7 (3 days, MA50<5 & NH-NL<-50 -> double break)
+    for i in (5, 6, 7):
+        ma50[i] = 4.0 if i == 6 else 6.0
+        nhnl[i] = -55.0 if i == 6 else -40.0
+        db_3d[i] = 1
+        if i == 6:
+            db_same[i] = 1
+        close[i] = 1900.0
+
+    # Episode 2: days 25..27 (deep panic trough on day 26: close=1850, NH-NL=-82.0%)
+    for i in (25, 26, 27):
+        ma50[i] = 3.5 if i == 26 else 7.0
+        nhnl[i] = -82.0 if i == 26 else -60.0
+        db_3d[i] = 1
+        if i == 26:
+            db_same[i] = 1
+        close[i] = 1850.0 if i == 26 else 1880.0
+
+    # Day 40: Secondary price low (close=1800 < 1850), but NH-NL=-70.0% (shallower by +12pct -> divergence!)
+    close[40] = 1800.0
+    ma50[40] = 6.5
+    nhnl[40] = -70.0
+
+    breadth = pd.DataFrame({
+        "trade_date": dates,
+        "eligible_250_total": [3000] * 45,
+        "pct_above_ma50": ma50,
+        "nh_nl_250_pct": nhnl,
+        "nh250_count": [10] * 45,
+        "nl250_count": [500] * 45,
+        "is_double_break_same": db_same,
+        "is_double_break_3d": db_3d,
+    })
+    bench = pd.DataFrame({
+        "trade_date": dates,
+        "close": close,
+        "ret_5d": [2.0] * 45,
+        "ret_10d": [3.0] * 45,
+        "ret_20d": [5.0] * 45,
+        "ret_60d": [10.0 if i != 5 else -4.0 for i in range(45)],
+    })
+
+    # 1. Historical rank on day 40 (only day 26 has NH-NL < -70.0 -> nhnl_lower_days == 1)
+    rank = calc_historical_rank(breadth, dates[40], min_eligible_250=500)
+    assert rank["nhnl_lower_days"] == 1
+    assert rank["nhnl_higher_days"] == 39
+    assert rank["ma50_lower_days"] == 4  # days 5(6.0), 6(4.0), 7(6.0), 26(3.5)
+    assert rank["ma50_higher_days"] == 36
+    # Missing target_date must NOT silently evaluate an earlier row
+    missing_rank = calc_historical_rank(breadth, "2024-01-01", min_eligible_250=500)
+    assert missing_rank["ma50_lower_days"] is None
+
+    ext = get_historical_extremes(breadth, bench, col="nh_nl_250_pct", top_n=3, min_eligible_250=500)
+    assert len(ext) == 3
+    assert ext.iloc[0]["日期"] == dates[26]
+
+    # 2. Current bucket marker & independent first-dip (<10%) events (days 5, 25, 40 = 3 events, not 7 days!)
+    odds = calc_ma50_bucket_odds(breadth, bench, min_eligible_250=500, current_ma50=6.5)
+    assert odds.iloc[0]["MA50占比档位"].startswith("👉 ") and "（当前）" in odds.iloc[0]["MA50占比档位"]
+
+    dip = calc_first_dip_event_stats(breadth, bench, threshold=10.0, min_eligible_250=500)
+    assert dip["event_count"] == 3
+    assert dip["valid_20d"] == 3 and dip["valid_60d"] == 3
+    assert dip["win_rate_60d"] == pytest.approx(66.7, abs=0.1)
+    assert dip["loss_years_60d"] == ["2024"]
+
+    # Unmatured latest event (ret_60d = NaN on day 40) -> event_count=3, valid_60d=2
+    bench_unmatured = bench.copy()
+    bench_unmatured.loc[40, "ret_60d"] = float("nan")
+    dip_un = calc_first_dip_event_stats(breadth, bench_unmatured, threshold=10.0, min_eligible_250=500)
+    assert dip_un["event_count"] == 3 and dip_un["valid_60d"] == 2
+
+    # 3. Extreme episodes: 2 distinct double_3d episodes (most recent first)
+    eps = calc_extreme_episodes(breadth, bench, mode="double_3d", gap_merge_days=5, min_eligible_250=500)
+    assert len(eps) == 2
+    assert eps.iloc[0]["起始日"] == dates[25]
+    assert eps.iloc[0]["持续天数"] == 3
+    assert eps.iloc[0]["含同日双破"] == "是"
+    assert eps.iloc[1]["起始日"] == dates[5]
+
+    # 4. Panic bottom divergence detected on day 40, NOT on day 26 (first trough)
+    assert detect_panic_divergence(breadth, bench, dates[26]) is None
+    div = detect_panic_divergence(breadth, bench, dates[40])
+    assert div is not None
+    assert div["prior_date"] == dates[26]
+    assert div["prior_price_low_date"] == dates[26]
+    assert div["prior_price_low_close"] == pytest.approx(1850.0)
+    assert div["shallow_diff"] == pytest.approx(12.0, abs=0.1)
+    assert div["is_price_new_low"] is True
+
+    # Stale benchmark (missing day 40) must NOT trigger a divergence banner on day 40
+    assert detect_panic_divergence(breadth, bench.iloc[:40], dates[40]) is None
