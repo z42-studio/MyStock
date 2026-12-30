@@ -601,3 +601,170 @@ def calc_market_trin_history(
 def calc_market_trin(con: duckdb.DuckDBPyConnection, target_date: str) -> int:
     """Compute market TRIN for one date (subset of the history calculation)."""
     return calc_market_trin_history(con, target_date, target_date)
+
+
+# ---------------------------------------------------------------------------
+# Full-market breadth & 2026 double-extreme timing radar (market_breadth_daily)
+# ---------------------------------------------------------------------------
+
+_SQL_MARKET_BREADTH = """
+WITH stock_hist AS (
+    -- 扫全量 v_stock_qfq 确保 bar_cnt 与 250 日均线/极值无截断误差；
+    -- 仅限定 <= $end_date，保证单日与历史区间计算在 $end_date 当天完全一致
+    SELECT
+        q.date                                                                 AS trade_date,
+        q.symbol,
+        CAST(q.close AS DOUBLE)                                                AS close_qfq,
+        CAST(q.high  AS DOUBLE)                                                AS high_qfq,
+        CAST(q.low   AS DOUBLE)                                                AS low_qfq,
+        ROW_NUMBER() OVER w                                                    AS bar_cnt,
+        AVG(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 19  PRECEDING AND CURRENT ROW) AS ma20,
+        AVG(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 49  PRECEDING AND CURRENT ROW) AS ma50,
+        AVG(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 119 PRECEDING AND CURRENT ROW) AS ma120,
+        AVG(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 149 PRECEDING AND CURRENT ROW) AS ma150,
+        AVG(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 199 PRECEDING AND CURRENT ROW) AS ma200,
+        AVG(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 249 PRECEDING AND CURRENT ROW) AS ma250,
+        MAX(CAST(q.high  AS DOUBLE)) OVER (w ROWS BETWEEN 249 PRECEDING AND CURRENT ROW) AS hhv250,
+        MIN(CAST(q.low   AS DOUBLE)) OVER (w ROWS BETWEEN 199 PRECEDING AND CURRENT ROW) AS llv200,
+        MIN(CAST(q.low   AS DOUBLE)) OVER (w ROWS BETWEEN 250 PRECEDING AND 1 PRECEDING) AS prev_llv250
+    FROM v_stock_qfq q
+    JOIN stock_pool      sp ON sp.symbol = q.symbol
+    JOIN raw_kline_daily k  ON k.symbol  = q.symbol AND k.date = q.date
+    WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
+      AND sp.name IS NOT NULL
+      AND sp.name NOT LIKE '%ST%'
+      AND sp.name NOT LIKE '%退%'
+      AND k.volume > 0
+      AND q.close  > 0
+      AND q.date  <= CAST($end_date AS DATE)
+    WINDOW w AS (PARTITION BY q.symbol ORDER BY q.date)
+),
+slope_enriched AS (
+    SELECT
+        s.*,
+        MIN(s.ma200 - s.prev_ma200) OVER (
+            PARTITION BY s.symbol ORDER BY s.trade_date
+            ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+        ) AS min_ma200_slope_20d
+    FROM (
+        SELECT
+            sh.*,
+            LAG(sh.ma200, 1) OVER (PARTITION BY sh.symbol ORDER BY sh.trade_date) AS prev_ma200
+        FROM stock_hist sh
+    ) s
+),
+daily_agg AS (
+    SELECT
+        trade_date,
+        COUNT(*)                                                                               AS eligible_total,
+        COUNT(*) FILTER (WHERE bar_cnt >= 20)                                                  AS eligible_ma20_total,
+        COUNT(*) FILTER (WHERE bar_cnt >= 50)                                                  AS eligible_ma50_total,
+        COUNT(*) FILTER (WHERE bar_cnt >= 120)                                                 AS eligible_ma120_total,
+        COUNT(*) FILTER (WHERE bar_cnt >  60)                                                  AS eligible_strong_total,
+        COUNT(*) FILTER (WHERE bar_cnt >  250)                                                 AS eligible_250_total,
+        COUNT(*) FILTER (WHERE bar_cnt >= 20  AND close_qfq > ma20)                            AS above_ma20_count,
+        COUNT(*) FILTER (WHERE bar_cnt >= 50  AND close_qfq > ma50)                            AS above_ma50_count,
+        COUNT(*) FILTER (WHERE bar_cnt >= 120 AND close_qfq > ma120)                           AS above_ma120_count,
+        COUNT(*) FILTER (WHERE bar_cnt >  250 AND close_qfq > ma250)                           AS above_ma250_count,
+        COUNT(*) FILTER (WHERE bar_cnt >  250 AND high_qfq >= hhv250)                          AS nh250_count,
+        COUNT(*) FILTER (WHERE bar_cnt >  250 AND low_qfq  <  prev_llv250)                     AS nl250_count,
+        COUNT(*) FILTER (WHERE bar_cnt >  60  AND close_qfq >= hhv250 * 0.9)                   AS strong_250_count,
+        COUNT(*) FILTER (
+            WHERE bar_cnt > 250
+              AND close_qfq > ma50 AND ma50 > ma150 AND ma150 > ma200
+              AND min_ma200_slope_20d > 0
+              AND llv200 > 0 AND hhv250 > 0
+              AND close_qfq >= llv200 * 1.30
+              AND close_qfq >= hhv250 * 0.75
+        )                                                                                      AS stage2_count
+    FROM slope_enriched
+    GROUP BY trade_date
+),
+metrics AS (
+    SELECT
+        a.*,
+        above_ma20_count  * 100.0 / NULLIF(eligible_ma20_total,   0)       AS pct_above_ma20,
+        above_ma50_count  * 100.0 / NULLIF(eligible_ma50_total,   0)       AS pct_above_ma50,
+        above_ma120_count * 100.0 / NULLIF(eligible_ma120_total,  0)       AS pct_above_ma120,
+        above_ma250_count * 100.0 / NULLIF(eligible_250_total,    0)       AS pct_above_ma250,
+        (nh250_count - nl250_count)                                        AS nh_nl_250_diff,
+        (nh250_count - nl250_count) * 100.0 / NULLIF(eligible_250_total, 0) AS nh_nl_250_pct,
+        strong_250_count  * 100.0 / NULLIF(eligible_strong_total, 0)       AS strong_250_pct,
+        stage2_count      * 100.0 / NULLIF(eligible_250_total,    0)       AS stage2_pct
+    FROM daily_agg a
+),
+radar_flags AS (
+    SELECT
+        m.*,
+        m.nh_nl_250_pct - LAG(m.nh_nl_250_pct, 1) OVER (ORDER BY m.trade_date) AS nh_nl_250_delta1d,
+        CASE WHEN m.pct_above_ma50 < $ma50_extreme_low
+              AND m.nh_nl_250_pct  < $nh_nl_extreme_low
+             THEN 1 ELSE 0 END                                                 AS is_double_break_same,
+        CASE WHEN MIN(m.pct_above_ma50) OVER (ORDER BY m.trade_date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) < $ma50_extreme_low
+              AND MIN(m.nh_nl_250_pct)  OVER (ORDER BY m.trade_date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) < $nh_nl_extreme_low
+             THEN 1 ELSE 0 END                                                 AS is_double_break_3d
+    FROM metrics m
+)
+INSERT INTO market_breadth_daily (
+    trade_date, eligible_total, eligible_ma50_total, eligible_strong_total, eligible_250_total,
+    above_ma20_count, above_ma50_count, above_ma120_count, above_ma250_count,
+    pct_above_ma20, pct_above_ma50, pct_above_ma120, pct_above_ma250,
+    nh250_count, nl250_count, nh_nl_250_diff, nh_nl_250_pct, nh_nl_250_delta1d,
+    strong_250_count, strong_250_pct, stage2_count, stage2_pct,
+    is_double_break_same, is_double_break_3d
+)
+SELECT
+    trade_date, eligible_total, eligible_ma50_total, eligible_strong_total, eligible_250_total,
+    above_ma20_count, above_ma50_count, above_ma120_count, above_ma250_count,
+    pct_above_ma20, pct_above_ma50, pct_above_ma120, pct_above_ma250,
+    nh250_count, nl250_count, nh_nl_250_diff, nh_nl_250_pct, nh_nl_250_delta1d,
+    strong_250_count, strong_250_pct, stage2_count, stage2_pct,
+    is_double_break_same, is_double_break_3d
+FROM radar_flags
+WHERE trade_date BETWEEN CAST($start_date AS DATE) AND CAST($end_date AS DATE)
+"""
+
+
+def calc_market_breadth_history(
+    con: duckdb.DuckDBPyConnection,
+    start_date: str,
+    end_date: str,
+    radar_cfg: dict | None = None,
+) -> int:
+    """计算全市场宽度全景图与双极值择时雷达（market_breadth_daily）。
+
+    剔除北交所、ST/退市整理股，按个股真实上市交易日数动态归一化分母，
+    保证单日增量与全量历史回填结果严格一致。
+    """
+    cfg = radar_cfg or {}
+    ma50_low = float(cfg.get("ma50_extreme_low", 5.0))
+    nh_nl_low = float(cfg.get("nh_nl_extreme_low", -50.0))
+
+    con.execute(
+        "DELETE FROM market_breadth_daily WHERE trade_date BETWEEN $1 AND $2",
+        [start_date, end_date],
+    )
+    con.execute(
+        _SQL_MARKET_BREADTH,
+        {
+            "start_date": start_date,
+            "end_date": end_date,
+            "ma50_extreme_low": ma50_low,
+            "nh_nl_extreme_low": nh_nl_low,
+        },
+    )
+    row = con.execute(
+        "SELECT COUNT(*) FROM market_breadth_daily WHERE trade_date BETWEEN $1 AND $2",
+        [start_date, end_date],
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def calc_market_breadth(
+    con: duckdb.DuckDBPyConnection,
+    target_date: str,
+    radar_cfg: dict | None = None,
+) -> int:
+    """单日计算 = 历史区间计算的单日子集，保证增量与回填完全一致。"""
+    return calc_market_breadth_history(con, target_date, target_date, radar_cfg=radar_cfg)
+

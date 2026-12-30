@@ -26,6 +26,7 @@ volume_surge:
   window: 20              # 放量统计窗口（含当日，有成交日线根数）
   iqr_multiplier: 1.5     # 放量门槛：成交额 > Q3 + k × IQR
 patterns:
+  # Sequoia-X 形态策略参数
   turtle_min_amount_yi: 1.0       # 海龟突破：最低成交额（亿）
   ma_volume_ratio: 1.5            # 均线放量：当日量 / 20日均量
   flag_momentum_min: 1.6          # 高窄旗形：40日 high/low 下限
@@ -38,9 +39,30 @@ patterns:
   limit_down_vol_ratio: 2.0       # 上升跌停：今日量 / 20日均量
   rps_breakout_min: 90            # RPS 突破：RPS120 下限
   rps_breakout_high_ratio: 0.90   # RPS 突破：收盘价 / 120日最高价下限
-  pp_min_gain_ratio: 1.03         # 口袋支点：当日最低涨幅倍率（1.03 = +3%）
-  pp_ma_dist_max: 1.05            # 口袋支点：最低价距 MA10/MA50 上限倍率
   ma250_back_ratio_max: 0.80      # 回踩年线：当前收盘 / 60日峰值收盘上限
   ma250_vol_ratio_min: 2.0        # 回踩年线：峰值成交量 / 当日成交量下限
+  # 西湖选股与买点策略参数（P0-A）
+  stage2_up_days: 20               # 二阶段：MA200 连续抬升最小交易日数
+  stage2_above_low_min: 1.30       # 二阶段：收盘价 / 200日最低价 下限
+  stage2_near_high_min: 0.75       # 二阶段：收盘价 / 250日最高价 下限
+  pocket_pivot_rps_min: 85.0       # 口袋支点：RPS120 或 RPS50 最低门槛（过滤弱势杂毛放量）
+  pocket_pivot_ma_dist_max: 8.0    # 口袋支点：最低价距 MA10/MA20/MA50 最大偏离 %（防止高位加速段误触发）
+  pullback_rps_min: 90.0           # RPS翻红回踩：双线/三线翻红阈值
+  pullback_ma_tol_pct: 2.0         # RPS翻红回踩：距 MA10/20/30/50 均线偏离容差 %（严格可设 1.0）
+  midterm_rps_long_min: 90.0       # 中期调整：RPS120 与 RPS250 下限
+  midterm_rps50_max: 90.0          # 中期调整：RPS50 上限（短期充分休整）
+  midterm_ma50_tol_pct: 3.5        # 中期调整：距 MA50 支撑偏离容差 %
+  monthly_rev_rps50_min: 85.0      # 月线反转：RPS50 下限
+  monthly_rev_near_h120: 0.90      # 月线反转：最高价 / 120日最高价 下限
+  strong_new_high_ratio: 0.90      # 强势股新增：收盘价进入 250日最高价 90% 阈值
+  vcp_short_amp_ratio: 0.55        # VCP波动收窄：近10日振幅 / 近30日振幅 上限
+  vcp_vol_shrink_max: 0.65         # VCP波动收窄：近5日均量 / 前20日均量 上限
 
-
+market_radar:
+  ma50_extreme_low: 5.0            # 双破极值阈值 1：MA50 占比 < 5%
+  ma50_value_zone: 10.0            # 高赔率极低区：MA50 占比 < 10%
+  ma50_overheat: 75.0              # 常态过热警戒线：MA50 占比 > 75%
+  ma50_extreme_hot: 90.0           # 极度过热区：MA50 占比 > 90%
+  nh_nl_extreme_low: -50.0         # 双破极值阈值 2：250日净新高占比 < -50%
+  nh_nl_reversal_jump: 15.0        # 极值区右侧反转确认：净新高占比单日修复百分点 >= +15%
+  gap_scenarios_pct: [-1.5, -2.5, -3.5]  # 盘后次日低开缓冲压力测试档位（%）

@@ -332,13 +332,14 @@ def test_pocket_pivot_and_all_yang_zero_boundary():
     # Even with tiny volume (or any volume), must NOT trigger against a fake 0 threshold
     today_all_yang = [(10.12, 10.6, 10.10, 10.55, 50_000, 2.5e7)]
 
-    # Case 3 (EXTENDED): far above MA10/MA50 (low > GREATEST(ma10, ma50) * 1.05) -> miss
+    # Case 3 (EXTENDED): far above MA10/MA50 (low > MA * 1.08) -> miss
     today_extended = [(11.2, 11.8, 11.1, 11.6, 250_000, 1.4e8)]
 
-    dates = _insert_series(c, "sz000050", "口袋支点合格", base40 + prior10_with_down + today_hit)
-    _insert_series(c, "sz000051", "口袋支点量不足", base40 + prior10_with_down + today_low_vol)
-    _insert_series(c, "sz000052", "前十日全阳边界", base40 + prior10_all_yang + today_all_yang)
-    _insert_series(c, "sz000053", "远离均线起爆", base40 + prior10_with_down + today_extended)
+    dates = _insert_series(c, "sz000050", "口袋支点合格", base40 + prior10_with_down + today_hit, rps120_last=92.0)
+    _insert_series(c, "sz000051", "口袋支点量不足", base40 + prior10_with_down + today_low_vol, rps120_last=92.0)
+    _insert_series(c, "sz000052", "前十日全阳边界", base40 + prior10_all_yang + today_all_yang, rps120_last=92.0)
+    _insert_series(c, "sz000053", "远离均线起爆", base40 + prior10_with_down + today_extended, rps120_last=92.0)
+    _insert_series(c, "sz000054", "弱势杂毛放量", base40 + prior10_with_down + today_hit, rps120_last=60.0)
 
     calc_pattern_strategies(c, dates[-1])
     hits = [

@@ -1092,7 +1092,273 @@ def _render_trin(con_id: int, db_path: str, selected_date: str) -> None:
         st.bar_chart(chart[["涨跌比"]], height=300)
 
 
-def render_breadth(con_id: int, db_path: str) -> None:
+@st.cache_data(ttl=300)
+def _load_market_radar_cfg() -> dict:
+    from core.market_radar import DEFAULT_RADAR_CFG
+    cfg_path = Path(__file__).parent.parent / "config" / "thresholds.yaml"
+    try:
+        import yaml
+        with open(cfg_path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        return {**DEFAULT_RADAR_CFG, **(raw.get("market_radar") or {})}
+    except Exception:
+        return dict(DEFAULT_RADAR_CFG)
+
+
+@st.cache_data(ttl=60)
+def load_market_breadth_all(_con_id: int, db_path: str) -> pd.DataFrame:
+    """加载全部 market_breadth_daily 日度择时宽度序列（按日期升序）。"""
+    con = get_con(db_path)
+    try:
+        df = con.execute("SELECT * FROM market_breadth_daily ORDER BY trade_date").df()
+        if not df.empty:
+            df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=300)
+def load_radar_benchmark(_con_id: int, db_path: str) -> tuple[str, pd.DataFrame]:
+    from core.market_radar import load_benchmark_series
+    return load_benchmark_series(get_con(db_path))
+
+
+@st.cache_data(ttl=60)
+def _load_gap_stress_snapshot(_con_id: int, db_path: str, target_date: str) -> pd.DataFrame:
+    from core.market_radar import load_gap_stress_snapshot
+    return load_gap_stress_snapshot(get_con(db_path), target_date)
+
+
+def _render_market_radar_tab(con_id: int, db_path: str) -> None:
+    """Tab 1：全市场宽度全景图与 2026 双极值择时雷达。"""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    from core.market_radar import (
+        calc_ma50_bucket_odds,
+        classify_radar_regime,
+        find_similar_history_days,
+    )
+
+    df_all = load_market_breadth_all(con_id, db_path)
+    if df_all.empty:
+        st.warning(
+            "market_breadth_daily 暂无全市场择时宽度数据。"
+            "请到 ⚙️ 数据管理 点击「📡 仅补算全市场择时宽度」或执行日常刷新 / 初始化历史。"
+        )
+        return
+
+    radar_cfg = _load_market_radar_cfg()
+    dates_desc = df_all["trade_date"].iloc[::-1].tolist()
+    if st.session_state.get("radar_date") not in dates_desc:
+        st.session_state["radar_date"] = dates_desc[0]
+    idx = dates_desc.index(st.session_state["radar_date"])
+
+    c1, c2, c3, c4, c5 = st.columns([0.9, 0.9, 2.2, 0.8, 1.4])
+    if c1.button("◀ 前一日", use_container_width=True, key="radar_prev",
+                 disabled=idx >= len(dates_desc) - 1):
+        st.session_state["radar_date"] = dates_desc[idx + 1]
+        st.rerun()
+    if c2.button("后一日 ▶", use_container_width=True, key="radar_next",
+                 disabled=idx <= 0):
+        st.session_state["radar_date"] = dates_desc[idx - 1]
+        st.rerun()
+    if c4.button("最新", use_container_width=True, key="radar_latest", disabled=idx == 0):
+        st.session_state["radar_date"] = dates_desc[0]
+        st.rerun()
+    selected_date = c3.selectbox("日期", dates_desc, key="radar_date", label_visibility="collapsed")
+    span_label = c5.selectbox(
+        "全景窗口", ["近1年 (250日)", "近2年 (500日)", "近3年 (750日)", "全部历史"],
+        index=1, key="radar_span", label_visibility="collapsed",
+    )
+
+    df_upto = df_all[df_all["trade_date"] <= selected_date].reset_index(drop=True)
+    cur = df_upto.iloc[-1]
+    prev = df_upto.iloc[-2] if len(df_upto) > 1 else None
+
+    def _fmt_pct(v) -> str:
+        return "—" if v is None or pd.isna(v) else f"{float(v):.1f}%"
+
+    def _delta_pct(col: str) -> str | None:
+        if prev is None or pd.isna(cur[col]) or pd.isna(prev[col]):
+            return None
+        return f"{float(cur[col]) - float(prev[col]):+.1f}%"
+
+    # ── 顶部状态横幅 + 核心指标卡 ──────────────────────────────────────
+    badge, level, desc = classify_radar_regime(cur, radar_cfg)
+    if level == "extreme_low":
+        st.error(f"**{badge}** — {desc}")
+    elif level == "reversal":
+        st.success(f"**{badge}** — {desc}")
+    elif level in ("overheat", "extreme_hot"):
+        st.warning(f"**{badge}** — {desc}")
+    else:
+        st.info(f"**{badge}** — {desc}")
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("站上 MA50 占比", _fmt_pct(cur["pct_above_ma50"]), _delta_pct("pct_above_ma50"))
+    nh_delta = None if pd.isna(cur["nh_nl_250_delta1d"]) else f"{float(cur['nh_nl_250_delta1d']):+.1f}pct"
+    k2.metric("250日净新高 NH-NL%", _fmt_pct(cur["nh_nl_250_pct"]), nh_delta)
+    k3.metric("强势股占比 (≥90%年高)", _fmt_pct(cur["strong_250_pct"]), _delta_pct("strong_250_pct"))
+    k4.metric("二阶段趋势占比", _fmt_pct(cur["stage2_pct"]), _delta_pct("stage2_pct"))
+    k5.metric(
+        "有效样本 (全A / 满250日)",
+        f"{int(cur['eligible_total'] or 0)} / {int(cur['eligible_250_total'] or 0)}",
+    )
+    st.caption(
+        f"统计日期 {selected_date} · 沪深非 ST/非北交所动态有效分母；"
+        f"当日 250 日新高 {int(cur['nh250_count'] or 0)} 只 / 新低 {int(cur['nl250_count'] or 0)} 只"
+        f"（净差 {int(cur['nh_nl_250_diff'] or 0):+d}）。"
+    )
+
+    # ── 全景四联图（共享时间横轴）───────────────────────────────────────
+    bench_label, bench_df = load_radar_benchmark(con_id, db_path)
+    span_map = {"近1年 (250日)": 250, "近2年 (500日)": 500, "近3年 (750日)": 750, "全部历史": None}
+    n_show = span_map[span_label]
+    plot_df = df_upto.tail(n_show).reset_index(drop=True) if n_show else df_upto
+    if not bench_df.empty:
+        plot_df = plot_df.merge(bench_df[["trade_date", "close"]], on="trade_date", how="left")
+    else:
+        plot_df["close"] = np.nan
+
+    x_dates = plot_df["trade_date"]
+    fig = make_subplots(
+        rows=4, cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.04,
+        row_heights=[0.24, 0.22, 0.26, 0.28],
+        subplot_titles=(
+            f"① 基准走势：{bench_label}",
+            "② 强势股占比 & 二阶段占比（%）",
+            "③ 250日归一化净新高 NH-NL%（极值线 -50%）",
+            "④ 四均线宽度：MA20 / MA50 / MA120 / MA250（%）",
+        ),
+    )
+
+    if plot_df["close"].notna().any():
+        fig.add_trace(
+            go.Scatter(
+                x=x_dates, y=plot_df["close"], name=bench_label,
+                mode="lines", line=dict(color="#1E293B", width=1.8),
+            ),
+            row=1, col=1,
+        )
+
+    fig.add_trace(
+        go.Scatter(
+            x=x_dates, y=plot_df["strong_250_pct"], name="强势股占比%",
+            mode="lines", line=dict(color="#EF4444", width=1.8),
+        ),
+        row=2, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x_dates, y=plot_df["stage2_pct"], name="二阶段占比%",
+            mode="lines", line=dict(color="#8B5CF6", width=1.5),
+        ),
+        row=2, col=1,
+    )
+    fig.add_hline(y=6.0, line_dash="dot", line_color="#16A34A", opacity=0.7, row=2, col=1)
+    fig.add_hline(y=20.0, line_dash="dot", line_color="#DC2626", opacity=0.7, row=2, col=1)
+
+    nh_vals = plot_df["nh_nl_250_pct"].fillna(0.0)
+    bar_colors = ["#EF4444" if v >= 0 else "#10B981" for v in nh_vals]
+    fig.add_trace(
+        go.Bar(
+            x=x_dates, y=plot_df["nh_nl_250_pct"], name="250日NH-NL%",
+            marker_color=bar_colors, opacity=0.85,
+        ),
+        row=3, col=1,
+    )
+    db_pts = plot_df[(plot_df["is_double_break_same"] == 1) | (plot_df["is_double_break_3d"] == 1)]
+    if not db_pts.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=db_pts["trade_date"], y=db_pts["nh_nl_250_pct"],
+                name="双破极值共振",
+                mode="markers",
+                marker=dict(color="#F59E0B", size=8, symbol="diamond", line=dict(color="#78350F", width=1)),
+            ),
+            row=3, col=1,
+        )
+    fig.add_hline(
+        y=float(radar_cfg["nh_nl_extreme_low"]),
+        line_dash="dash", line_color="#DC2626", opacity=0.75, row=3, col=1,
+    )
+
+    for col_name, lbl, clr, w in (
+        ("pct_above_ma20", "MA20占比%", "#94A3B8", 1.2),
+        ("pct_above_ma50", "MA50占比%", "#2563EB", 2.1),
+        ("pct_above_ma120", "MA120占比%", "#F59E0B", 1.5),
+        ("pct_above_ma250", "MA250占比%", "#10B981", 1.5),
+    ):
+        fig.add_trace(
+            go.Scatter(
+                x=x_dates, y=plot_df[col_name], name=lbl,
+                mode="lines", line=dict(color=clr, width=w),
+            ),
+            row=4, col=1,
+        )
+    fig.add_hline(y=float(radar_cfg["ma50_value_zone"]), line_dash="dot", line_color="#16A34A", opacity=0.7, row=4, col=1)
+    fig.add_hline(y=25.0, line_dash="dot", line_color="#64748B", opacity=0.5, row=4, col=1)
+    fig.add_hline(y=float(radar_cfg["ma50_overheat"]), line_dash="dot", line_color="#DC2626", opacity=0.7, row=4, col=1)
+
+    fig.update_layout(
+        height=780,
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(l=48, r=20, t=55, b=30),
+    )
+    fig.update_xaxes(type="category", nticks=10)
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.divider()
+
+    # ── 底部左右卡片：历史赔率 & 相似日 | 次日低开缓冲压力推演 ──────────
+    left_col, right_col = st.columns([1.35, 1.0])
+
+    with left_col:
+        st.markdown("##### 📊 MA50 占比五档历史赔率表")
+        odds_df = calc_ma50_bucket_odds(df_all, bench_df)
+        if odds_df.empty:
+            st.info("历史样本或基准数据不足，暂无法统计五档赔率。")
+        else:
+            st.dataframe(odds_df, use_container_width=True, hide_index=True)
+
+        st.markdown("##### 🔎 Top-5 历史最相似日及前瞻表现")
+        sim_df = find_similar_history_days(df_all, bench_df, selected_date, top_n=5, exclude_recent=15)
+        if sim_df.empty:
+            st.info("历史样本不足（需距今超过 15 个交易日且具备有效 250 日宽度）。")
+        else:
+            st.dataframe(sim_df, use_container_width=True, hide_index=True)
+            st.caption(f"前瞻收益率基准：{bench_label}（已自动排除距 {selected_date} 近 15 个交易日内的重叠样本）。")
+
+    with right_col:
+        st.markdown("##### 🛡️ 盘后次日低开缓冲分布压力推演")
+        custom_gap = st.slider(
+            "自定义情景涨跌幅 (%)",
+            min_value=-10.0, max_value=5.0, value=-5.0, step=0.5,
+            key="radar_custom_gap",
+        )
+        base_gaps = [float(g) for g in radar_cfg.get("gap_scenarios_pct", [-1.5, -2.5, -3.5])]
+        all_gaps = tuple(sorted(set(base_gaps + [float(custom_gap)]), reverse=True))
+        from core.market_radar import eval_gap_stress_from_snapshot
+        snap_df = _load_gap_stress_snapshot(con_id, db_path, selected_date)
+        stress_df = eval_gap_stress_from_snapshot(snap_df, gap_pcts=all_gaps, cfg=radar_cfg)
+        if stress_df.empty:
+            st.info(f"{selected_date} 暂无可用于次日缓冲推演的个股快照。")
+        else:
+            show_stress = stress_df[
+                ["假设涨跌幅", "预估MA50占比%", "预估250日NH-NL%", "nh250_count", "nl250_count", "极值触发预判"]
+            ].rename(columns={"nh250_count": "预估新高数", "nl250_count": "预估新低数"})
+            st.dataframe(show_stress, use_container_width=True, hide_index=True)
+            st.caption(
+                f"基于 {selected_date} 收盘精确恒等式 `c_next > sum49_close / 49.0` 推算次日全市场同步涨跌后的宽度落点"
+                f"（双破阈值：MA50<{radar_cfg['ma50_extreme_low']:g}% 且 NH-NL%<{radar_cfg['nh_nl_extreme_low']:g}%）。"
+            )
+
+
+def _render_industry_breadth_tab(con_id: int, db_path: str) -> None:
     import datetime
     import streamlit.components.v1 as components
     import matplotlib as mpl
@@ -1282,6 +1548,17 @@ def render_breadth(con_id: int, db_path: str) -> None:
     with cc2:
         st.caption("NH-NL（新高 - 新低）")
         st.bar_chart(series[["NH-NL"]], height=300)
+
+
+def render_breadth(con_id: int, db_path: str) -> None:
+    tab_radar, tab_l2 = st.tabs([
+        "📡 择时雷达与大盘全景图",
+        "🔥 二级行业宽度与板块效应热力表",
+    ])
+    with tab_radar:
+        _render_market_radar_tab(con_id, db_path)
+    with tab_l2:
+        _render_industry_breadth_tab(con_id, db_path)
 
 
 # ---------------------------------------------------------------------------
@@ -2400,13 +2677,21 @@ _PATTERN_COL_CFG = {
 }
 
 _PATTERN_COLORS = {
+    # 西湖趋势买点（7）
+    "stage2_trend":       "#2563EB",
+    "pocket_pivot":       "#06B6D4",
+    "rps_pullback":       "#14B8A6",
+    "midterm_adjust":     "#84CC16",
+    "monthly_reversal":   "#F97316",
+    "strong_new_entry":   "#E11D48",
+    "vcp_contraction":    "#7C3AED",
+    # Sequoia-X 形态（7）
     "turtle":             "#3B82F6",
     "ma_volume":          "#F59E0B",
     "high_tight_flag":    "#8B5CF6",
     "limit_up_shakeout":  "#EF4444",
     "uptrend_limit_down": "#10B981",
     "rps_breakout":       "#EC4899",
-    "pocket_pivot":       "#06B6D4",
     "backtrace_ma250":    "#6366F1",
 }
 
@@ -2550,126 +2835,166 @@ def render_patterns(con_id: int, db_path: str) -> None:
         st.rerun()
     selected_date = b3.selectbox("日期", dates, key="pt_date", label_visibility="collapsed")
 
+    xihu_keys = [k for k, v in _PATTERN_META.items() if v.get("group") == "xihu"]
+    seq_keys = [k for k, v in _PATTERN_META.items() if v.get("group") != "xihu"]
+
     st.caption(
-        f"整合自 Sequoia-X 的 {len(_PATTERN_META)} 个 K 线技术形态策略"
-        "（前复权 OHLC + 合格股票池，已排除 ST/退与停牌日）。"
+        f"共 {len(_PATTERN_META)} 个策略：西湖趋势买点（{len(xihu_keys)}）+ Sequoia-X 形态（{len(seq_keys)}），"
+        "基于前复权 OHLC，已剔除北交所、ST/退与停牌日。"
     )
 
-    # ── 当日各策略命中家数概览（每行 4 列，避免 8 列过挤）────────────────
+    # ── 当日各策略命中家数概览（按西湖 / Sequoia-X 分组展示）────────────
     counts = load_pattern_counts(con_id, db_path, selected_date)
-    meta_items = list(_PATTERN_META.items())
-    for row_start in range(0, len(meta_items), 4):
-        chunk = meta_items[row_start : row_start + 4]
-        mcols = st.columns(4)
-        for col, (skey, meta) in zip(mcols, chunk):
-            col.metric(meta["label"], f"{counts.get(skey, 0)}")
+    st.markdown("**西湖趋势买点**")
+    xm_cols = st.columns(len(xihu_keys))
+    for col, skey in zip(xm_cols, xihu_keys):
+        col.metric(_PATTERN_META[skey]["label"], f"{counts.get(skey, 0)}")
+
+    st.markdown("**Sequoia-X K线形态**")
+    sm_cols = st.columns(len(seq_keys))
+    for col, skey in zip(sm_cols, seq_keys):
+        col.metric(_PATTERN_META[skey]["label"], f"{counts.get(skey, 0)}")
 
     tab_list, tab_trend = st.tabs([
         "📋 策略选股明细",
         "📈 近60日命中走势",
     ])
 
-    # ── Tab 1: 选股明细 + 筛选 + K 线弹窗 ──────────────────────────────
+    # ── Tab 1: 选股明细 + 分组多选 + 多策略共振 + K 线弹窗 ──────────────
     with tab_list:
-        strat_opts = ["ALL"] + list(_PATTERN_META.keys())
-        strat_labels = {
-            "ALL": "全部策略（按个股合并共振）",
-            **{k: f"{v['label']} ({counts.get(k, 0)})" for k, v in _PATTERN_META.items()},
-        }
-        s1, s2, s3, s4, s5 = st.columns([2.1, 1.6, 1.4, 1.0, 1.0])
-        selected_strat = s1.selectbox(
-            "策略", strat_opts, format_func=lambda k: strat_labels[k], key="pt_strat"
+        all_keys = list(_PATTERN_META.keys())
+        if "pt_selected_strats" not in st.session_state:
+            st.session_state["pt_selected_strats"] = list(xihu_keys)
+
+        p1, p2, p3, p4 = st.columns([1.2, 1.2, 1.3, 2.3])
+        if p1.button("🌊 西湖买点全选", use_container_width=True, key="pt_preset_xihu"):
+            st.session_state["pt_selected_strats"] = list(xihu_keys)
+            st.rerun()
+        if p2.button("⚡ 全部14策略", use_container_width=True, key="pt_preset_all"):
+            st.session_state["pt_selected_strats"] = list(all_keys)
+            st.rerun()
+        if p3.button("🌲 Sequoia-X全选", use_container_width=True, key="pt_preset_seq"):
+            st.session_state["pt_selected_strats"] = list(seq_keys)
+            st.rerun()
+        only_resonance = p4.checkbox(
+            "🔥 仅看多策略共振（命中 ≥ 2）", value=False, key="pt_only_resonance"
         )
 
-        raw = load_pattern_signals(
-            con_id, db_path, selected_date,
-            strategy=None if selected_strat == "ALL" else selected_strat,
+        def _fmt_strat(k: str) -> str:
+            m = _PATTERN_META[k]
+            tag = "西湖" if m.get("group") == "xihu" else "形态"
+            return f"[{tag}] {m['label']} ({counts.get(k, 0)})"
+
+        selected_strats = st.multiselect(
+            "选择策略（支持跨组多选合并共振）",
+            options=all_keys,
+            format_func=_fmt_strat,
+            key="pt_selected_strats",
         )
-        industry_df = load_industry(con_id, db_path)
 
-        if selected_strat != "ALL":
-            st.caption(f"策略说明：{_PATTERN_META[selected_strat]['desc']}")
-
-        if raw.empty:
-            st.info(f"{selected_date} 当前策略无命中个股")
+        if not selected_strats:
+            st.info("请在上方至少勾选 1 个策略。")
         else:
-            raw = raw.copy()
-            raw["触发策略"] = raw["strategy_key"].map(
-                lambda k: _PATTERN_META.get(k, {}).get("label", k)
+            single_mode = len(selected_strats) == 1
+            raw_all = load_pattern_signals(
+                con_id, db_path, selected_date,
+                strategy=selected_strats[0] if single_mode else None,
             )
-
-            if selected_strat == "ALL":
-                # 全部策略视图：按个股聚合，高亮多策略共振
-                agg = (
-                    raw.groupby("代码", as_index=False)
-                    .agg({
-                        "名称": "first",
-                        "触发策略": lambda s: " / ".join(dict.fromkeys(s)),
-                        "strategy_key": "nunique",
-                        "形态摘要": lambda s: "；".join(dict.fromkeys(s.dropna().astype(str))),
-                        "现价": "first",
-                        "涨跌幅": "first",
-                        "成交额亿": "first",
-                        "换手率": "first",
-                        "流通市值亿": "first",
-                        "RPS50": "first",
-                        "RPS120": "first",
-                        "RPS250": "first",
-                        "三线红": "any",
-                        "放量": "any",
-                    })
-                    .rename(columns={"strategy_key": "命中数"})
-                )
-                df = _attach_industry(agg, industry_df)
-                sort_opts = ["命中数", "成交额亿", "流通市值亿", "涨跌幅", "RPS120", "RPS50", "换手率"]
-                default_sort = "命中数"
-            else:
-                df = _attach_industry(raw.drop(columns=["strategy_key", "触发策略"]), industry_df)
-                sort_opts = ["流通市值亿", "成交额亿", "涨跌幅", "RPS120", "RPS50", "换手率"]
-                default_sort = _PATTERN_META[selected_strat]["default_sort"]
-
-            ind_opts = ["全部"] + sorted(
-                {x for s in df["所属行业"].dropna().astype(str) for x in s.split(" / ") if x}
+            raw = (
+                raw_all[raw_all["strategy_key"].isin(selected_strats)].copy()
+                if not raw_all.empty else raw_all
             )
-            ind_filter = s2.selectbox("行业筛选", ind_opts, key="pt_ind")
-            sort_idx = sort_opts.index(default_sort) if default_sort in sort_opts else 0
-            sort_col = s3.selectbox("排序列", sort_opts, index=sort_idx, key=f"pt_sort_{selected_strat}")
-            only_szh = s4.checkbox("仅三线红", value=False, key="pt_only_szh")
-            only_surge = s5.checkbox("仅放量", value=False, key="pt_only_surge")
+            industry_df = load_industry(con_id, db_path)
 
-            view = df.copy()
-            if ind_filter != "全部":
-                view = view[view["所属行业"].fillna("").apply(
-                    lambda s: ind_filter in s.split(" / ")
-                )]
-            if only_szh:
-                view = view[view["三线红"] == True]
-            if only_surge:
-                view = view[view["放量"] == True]
-            if sort_col in view.columns:
-                secondary = "成交额亿" if sort_col != "成交额亿" else "流通市值亿"
-                view = view.sort_values(
-                    [sort_col, secondary], ascending=[False, False], na_position="last"
-                )
-            view = view.reset_index(drop=True)
+            if single_mode:
+                st.caption(f"策略说明：{_PATTERN_META[selected_strats[0]]['desc']}")
 
-            if view.empty:
-                st.info("当前筛选条件下无符合个股")
+            if raw.empty:
+                st.info(f"{selected_date} 当前所选策略无命中个股")
             else:
-                clicked = render_stock_table(view, key="pt_tbl", height=560)
-
-                c_sp, c_dl = st.columns([4, 1])
-                csv = view.to_csv(index=False, encoding="utf-8-sig")
-                c_dl.download_button(
-                    label="下载 CSV",
-                    data=csv,
-                    file_name=f"patterns_{selected_strat.lower()}_{selected_date}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
+                raw["触发策略"] = raw["strategy_key"].map(
+                    lambda k: _PATTERN_META.get(k, {}).get("label", k)
                 )
 
-                if clicked:
-                    _kline_dialog(con_id, db_path, clicked[0], clicked[1], selected_date)
+                if not single_mode:
+                    agg = (
+                        raw.groupby("代码", as_index=False)
+                        .agg({
+                            "名称": "first",
+                            "触发策略": lambda s: " / ".join(dict.fromkeys(s)),
+                            "strategy_key": "nunique",
+                            "形态摘要": lambda s: "；".join(dict.fromkeys(s.dropna().astype(str))),
+                            "现价": "first",
+                            "涨跌幅": "first",
+                            "成交额亿": "first",
+                            "换手率": "first",
+                            "流通市值亿": "first",
+                            "RPS50": "first",
+                            "RPS120": "first",
+                            "RPS250": "first",
+                            "三线红": "any",
+                            "放量": "any",
+                        })
+                        .rename(columns={"strategy_key": "命中数"})
+                    )
+                    df = _attach_industry(agg, industry_df)
+                    sort_opts = ["命中数", "成交额亿", "流通市值亿", "涨跌幅", "RPS120", "RPS50", "换手率"]
+                    default_sort = "命中数"
+                else:
+                    df = _attach_industry(raw.drop(columns=["strategy_key", "触发策略"]), industry_df)
+                    sort_opts = ["流通市值亿", "成交额亿", "涨跌幅", "RPS120", "RPS50", "换手率"]
+                    default_sort = _PATTERN_META[selected_strats[0]]["default_sort"]
+
+                s2, s3, s4, s5 = st.columns([2.0, 1.6, 1.0, 1.0])
+                ind_opts = ["全部"] + sorted(
+                    {x for s in df["所属行业"].dropna().astype(str) for x in s.split(" / ") if x}
+                )
+                ind_filter = s2.selectbox("行业筛选", ind_opts, key="pt_ind")
+                sort_idx = sort_opts.index(default_sort) if default_sort in sort_opts else 0
+                sort_key = f"pt_sort_{'multi' if not single_mode else selected_strats[0]}"
+                sort_col = s3.selectbox("排序列", sort_opts, index=sort_idx, key=sort_key)
+                only_szh = s4.checkbox("仅三线红", value=False, key="pt_only_szh")
+                only_surge = s5.checkbox("仅放量", value=False, key="pt_only_surge")
+
+                view = df.copy()
+                if only_resonance:
+                    if "命中数" in view.columns:
+                        view = view[view["命中数"] >= 2]
+                    else:
+                        st.caption("提示：当前仅勾选了 1 个策略，「多策略共振（命中 ≥ 2）」需至少勾选 2 个策略才会生效。")
+                if ind_filter != "全部":
+                    view = view[view["所属行业"].fillna("").apply(
+                        lambda s: ind_filter in s.split(" / ")
+                    )]
+                if only_szh:
+                    view = view[view["三线红"] == True]
+                if only_surge:
+                    view = view[view["放量"] == True]
+                if sort_col in view.columns:
+                    secondary = "成交额亿" if sort_col != "成交额亿" else "流通市值亿"
+                    view = view.sort_values(
+                        [sort_col, secondary], ascending=[False, False], na_position="last"
+                    )
+                view = view.reset_index(drop=True)
+
+                if view.empty:
+                    st.info("当前筛选条件下无符合个股")
+                else:
+                    clicked = render_stock_table(view, key="pt_tbl", height=560)
+
+                    c_sp, c_dl = st.columns([4, 1])
+                    csv = view.to_csv(index=False, encoding="utf-8-sig")
+                    fname_tag = selected_strats[0] if single_mode else f"multi_{len(selected_strats)}"
+                    c_dl.download_button(
+                        label="下载 CSV",
+                        data=csv,
+                        file_name=f"patterns_{fname_tag}_{selected_date}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+
+                    if clicked:
+                        _kline_dialog(con_id, db_path, clicked[0], clicked[1], selected_date)
 
     # ── Tab 2: 近 60 日各策略命中走势 ──────────────────────────────────
     with tab_trend:
@@ -2951,8 +3276,11 @@ def render_data_mgmt(db_path: str) -> None:
 
     st.divider()
     st.markdown("#### 2. 本项目数据（RPS / 三线红 / 市场宽度 / 形态选股）")
-    st.caption("「初始化历史 / 日常刷新」会先用 tdx2db 增量更新行情，再重算本项目数据；「仅补算形态选股」仅重算近 2 年形态信号表。")
-    d1, d2, d3 = st.columns(3)
+    st.caption(
+        "「初始化历史 / 日常刷新」会先用 tdx2db 增量更新行情，再重算本项目数据；"
+        "「仅补算形态选股 / 仅补算全市场择时宽度」仅增量重算对应表，秒级完成。"
+    )
+    d1, d2, d3, d4 = st.columns(4)
     if d1.button("🆕 初始化历史", use_container_width=True, key="dm_rps_init", disabled=running):
         st.session_state["dm_confirm_rps_init"] = True
     if d2.button("🔄 日常刷新", use_container_width=True, key="dm_rps_daily", disabled=running):
@@ -2962,6 +3290,10 @@ def render_data_mgmt(db_path: str) -> None:
     if d3.button("🎯 仅补算形态选股", use_container_width=True, key="dm_only_patterns", disabled=running):
         st.session_state["dm_running"] = True
         st.session_state["dm_task"] = "only_patterns"
+        st.rerun()
+    if d4.button("📡 仅补算全市场择时宽度", use_container_width=True, key="dm_only_breadth", disabled=running):
+        st.session_state["dm_running"] = True
+        st.session_state["dm_task"] = "only_breadth"
         st.rerun()
 
     # 初始化历史内联二次确认
@@ -3002,6 +3334,10 @@ def render_data_mgmt(db_path: str) -> None:
             elif task == "only_patterns":
                 st.markdown("**补算形态选股（strategy_signals_daily）**")
                 _run_command(_cli_cmd(py, repo_root, "--db", cur_db, "--only-patterns"),
+                             cwd=repo_root)
+            elif task == "only_breadth":
+                st.markdown("**补算全市场择时宽度（market_breadth_daily）**")
+                _run_command(_cli_cmd(py, repo_root, "--db", cur_db, "--only-breadth"),
                              cwd=repo_root)
             elif task in ("rps_init", "rps_daily"):
                 # 先增量更新行情，成功后再重算本项目数据

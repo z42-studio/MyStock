@@ -206,10 +206,10 @@ CREATE TABLE IF NOT EXISTS active_pool_daily (
     PRIMARY KEY (trade_date, symbol, zone)
 );
 
--- 形态选股每日信号（整合自 Sequoia-X 的 6 个 K 线技术形态策略）
+-- 形态选股每日信号（西湖趋势买点 7 策略 + Sequoia-X 7 策略）
 CREATE TABLE IF NOT EXISTS strategy_signals_daily (
     trade_date    DATE    NOT NULL,
-    strategy      VARCHAR NOT NULL,      -- turtle / ma_volume / high_tight_flag / limit_up_shakeout / uptrend_limit_down / rps_breakout
+    strategy      VARCHAR NOT NULL,
     symbol        VARCHAR NOT NULL,
     name          VARCHAR,
     close_bfq     DOUBLE,
@@ -222,4 +222,32 @@ CREATE TABLE IF NOT EXISTS strategy_signals_daily (
     rps250        DOUBLE,
     signal_note   VARCHAR,               -- 触发形态的关键数值摘要
     PRIMARY KEY (trade_date, strategy, symbol)
+);
+
+-- 全市场宽度全景图与双极值择时雷达日度表（剔除北交所、ST、退市整理股，动态有效分母）
+CREATE TABLE IF NOT EXISTS market_breadth_daily (
+    trade_date              DATE PRIMARY KEY,
+    eligible_total          INTEGER,   -- 当日有成交/有效收盘的沪深非ST股票总数
+    eligible_ma50_total     INTEGER,   -- 上市满 50 交易日的有效股票数
+    eligible_strong_total   INTEGER,   -- 上市满 61 交易日的有效股票数（强势股分母）
+    eligible_250_total      INTEGER,   -- 上市满 251 交易日的有效股票数（250日 NH-NL 与二阶段分母）
+    above_ma20_count        INTEGER,
+    above_ma50_count        INTEGER,
+    above_ma120_count       INTEGER,
+    above_ma250_count       INTEGER,
+    pct_above_ma20          DOUBLE,    -- 站上 MA20 占比 %
+    pct_above_ma50          DOUBLE,    -- 站上 MA50 占比 %（择时核心指标 1：<5% 极值，<10% 极低高赔率区，>75% 过热）
+    pct_above_ma120         DOUBLE,    -- 站上 MA120 占比 %
+    pct_above_ma250         DOUBLE,    -- 站上 MA250 占比 %
+    nh250_count             INTEGER,   -- 创 250 日新高家数（high_qfq >= hhv250_qfq）
+    nl250_count             INTEGER,   -- 创 250 日新低家数（low_qfq < prev_llv250_qfq）
+    nh_nl_250_diff          INTEGER,   -- 250 日新高 - 新低绝对家数差
+    nh_nl_250_pct           DOUBLE,    -- 250 日归一化净新高占比 % = (nh250 - nl250) * 100.0 / eligible_250_total
+    nh_nl_250_delta1d       DOUBLE,    -- 净新高占比单日变化百分点（捕获极值区暴力回归反转日）
+    strong_250_count        INTEGER,   -- 强势股家数（close_qfq >= 0.9 * hhv250_qfq）
+    strong_250_pct          DOUBLE,    -- 强势股占比 %（6% / 20% 分界线）
+    stage2_count            INTEGER,   -- 股票魔法师第二阶段家数
+    stage2_pct              DOUBLE,    -- 第二阶段占比 %
+    is_double_break_same    INTEGER,   -- 同日双破标志（当日 pct_above_ma50 < 5 且 nh_nl_250_pct < -50）
+    is_double_break_3d      INTEGER    -- 3日滚动窗口双破共振标志（近3交易日内曾破 MA50<5% 且曾破 NH-NL<-50%）
 );

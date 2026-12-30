@@ -183,3 +183,10 @@ streamlit run rps/ui/streamlit_app.py -- --db /path/to/your.duckdb
 - JDBC 驱动版本需与 Python duckdb 包版本一致，否则报元数据错误
 - `rps_stock_daily` 有数据变更后需重跑 `--init-history` 刷新 `sanxianhong_daily`
 - `v_stock_qfq` 前复权基准是最新因子，历史价格与通达信显示不同属正常，不影响收益率计算
+
+## 西湖体系整合与历史回测已知边界
+
+- **`market_breadth_daily`**：全市场宽度与 2026 双极值择时雷达日度表，严格剔除北交所（`RIGHT(symbol, 6)` 仅留 `6/0/3` 开头）与 ST/退市整理股，按个股动态有效交易日数 `bar_cnt` 归一化分母（支持 `--only-breadth` 单独重算）。
+- **`strategy_signals_daily`**：含西湖趋势买点（7 个）+ Sequoia-X 形态（7 个）共 14 个策略；统一使用 `INTERVAL 550 DAY` 回看与 `full_bars` 真实上市交易日数 `true_bar_cnt`，保证单日增量与历史回填一致；口袋支点严格要求 `max_down_vol_10d IS NOT NULL AND max_down_vol_10d > 0`，避免前 10 日全阳时零值边界误触发。
+- **远期退市股幸存者偏差**：由于 `tdx2db` 的 `raw_symbol_name` 仅包含当前存续及近期退市整理标的，回填 3 年以内宽度数据几乎无偏差；若回填至 2015–2018 年，早期已完全退市股不在 `stock_pool` 中，会导致历史熊市末期的 `nl250_count` 略微偏少（幅度约 1–3 个百分点，不影响 `< -50%` 极值档位触发）。
+- **前复权动态基准特性**：`v_stock_qfq` 基于最新复权因子前复权，分红送转不会破坏相对涨跌幅、均线比值与 250 日高低点相对位置，比通达信未复权扩展数据在长周期回测中更干净（彻底规避了高送转除权日伪造 250 日新低的假信号）。

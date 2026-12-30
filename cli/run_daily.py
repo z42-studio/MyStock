@@ -32,6 +32,8 @@ from core.rps_calculator import (
     calc_block_breadth_history,
     calc_market_trin,
     calc_market_trin_history,
+    calc_market_breadth,
+    calc_market_breadth_history,
 )
 from core.sanxianhong import calc_sanxianhong, calc_sanxianhong_history
 from core.active_pool import calc_active, calc_active_history
@@ -59,6 +61,7 @@ def _load_cfg(path: Path) -> dict:
 @click.option("--drop-tables", is_flag=True, help="Drop computed tables before --init-history (forces clean rebuild)")
 @click.option("--only-active", is_flag=True, help="Recompute only active_pool over history, then exit")
 @click.option("--only-patterns", is_flag=True, help="Recompute only strategy_signals_daily over history, then exit")
+@click.option("--only-breadth", is_flag=True, help="Recompute only market_breadth_daily over history, then exit")
 def main(
     db: str,
     target_date: str | None,
@@ -72,6 +75,7 @@ def main(
     drop_tables: bool,
     only_active: bool,
     only_patterns: bool,
+    only_breadth: bool,
 ) -> None:
     if drop_tables and not init_history:
         raise click.UsageError("--drop-tables requires --init-history")
@@ -84,6 +88,7 @@ def main(
     vol_surge_window = int(vol_surge_cfg.get("window", 20))
     vol_surge_k = float(vol_surge_cfg.get("iqr_multiplier", 1.5))
     patterns_cfg = cfg.get("patterns", {})
+    radar_cfg = cfg.get("market_radar", {})
 
     con = get_connection(db)
 
@@ -94,6 +99,7 @@ def main(
             "rps_block_daily",
             "block_breadth_daily",
             "market_trin_daily",
+            "market_breadth_daily",
             "sanxianhong_daily",
             "active_threshold_daily",
             "active_pool_daily",
@@ -127,6 +133,12 @@ def main(
         if not end_date:
             row = con.execute("SELECT MAX(date) FROM raw_kline_daily").fetchone()
             end_date = str(row[0]) if row and row[0] else target_date
+        if not end_date:
+            click.echo("No data in raw_kline_daily", err=True)
+            con.close()
+            raise SystemExit(1)
+        if con.execute("SELECT COUNT(*) FROM stock_pool").fetchone()[0] == 0:
+            click.echo(f"[stock_pool] {refresh_stock_pool(con)} symbols")
         if not start_date:
             start_date = con.execute(
                 "SELECT (CAST($1 AS DATE) - INTERVAL '2 years')::VARCHAR", [end_date]
@@ -137,10 +149,34 @@ def main(
         con.close()
         return
 
-    if init_history:
+    if only_breadth:
         if not end_date:
             row = con.execute("SELECT MAX(date) FROM raw_kline_daily").fetchone()
             end_date = str(row[0]) if row and row[0] else target_date
+        if not end_date:
+            click.echo("No data in raw_kline_daily", err=True)
+            con.close()
+            raise SystemExit(1)
+        if con.execute("SELECT COUNT(*) FROM stock_pool").fetchone()[0] == 0:
+            click.echo(f"[stock_pool] {refresh_stock_pool(con)} symbols")
+        if not start_date:
+            row = con.execute("SELECT MIN(date) FROM raw_kline_daily").fetchone()
+            start_date = str(row[0]) if row and row[0] else end_date
+        click.echo(f"[全市场择时宽度] recompute {start_date} → {end_date}")
+        n = calc_market_breadth_history(con, start_date, end_date, radar_cfg=radar_cfg)
+        click.echo(f"  {n} rows into market_breadth_daily")
+        con.close()
+        return
+
+    if init_history:
+        explicit_start = start_date is not None
+        if not end_date:
+            row = con.execute("SELECT MAX(date) FROM raw_kline_daily").fetchone()
+            end_date = str(row[0]) if row and row[0] else target_date
+        if not end_date:
+            click.echo("No data in raw_kline_daily", err=True)
+            con.close()
+            raise SystemExit(1)
         if not start_date:
             # Default: 2 years back from end_date; override with --start if needed
             start_date = con.execute(
@@ -172,6 +208,16 @@ def main(
         click.echo(f"[market TRIN] history {start_date} → {end_date}")
         n = calc_market_trin_history(con, start_date, end_date)
         click.echo(f"  {n} rows into market_trin_daily")
+
+        # market_breadth_daily 每年仅 ~240 行且本身全量扫描；未显式指定 --start 时落全历史供五档赔率与相似日检索
+        if explicit_start:
+            breadth_start = start_date
+        else:
+            min_row = con.execute("SELECT MIN(date) FROM raw_kline_daily").fetchone()
+            breadth_start = str(min_row[0]) if min_row and min_row[0] else start_date
+        click.echo(f"[全市场择时宽度] history {breadth_start} → {end_date}")
+        n = calc_market_breadth_history(con, breadth_start, end_date, radar_cfg=radar_cfg)
+        click.echo(f"  {n} rows into market_breadth_daily")
 
         if not skip_sanxianhong:
             versions = list(szh_cfg.keys())
@@ -225,6 +271,10 @@ def main(
         click.echo(f"[market TRIN] {target_date}")
         n = calc_market_trin(con, target_date)
         click.echo(f"  {n} rows")
+
+        click.echo(f"[全市场择时宽度] {target_date}")
+        n = calc_market_breadth(con, target_date, radar_cfg=radar_cfg)
+        click.echo(f"  {n} rows into market_breadth_daily")
 
         if not skip_sanxianhong:
             versions = list(szh_cfg.keys())
