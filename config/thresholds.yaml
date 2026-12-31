@@ -101,12 +101,14 @@ swing_live:
   single_stock_cap_pct: 0.25       # 单票最大市值占比
   single_theme_cap_pct: 0.35       # 同主线/同二级行业累计市值上限
   drawdown_halve_pct: 0.08         # 近 30 日净值/近 20 笔回撤超 -8% 自动风险减半
-  enabled_strategies:              # 经样本外证伪后允许进入实盘指令单的白名单（按 4 大族裁剪）
-    - pocket_pivot
+  enabled_strategies:              # 经全历史回测验证的默认实盘 5 策略白名单
+    - ma_volume
     - strong_new_entry
-    - rps_pullback
     - vcp_contraction
-    - monthly_reversal
+    - rps_breakout
     - stage2_trend
+
+ui:
+  show_legacy_l2_breadth: false    # 默认折叠旧版二级行业宽度，为 Phase 3 预留开关
 
 

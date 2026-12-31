@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Iterator
@@ -21,12 +22,25 @@ import urllib.parse
 import urllib.request
 
 import duckdb
+import pandas as pd
 
 FEED_CYCLE_FILE = "dragon_theme_cycle.parquet"
 FEED_MEMBERS_FILE = "dragon_theme_members.parquet"
 FEED_HOME_FILE = "dragon_stock_home_themes.parquet"
+FEED_MOOD_FILE = "dragon_market_mood.parquet"
 FEED_MANIFEST_FILE = "manifest.json"
-FEED_PARQUET_FILES = (FEED_CYCLE_FILE, FEED_MEMBERS_FILE, FEED_HOME_FILE)
+REQUIRED_FEED_FILES = (FEED_CYCLE_FILE, FEED_MEMBERS_FILE, FEED_HOME_FILE)
+OPTIONAL_FEED_FILES = (FEED_MOOD_FILE,)
+FEED_PARQUET_FILES = REQUIRED_FEED_FILES + OPTIONAL_FEED_FILES
+
+DRAGON_ROLE_CN: dict[str, str] = {
+    "SPACE_DRAGON": "空间龙",
+    "CAPACITY_CORE": "容量中军",
+    "TREND_CORE": "趋势核心",
+    "PIONEER": "日内先锋",
+    "FOLLOWER": "跟风",
+}
+_DIGITS6_RE = re.compile(r"(\d{6})$")
 
 DEFAULT_FEED_REPO = "z42-studio/dragon-engine"
 DEFAULT_FEED_TAG = "mystock-feed-latest"
@@ -119,7 +133,16 @@ def _http_get_json(url: str, *, token: str = "", timeout: float = 15.0) -> dict:
 
 def _local_feed_matches_manifest(target_dir: Path, manifest: dict) -> bool:
     files_meta = manifest.get("files") or {}
-    for fname in FEED_PARQUET_FILES:
+    for fname in REQUIRED_FEED_FILES:
+        fpath = target_dir / fname
+        if not fpath.is_file():
+            return False
+        want_sha = (files_meta.get(fname) or {}).get("sha256")
+        if want_sha and _sha256_file(fpath) != want_sha:
+            return False
+    for fname in OPTIONAL_FEED_FILES:
+        if fname not in files_meta:
+            continue
         fpath = target_dir / fname
         if not fpath.is_file():
             return False
@@ -146,7 +169,7 @@ def sync_dragon_feed(
     env_local = os.environ.get("DRAGON_FEED_DIR", "").strip()
     if feed_dir is None and env_local:
         local_p = Path(env_local)
-        has_all = all((local_p / fn).is_file() for fn in FEED_PARQUET_FILES)
+        has_all = all((local_p / fn).is_file() for fn in REQUIRED_FEED_FILES)
         return {"status": "local_dir" if has_all else "local_incomplete", "feed_dir": str(local_p)}
 
     target_dir = resolve_feed_dir(db_path=db_path, feed_dir=feed_dir)
@@ -168,8 +191,11 @@ def sync_dragon_feed(
                 return {"status": "up_to_date", "feed_dir": str(target_dir), "as_of_date": remote_manifest.get("as_of_date")}
             staged: list[tuple[Path, Path]] = []
             files_meta = remote_manifest.get("files") or {}
+            to_download = list(REQUIRED_FEED_FILES) + [
+                fn for fn in OPTIONAL_FEED_FILES if fn in files_meta
+            ]
             try:
-                for fname in FEED_PARQUET_FILES:
+                for fname in to_download:
                     raw = _http_get_bytes(f"{eff_base_url}/{fname}", token=eff_token, timeout=timeout)
                     want_sha = (files_meta.get(fname) or {}).get("sha256")
                     if want_sha and hashlib.sha256(raw).hexdigest() != want_sha:
@@ -206,9 +232,21 @@ def sync_dragon_feed(
                 staged: list[tuple[Path, Path]] = []
                 files_meta = remote_manifest.get("files") or {}
                 try:
-                    for fname in FEED_PARQUET_FILES:
+                    for fname in REQUIRED_FEED_FILES:
                         if fname not in assets:
                             raise ValueError(f"Release 缺少必需文件: {fname}")
+                        a_meta = assets[fname]
+                        dl_url = a_meta["url"] if eff_token else a_meta["browser_download_url"]
+                        raw = _http_get_bytes(dl_url, token=eff_token, timeout=timeout)
+                        want_sha = (files_meta.get(fname) or {}).get("sha256")
+                        if want_sha and hashlib.sha256(raw).hexdigest() != want_sha:
+                            raise ValueError(f"{fname} sha256 校验失败，已中止切换")
+                        tmp = target_dir / f"{fname}.tmp"
+                        tmp.write_bytes(raw)
+                        staged.append((tmp, target_dir / fname))
+                    for fname in OPTIONAL_FEED_FILES:
+                        if fname not in files_meta or fname not in assets:
+                            continue
                         a_meta = assets[fname]
                         dl_url = a_meta["url"] if eff_token else a_meta["browser_download_url"]
                         raw = _http_get_bytes(dl_url, token=eff_token, timeout=timeout)
@@ -294,6 +332,24 @@ SELECT
     CAST(NULL AS VARCHAR) AS all_themes,
     CAST(NULL AS DATE)    AS latest_reason_date,
     CAST(NULL AS VARCHAR) AS latest_reason_type
+WHERE 1 = 0
+"""
+
+_EMPTY_MOOD_SQL = """
+CREATE OR REPLACE TEMP VIEW dragon_market_mood AS
+SELECT
+    CAST(NULL AS DATE)    AS trade_date,
+    CAST(NULL AS VARCHAR) AS stage,
+    CAST(NULL AS VARCHAR) AS stage_cn,
+    CAST(NULL AS INTEGER) AS stage_score,
+    CAST(NULL AS INTEGER) AS zt_count,
+    CAST(NULL AS INTEGER) AS dt_count,
+    CAST(NULL AS INTEGER) AS zb_count,
+    CAST(NULL AS DOUBLE)  AS zb_rate,
+    CAST(NULL AS DOUBLE)  AS promotion_rate,
+    CAST(NULL AS DOUBLE)  AS yesterday_zt_ret,
+    CAST(NULL AS INTEGER) AS max_boards,
+    CAST(NULL AS DOUBLE)  AS market_amount_yi
 WHERE 1 = 0
 """
 
@@ -384,6 +440,7 @@ def register_dragon_views(
         ("dragon_theme_cycle", FEED_CYCLE_FILE, _EMPTY_CYCLE_SQL),
         ("dragon_theme_members", FEED_MEMBERS_FILE, _EMPTY_MEMBERS_SQL),
         ("dragon_stock_home_themes", FEED_HOME_FILE, _EMPTY_HOME_SQL),
+        ("dragon_market_mood", FEED_MOOD_FILE, _EMPTY_MOOD_SQL),
     ):
         fpath = (fdir / fname) if fdir is not None else None
         if fpath is not None and fpath.is_file():
@@ -420,6 +477,158 @@ def open_dragon_cursor(
         yield cur
     finally:
         cur.close()
+
+
+def _normalize_code6(raw: object) -> str:
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return ""
+    s = str(raw).strip().upper()
+    if not s or s in ("NONE", "NAN", "NULL"):
+        return ""
+    if s.endswith(".0"):
+        s = s[:-2]
+    m = _DIGITS6_RE.search(s)
+    if m:
+        return m.group(1)
+    if s.isdigit() and len(s) <= 6:
+        return s.zfill(6)
+    return ""
+
+
+def enrich_df_with_dragon_tags(
+    con: duckdb.DuckDBPyConnection,
+    df: pd.DataFrame,
+    trade_date: str,
+    *,
+    db_path: str | Path | None = None,
+    feed_dir: str | Path | None = None,
+    code_col: str = "symbol",
+) -> pd.DataFrame:
+    """为任意含股票代码列的 DataFrame 按 trade_date 挂接 dragon-engine 题材/阶段/角色/排雷标签。
+
+    使用独立游标 open_dragon_cursor()，绝不污染主连接会话；缺失 Feed 或无匹配时优雅降级为空串。
+    同时保留内部辅助列 `_action_bucket` 与 `_is_vetoed` 供前端过滤后隐藏。
+    """
+    if df is None:
+        return pd.DataFrame(
+            columns=["主线题材", "题材阶段", "题材角色", "排雷标记", "_action_bucket", "_is_vetoed"]
+        )
+    out = df.copy()
+    if out.empty or code_col not in out.columns or not str(trade_date or "").strip():
+        out["主线题材"] = ""
+        out["题材阶段"] = ""
+        out["题材角色"] = ""
+        out["排雷标记"] = ""
+        out["_action_bucket"] = ""
+        out["_is_vetoed"] = False
+        return out
+
+    td_str = str(trade_date).strip()[:10]
+    lookup: dict[str, tuple[str, str, str, str, str, bool]] = {}
+    try:
+        with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
+            rows = cur.execute(
+                """
+                WITH best_member AS (
+                    SELECT
+                        trade_date,
+                        RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
+                        theme,
+                        role,
+                        action_bucket AS member_bucket,
+                        action_score,
+                        is_vetoed,
+                        veto_code
+                    FROM dragon_theme_members
+                    WHERE trade_date = CAST($1 AS DATE)
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
+                        ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC
+                    ) = 1
+                ),
+                home_one AS (
+                    SELECT
+                        trade_date,
+                        RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
+                        home_theme
+                    FROM dragon_stock_home_themes
+                    WHERE trade_date = CAST($1 AS DATE)
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
+                        ORDER BY home_theme ASC
+                    ) = 1
+                ),
+                all_codes AS (
+                    SELECT code6 FROM best_member
+                    UNION
+                    SELECT code6 FROM home_one
+                )
+                SELECT
+                    a.code6,
+                    COALESCE(m.theme, h.home_theme, '')            AS primary_theme,
+                    COALESCE(c.stage_cn, '')                       AS stage_cn,
+                    COALESCE(c.action_bucket, m.member_bucket, '') AS action_bucket,
+                    COALESCE(m.role, '')                           AS dragon_role,
+                    COALESCE(m.is_vetoed, FALSE)                   AS is_vetoed,
+                    COALESCE(m.veto_code, '')                      AS veto_code
+                FROM all_codes a
+                LEFT JOIN best_member m ON m.code6 = a.code6
+                LEFT JOIN home_one h ON h.code6 = a.code6
+                LEFT JOIN dragon_theme_cycle c
+                       ON c.trade_date = CAST($1 AS DATE)
+                      AND c.theme = COALESCE(m.theme, h.home_theme)
+                """,
+                [td_str],
+            ).fetchall()
+        for c6, p_theme, st_cn, bucket, role, is_v, v_code in rows:
+            c6_s = str(c6 or "").strip()
+            if not c6_s:
+                continue
+            p_th = str(p_theme or "").strip()
+            st_s = str(st_cn or "").strip()
+            bk_s = str(bucket or "").strip().upper()
+            if st_s and bk_s:
+                stage_disp = f"{st_s} · {bk_s}"
+            else:
+                stage_disp = st_s or bk_s
+            role_disp = DRAGON_ROLE_CN.get(str(role or "").strip().upper(), "")
+            veto_s = str(v_code or "").strip()
+            vetoed_b = bool(is_v) or bool(veto_s)
+            lookup[c6_s] = (p_th, stage_disp, role_disp, veto_s, bk_s, vetoed_b)
+    except Exception:
+        lookup = {}
+
+    themes: list[str] = []
+    stages: list[str] = []
+    roles: list[str] = []
+    vetos: list[str] = []
+    buckets: list[str] = []
+    vetoed_flags: list[bool] = []
+    for raw_code in out[code_col]:
+        c6 = _normalize_code6(raw_code)
+        hit = lookup.get(c6)
+        if hit is not None:
+            themes.append(hit[0])
+            stages.append(hit[1])
+            roles.append(hit[2])
+            vetos.append(hit[3])
+            buckets.append(hit[4])
+            vetoed_flags.append(hit[5])
+        else:
+            themes.append("")
+            stages.append("")
+            roles.append("")
+            vetos.append("")
+            buckets.append("")
+            vetoed_flags.append(False)
+
+    out["主线题材"] = themes
+    out["题材阶段"] = stages
+    out["题材角色"] = roles
+    out["排雷标记"] = vetos
+    out["_action_bucket"] = buckets
+    out["_is_vetoed"] = vetoed_flags
+    return out
 
 
 _SQL_THEME_RPS_TMPL = """

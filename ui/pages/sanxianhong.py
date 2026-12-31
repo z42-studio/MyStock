@@ -8,6 +8,7 @@ from ui.db_state import (
     _COL_CFG,
     _attach_industry,
     _table_columns,
+    apply_dragon_tag_filter,
     get_con,
     load_blocks,
     load_industry,
@@ -370,8 +371,16 @@ def render_sanxianhong(con_id: int, db_path: str) -> None:
     st.divider()
 
     view = df.reset_index(drop=True)
-    clicked = render_stock_table(view, key="szh_tbl", height=600)
-    clicked_list: list[tuple[str, str]] = _extract_stock_list(view) if clicked else []
+    view = apply_dragon_tag_filter(
+        con_id, db_path, view, selected_date, key_prefix="szh", code_col="代码"
+    )
+    if view.empty:
+        st.info("当前主线过滤条件下无符合个股")
+        clicked = None
+        clicked_list: list[tuple[str, str]] = []
+    else:
+        clicked = render_stock_table(view, key="szh_tbl", height=600)
+        clicked_list = _extract_stock_list(view) if clicked else []
 
     c_sp, c_dl = st.columns([4, 1])
     csv = view.to_csv(index=False, encoding="utf-8-sig")
@@ -495,9 +504,17 @@ def render_sanxianhong_short(con_id: int, db_path: str) -> None:
     # 若未选 250 日近高比，默认隐藏近高比250 以保持列宽紧凑
     drop_cols = [] if hhv_opt == "250日近高比" else ["近高比250"]
     view = df.drop(columns=[c for c in drop_cols if c in df.columns])
+    view = apply_dragon_tag_filter(
+        con_id, db_path, view, selected_date, key_prefix="szhs", code_col="代码"
+    )
 
-    clicked = render_stock_table(view, key="szhs_tbl", height=600)
-    clicked_list: list[tuple[str, str]] = _extract_stock_list(view) if clicked else []
+    if view.empty:
+        st.info("当前主线过滤条件下无符合个股")
+        clicked = None
+        clicked_list: list[tuple[str, str]] = []
+    else:
+        clicked = render_stock_table(view, key="szhs_tbl", height=600)
+        clicked_list = _extract_stock_list(view) if clicked else []
 
     c_sp, c_dl = st.columns([4, 1])
     csv = view.to_csv(index=False, encoding="utf-8-sig")

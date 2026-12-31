@@ -4,7 +4,14 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from ui.db_state import _COL_CFG, _L2_FILTER, _attach_industry, get_con, load_industry
+from ui.db_state import (
+    _COL_CFG,
+    _L2_FILTER,
+    _attach_industry,
+    apply_dragon_tag_filter,
+    get_con,
+    load_industry,
+)
 from ui.kline_modal import _extract_stock_list, _kline_dialog
 from ui.stock_table import render_stock_table
 from ui.theme import apply_plotly_theme, render_date_nav, render_page_header
@@ -337,6 +344,9 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
             if sort_col in view.columns:
                 view = view.sort_values(sort_col, ascending=False, na_position="last")
             view = view.reset_index(drop=True)
+            view = apply_dragon_tag_filter(
+                con_id, db_path, view, selected_date, key_prefix="vs", code_col="代码"
+            )
 
             if view.empty:
                 st.info("当前筛选条件下无符合个股")

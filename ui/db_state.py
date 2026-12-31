@@ -297,3 +297,87 @@ def _render_feed_sync_notice(res: dict) -> None:
             f"当前目录：`{fdir}`。纯量价模式仍可离线正常运行。"
         )
 
+
+_DRAGON_FILTER_OPTIONS = (
+    "全部",
+    "仅主线(OFFENSE+PROBE)",
+    "仅进攻(OFFENSE)",
+)
+
+
+def render_dragon_filter_bar(key_prefix: str) -> tuple[str, bool]:
+    """渲染轻量主线题材过滤条，返回 (bucket_mode, hide_vetoed)。"""
+    fc1, fc2 = st.columns([3.2, 1.2])
+    bucket_mode = fc1.radio(
+        "主线过滤",
+        _DRAGON_FILTER_OPTIONS,
+        horizontal=True,
+        key=f"{key_prefix}_dragon_bucket",
+    )
+    hide_vetoed = fc2.checkbox(
+        "🛡️ 隐藏排雷股",
+        value=False,
+        key=f"{key_prefix}_dragon_hide_veto",
+    )
+    return str(bucket_mode), bool(hide_vetoed)
+
+
+def filter_dragon_tags(
+    con_id: int,
+    db_path: str,
+    df: pd.DataFrame,
+    trade_date: str,
+    *,
+    bucket_mode: str = "全部",
+    hide_vetoed: bool = False,
+    code_col: str = "代码",
+) -> pd.DataFrame:
+    """挂接 dragon-engine 题材标签并按主线档位与排雷开关过滤，返回隐藏内部辅助列后的展示表。"""
+    from core.dragon_feed import enrich_df_with_dragon_tags
+
+    _ = con_id  # 保持与各页面 loader 签名一致
+    eff_code_col = code_col
+    if df is not None and not df.empty and eff_code_col not in df.columns:
+        for alt in ("代码", "symbol"):
+            if alt in df.columns:
+                eff_code_col = alt
+                break
+    enriched = enrich_df_with_dragon_tags(
+        get_con(db_path),
+        df,
+        trade_date,
+        db_path=db_path,
+        code_col=eff_code_col,
+    )
+    if not enriched.empty:
+        if bucket_mode == "仅主线(OFFENSE+PROBE)":
+            enriched = enriched[enriched["_action_bucket"].isin(["OFFENSE", "PROBE"])]
+        elif bucket_mode == "仅进攻(OFFENSE)":
+            enriched = enriched[enriched["_action_bucket"] == "OFFENSE"]
+        if hide_vetoed:
+            enriched = enriched[~enriched["_is_vetoed"].fillna(False)]
+    return enriched.drop(columns=["_action_bucket", "_is_vetoed"], errors="ignore").reset_index(drop=True)
+
+
+def apply_dragon_tag_filter(
+    con_id: int,
+    db_path: str,
+    df: pd.DataFrame,
+    trade_date: str,
+    *,
+    key_prefix: str,
+    code_col: str = "代码",
+) -> pd.DataFrame:
+    """单表快捷封装：渲染主线过滤条 + 挂标 + 过滤并隐藏内部辅助列。"""
+    bucket_mode, hide_vetoed = render_dragon_filter_bar(key_prefix)
+    return filter_dragon_tags(
+        con_id,
+        db_path,
+        df,
+        trade_date,
+        bucket_mode=bucket_mode,
+        hide_vetoed=hide_vetoed,
+        code_col=code_col,
+    )
+
+

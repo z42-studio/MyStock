@@ -4,7 +4,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from ui.db_state import get_con
+from ui.db_state import filter_dragon_tags, get_con, render_dragon_filter_bar
 from ui.kline_modal import _extract_stock_list, _kline_dialog
 from ui.stock_table import render_stock_table
 from ui.theme import apply_plotly_theme, render_date_nav, render_page_header
@@ -177,6 +177,7 @@ def render_sentiment(con_id: int, db_path: str) -> None:
 
     # ── 当日股池详情 ──────────────────────────────────────────────────
     st.subheader(f"股池详情 — {selected_date}")
+    bucket_mode, hide_vetoed = render_dragon_filter_bar("sent")
     tab_zt, tab_dt, tab_zb = st.tabs(["📈 涨停池", "📉 跌停池", "💥 炸板池"])
     sent_clicked = None
     sent_list: list[tuple[str, str]] = []
@@ -186,27 +187,48 @@ def render_sentiment(con_id: int, db_path: str) -> None:
         if d.empty:
             st.info("当日无涨停数据（需先同步股池）")
         else:
-            c_zt = render_stock_table(d, key="sent_zt_tbl", height=500)
-            if c_zt and not sent_clicked:
-                sent_clicked, sent_list = c_zt, _extract_stock_list(d)
+            d_view = filter_dragon_tags(
+                con_id, db_path, d, selected_date,
+                bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="代码",
+            )
+            if d_view.empty:
+                st.info("当前主线过滤条件下无符合个股")
+            else:
+                c_zt = render_stock_table(d_view, key="sent_zt_tbl", height=500)
+                if c_zt and not sent_clicked:
+                    sent_clicked, sent_list = c_zt, _extract_stock_list(d_view)
 
     with tab_dt:
         d = load_pool_detail(con_id, db_path, selected_date, "跌停")
         if d.empty:
             st.info("当日无跌停数据")
         else:
-            c_dt = render_stock_table(d, key="sent_dt_tbl", height=500)
-            if c_dt and not sent_clicked:
-                sent_clicked, sent_list = c_dt, _extract_stock_list(d)
+            d_view = filter_dragon_tags(
+                con_id, db_path, d, selected_date,
+                bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="代码",
+            )
+            if d_view.empty:
+                st.info("当前主线过滤条件下无符合个股")
+            else:
+                c_dt = render_stock_table(d_view, key="sent_dt_tbl", height=500)
+                if c_dt and not sent_clicked:
+                    sent_clicked, sent_list = c_dt, _extract_stock_list(d_view)
 
     with tab_zb:
         d = load_pool_detail(con_id, db_path, selected_date, "炸板")
         if d.empty:
             st.info("当日无炸板数据")
         else:
-            c_zb = render_stock_table(d, key="sent_zb_tbl", height=500)
-            if c_zb and not sent_clicked:
-                sent_clicked, sent_list = c_zb, _extract_stock_list(d)
+            d_view = filter_dragon_tags(
+                con_id, db_path, d, selected_date,
+                bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="代码",
+            )
+            if d_view.empty:
+                st.info("当前主线过滤条件下无符合个股")
+            else:
+                c_zb = render_stock_table(d_view, key="sent_zb_tbl", height=500)
+                if c_zb and not sent_clicked:
+                    sent_clicked, sent_list = c_zb, _extract_stock_list(d_view)
 
     if sent_clicked:
         _kline_dialog(

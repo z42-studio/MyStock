@@ -5,7 +5,14 @@ import pandas as pd
 import streamlit as st
 
 from core.pattern_strategies import STRATEGY_META as _PATTERN_META
-from ui.db_state import _COL_CFG, _attach_industry, _table_columns, get_con, load_industry
+from ui.db_state import (
+    _COL_CFG,
+    _attach_industry,
+    _table_columns,
+    apply_dragon_tag_filter,
+    get_con,
+    load_industry,
+)
 from ui.kline_modal import _extract_stock_list, _kline_dialog
 from ui.stock_table import render_stock_table
 from ui.theme import (
@@ -313,6 +320,9 @@ def render_patterns(con_id: int, db_path: str) -> None:
                         [sort_col, secondary], ascending=[False, False], na_position="last"
                     )
                 view = view.reset_index(drop=True)
+                view = apply_dragon_tag_filter(
+                    con_id, db_path, view, selected_date, key_prefix="pt", code_col="代码"
+                )
 
                 if view.empty:
                     st.info("当前筛选条件下无符合个股")

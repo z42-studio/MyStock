@@ -235,3 +235,162 @@ def test_offline_and_inmemory_zero_error_degradation(tmp_path: Path):
     res = sync_dragon_feed(tmp_path / "x.duckdb", base_url="http://127.0.0.1:1/unreachable", timeout=1.0)
     assert res["status"] == "offline_fallback"
     assert set(PATTERN_FAMILY_MAP.values()) == {"BREAKOUT", "PULLBACK", "TREND_REVERSAL", "EXTREME_SHAKEOUT"}
+
+
+def test_legacy_release_without_mood_syncs_and_registers_empty_mood_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """老版本 Release 缺少 dragon_market_mood.parquet 时，同步不报错且 dragon_market_mood 空视图可查。"""
+    import hashlib
+    import json
+    import core.dragon_feed as df_mod
+
+    src_dir = tmp_path / "remote_src"
+    _write_mock_feed(src_dir)
+
+    raw_blobs: dict[str, bytes] = {}
+    files_meta: dict[str, dict] = {}
+    for fname in df_mod.REQUIRED_FEED_FILES:
+        b = (src_dir / fname).read_bytes()
+        raw_blobs[fname] = b
+        files_meta[fname] = {"rows": 3, "sha256": hashlib.sha256(b).hexdigest()}
+
+    manifest = {
+        "schema_version": 1,
+        "as_of_date": "2026-12-05",
+        "files": files_meta,
+    }
+    raw_blobs[df_mod.FEED_MANIFEST_FILE] = json.dumps(manifest).encode("utf-8")
+
+    fake_release = {
+        "assets": [
+            {
+                "name": name,
+                "url": f"https://fake.local/api/{name}",
+                "browser_download_url": f"https://fake.local/dl/{name}",
+            }
+            for name in raw_blobs
+        ]
+    }
+    monkeypatch.setattr(df_mod, "_http_get_json", lambda url, **kw: fake_release)
+    monkeypatch.setattr(
+        df_mod,
+        "_http_get_bytes",
+        lambda url, **kw: raw_blobs[url.rsplit("/", 1)[-1]],
+    )
+
+    dst_db = tmp_path / "client" / "tdx.db"
+    res1 = sync_dragon_feed(dst_db, repo="z42-studio/dragon-engine", tag="mystock-feed-latest")
+    assert res1["status"] == "downloaded"
+    assert res1["as_of_date"] == "2026-12-05"
+    dst_feed = tmp_path / "client" / "dragon_feed"
+    assert not (dst_feed / df_mod.FEED_MOOD_FILE).exists()
+
+    # 第二次同步应幂等命中 up_to_date，不会因缺少可选 mood 文件反复重下
+    res2 = sync_dragon_feed(dst_db, repo="z42-studio/dragon-engine", tag="mystock-feed-latest")
+    assert res2["status"] == "up_to_date"
+
+    # 注册视图：dragon_market_mood 应退化为 0 行但 12 列合法空视图
+    con = _make_base_db(":memory:")
+    status = register_dragon_views(con, feed_dir=dst_feed)
+    assert status["dragon_theme_cycle"] is True
+    assert status["dragon_market_mood"] is False
+    mood_df = con.execute("SELECT * FROM dragon_market_mood").df()
+    assert mood_df.empty
+    assert list(mood_df.columns) == [
+        "trade_date", "stage", "stage_cn", "stage_score",
+        "zt_count", "dt_count", "zb_count", "zb_rate",
+        "promotion_rate", "yesterday_zt_ret", "max_boards", "market_amount_yi",
+    ]
+    con.close()
+
+
+def test_enrich_df_with_dragon_tags_dedup_fallback_and_offline(tmp_path: Path):
+    """验证 enrich_df_with_dragon_tags 正常挂标、确定性去重、home_theme 兜底及无 Feed 优雅降级。"""
+    from core.dragon_feed import enrich_df_with_dragon_tags
+
+    feed_dir = tmp_path / "dragon_feed"
+    _write_mock_feed(feed_dir)
+    # 增补一条 home_theme 兜底股（不在 dragon_theme_members 中）以及一条带 veto_code 的股
+    mem = duckdb.connect(":memory:")
+    try:
+        mem.execute(
+            f"CREATE TABLE m AS SELECT * FROM read_parquet('{(feed_dir / 'dragon_theme_members.parquet').resolve()}')"
+        )
+        mem.execute(
+            """
+            INSERT INTO m VALUES
+                ('2026-12-05', '可控核聚变', '600888', '排雷测试', 'TREND_CORE', 'CONSOLIDATION', 'VETO', 0.70, 'BUYABLE', TRUE, 'QUANT_HEARTBEAT')
+            """
+        )
+        mem.execute(
+            f"COPY m TO '{(feed_dir / 'dragon_theme_members.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+        mem.execute(
+            f"CREATE TABLE h AS SELECT * FROM read_parquet('{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}')"
+        )
+        mem.execute(
+            """
+            INSERT INTO h VALUES
+                ('2026-12-05', '002999', '商业航天', 0.90, '商业航天(90%)', '2026-12-03', '商业航天')
+            """
+        )
+        mem.execute(
+            f"COPY h TO '{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+    finally:
+        mem.close()
+
+    con = _make_base_db(":memory:")
+    try:
+        in_df = pd.DataFrame(
+            [
+                {"代码": "sh603169", "名称": "兰石重装"},  # 双题材去重 -> 选 0.88 可控核聚变 / SPACE_DRAGON
+                {"代码": "SZ000001", "名称": "平安测试"},  # CAPACITY_CORE
+                {"代码": "300308", "名称": "航天先锋"},    # PIONEER / OFFENSE
+                {"代码": "sh600888", "名称": "排雷测试"},  # TREND_CORE / veto_code
+                {"代码": "sz002999", "名称": "兜底股"},    # 仅在 home_themes -> 兜底商业航天 + 周期阶段
+                {"代码": "sh600000", "名称": "无题材"},    # 无匹配 -> 空串
+            ]
+        )
+        out = enrich_df_with_dragon_tags(
+            con, in_df, "2026-12-05", feed_dir=feed_dir, code_col="代码"
+        )
+        assert len(out) == 6
+        by_code = {r["代码"]: r for _, r in out.iterrows()}
+
+        assert by_code["sh603169"]["主线题材"] == "可控核聚变"
+        assert by_code["sh603169"]["题材阶段"] == "缩量蓄势 · PROBE"
+        assert by_code["sh603169"]["题材角色"] == "空间龙"
+        assert by_code["sh603169"]["_action_bucket"] == "PROBE"
+        assert bool(by_code["sh603169"]["_is_vetoed"]) is False
+
+        assert by_code["SZ000001"]["题材角色"] == "容量中军"
+        assert by_code["300308"]["主线题材"] == "商业航天"
+        assert by_code["300308"]["题材阶段"] == "破局启动 · OFFENSE"
+        assert by_code["300308"]["题材角色"] == "日内先锋"
+        assert by_code["300308"]["_action_bucket"] == "OFFENSE"
+
+        assert by_code["sh600888"]["题材角色"] == "趋势核心"
+        assert by_code["sh600888"]["排雷标记"] == "QUANT_HEARTBEAT"
+        assert bool(by_code["sh600888"]["_is_vetoed"]) is True
+
+        assert by_code["sz002999"]["主线题材"] == "商业航天"
+        assert by_code["sz002999"]["题材阶段"] == "破局启动 · OFFENSE"
+        assert by_code["sz002999"]["题材角色"] == ""
+
+        assert by_code["sh600000"]["主线题材"] == ""
+        assert by_code["sh600000"]["题材阶段"] == ""
+        assert by_code["sh600000"]["排雷标记"] == ""
+
+        # 无 Feed 目录时优雅降级为空串且不抛异常
+        out_off = enrich_df_with_dragon_tags(
+            con, in_df, "2026-12-05", feed_dir=tmp_path / "missing_feed", code_col="代码"
+        )
+        assert len(out_off) == 6
+        assert (out_off["主线题材"] == "").all()
+        assert (out_off["题材阶段"] == "").all()
+        assert (out_off["_is_vetoed"] == False).all()
+    finally:
+        con.close()
+

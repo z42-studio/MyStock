@@ -4,7 +4,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from ui.db_state import get_con
+from ui.db_state import filter_dragon_tags, get_con, render_dragon_filter_bar
 from ui.kline_modal import _extract_stock_list, _kline_dialog
 from ui.stock_table import render_stock_table
 from ui.theme import render_date_nav, render_page_header
@@ -132,14 +132,25 @@ def render_screen(con_id: int, db_path: str) -> None:
     df = st.session_state.get("sc_result")
     df_board_only = st.session_state.get("sc_board_only", pd.DataFrame())
     if df is not None:
+        bucket_mode, hide_vetoed = render_dragon_filter_bar("sc")
         cols = [c for c in df.columns if c != "在榜"]
-        on_board  = df[df["在榜"] == True][cols].reset_index(drop=True)
-        off_board = df[df["在榜"] == False][cols].reset_index(drop=True)
+        on_board = filter_dragon_tags(
+            con_id, db_path, df[df["在榜"] == True][cols].reset_index(drop=True),
+            selected_date, bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="symbol",
+        )
+        off_board = filter_dragon_tags(
+            con_id, db_path, df[df["在榜"] == False][cols].reset_index(drop=True),
+            selected_date, bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="symbol",
+        )
+        bd_tbl = filter_dragon_tags(
+            con_id, db_path, df_board_only.reset_index(drop=True),
+            selected_date, bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="symbol",
+        )
 
         t1, t2, t3 = st.tabs([
             f"自选 ∩ 在榜 ({len(on_board)})",
             f"自选独有 ({len(off_board)})",
-            f"榜单独有 ({len(df_board_only)})",
+            f"榜单独有 ({len(bd_tbl)})",
         ])
         sc_clicked = None
         sc_list: list[tuple[str, str]] = []
@@ -158,10 +169,9 @@ def render_screen(con_id: int, db_path: str) -> None:
                 if c_off and not sc_clicked:
                     sc_clicked, sc_list = c_off, _extract_stock_list(off_board)
         with t3:
-            if df_board_only.empty:
+            if bd_tbl.empty:
                 st.info("无")
             else:
-                bd_tbl = df_board_only.reset_index(drop=True)
                 c_bd = render_stock_table(
                     bd_tbl, key="sc_board_tbl", height=520
                 )
