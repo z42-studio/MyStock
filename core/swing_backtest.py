@@ -448,8 +448,8 @@ def select_whitelist_strategies(
     if sub.empty:
         return []
     sub = sub.sort_values(
-        ["pattern_family", "expectancy_r", "strategy"],
-        ascending=[True, False, True],
+        ["pattern_family", "expectancy_r", "filled_trades", "strategy"],
+        ascending=[True, False, False, True],
     )
     picked: list[str] = []
     for _fam, grp in sub.groupby("pattern_family", sort=True):

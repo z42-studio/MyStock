@@ -709,9 +709,12 @@ def generate_daily_order_sheet(
         except Exception:
             pass
         try:
-            em_rows = con.execute("SELECT symbol, industry_name FROM industry_member").fetchall()
+            em_rows = con.execute(
+                "SELECT symbol, MIN(industry_name) FROM industry_member GROUP BY symbol"
+            ).fetchall()
             for sym, ind_nm in em_rows:
-                ind_map.setdefault(str(sym), str(ind_nm))
+                if ind_nm:
+                    ind_map.setdefault(str(sym), str(ind_nm))
         except Exception:
             pass
 

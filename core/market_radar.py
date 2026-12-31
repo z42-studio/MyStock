@@ -877,7 +877,9 @@ def load_dual_pioneer_pools(
                 ORDER BY
                     CASE WHEN e.dragon_role IN ('SPACE_DRAGON', 'CAPACITY_CORE', 'TREND_CORE') THEN 0 ELSE 1 END,
                     COALESCE(e.dragon_action_score, 0.0) DESC,
-                    COALESCE(e.rps120, 0.0) DESC
+                    COALESCE(e.rps120, 0.0) DESC,
+                    e.symbol ASC,
+                    e.strategy ASC
                 LIMIT 30
                 """,
                 [t_str, int(lookback_days) + 1],
@@ -909,7 +911,9 @@ def load_dual_pioneer_pools(
                   AND COALESCE(e.dragon_is_vetoed, FALSE) = FALSE
                 ORDER BY
                     COALESCE(e.dragon_action_score, 0.0) DESC,
-                    COALESCE(e.rps120, 0.0) DESC
+                    COALESCE(e.rps120, 0.0) DESC,
+                    e.symbol ASC,
+                    e.strategy ASC
                 LIMIT 30
                 """,
                 [t_str],
