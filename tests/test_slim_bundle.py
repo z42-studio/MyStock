@@ -10,12 +10,12 @@ import ast
 import numpy as np
 
 def _load_coolwarm_hex():
-    src = (Path(__file__).parent.parent / "ui" / "streamlit_app.py").read_text(encoding="utf-8")
+    src = (Path(__file__).parent.parent / "ui" / "pages" / "breadth.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_coolwarm_hex")
     mod_ast = ast.Module(body=[fn_node], type_ignores=[])
     ns = {"np": np}
-    exec(compile(mod_ast, "ui/streamlit_app.py", "exec"), ns)
+    exec(compile(mod_ast, "ui/pages/breadth.py", "exec"), ns)
     return ns["_coolwarm_hex"]
 
 _coolwarm_hex = _load_coolwarm_hex()
