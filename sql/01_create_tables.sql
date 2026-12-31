@@ -96,69 +96,10 @@ CREATE TABLE IF NOT EXISTS sanxianhong_daily (
     PRIMARY KEY (trade_date, symbol, formula_version)
 );
 
--- ===========================================================================
--- 情绪周期：涨跌停/炸板股池（来自东方财富，akshare 同步）
--- symbol 统一存交易所前缀格式（SH/SZ/BJ + 6位），与 raw_* 表一致
--- ===========================================================================
+-- 注：zt_pool_daily / dt_pool_daily / zbgc_pool_daily / industry_member 属于稀缺外部原始快照，
+-- 已物理隔离至 sql/02_create_vault_tables.sql（data/user_vault.db）。
 
--- 涨停股池 ak.stock_zt_pool_em
-CREATE TABLE IF NOT EXISTS zt_pool_daily (
-    trade_date    DATE    NOT NULL,
-    symbol        VARCHAR NOT NULL,
-    name          VARCHAR,
-    close         DOUBLE,             -- 最新价（收盘）
-    pct_change    DOUBLE,             -- 涨跌幅 %
-    amount        DOUBLE,             -- 成交额
-    floatmv       DOUBLE,             -- 流通市值
-    turnover      DOUBLE,             -- 换手率 %
-    seal_amount   DOUBLE,             -- 封板资金
-    first_seal_time VARCHAR,          -- 首次封板时间 HHMMSS
-    last_seal_time  VARCHAR,          -- 最后封板时间 HHMMSS
-    open_count    INTEGER,            -- 炸板次数
-    zt_stat       VARCHAR,            -- 涨停统计 n/m（m天内n次涨停）
-    consecutive   INTEGER,            -- 连板数
-    industry      VARCHAR,            -- 所属行业
-    PRIMARY KEY (trade_date, symbol)
-);
-
--- 跌停股池 ak.stock_zt_pool_dtgc_em
-CREATE TABLE IF NOT EXISTS dt_pool_daily (
-    trade_date    DATE    NOT NULL,
-    symbol        VARCHAR NOT NULL,
-    name          VARCHAR,
-    close         DOUBLE,
-    pct_change    DOUBLE,
-    amount        DOUBLE,
-    floatmv       DOUBLE,
-    turnover      DOUBLE,
-    seal_amount   DOUBLE,             -- 板上成交额（封单资金）
-    last_seal_time VARCHAR,           -- 最后封板时间
-    consecutive_dt INTEGER,           -- 连续跌停天数
-    open_count    INTEGER,            -- 开板次数
-    industry      VARCHAR,
-    PRIMARY KEY (trade_date, symbol)
-);
-
--- 炸板股池 ak.stock_zt_pool_zbgc_em
-CREATE TABLE IF NOT EXISTS zbgc_pool_daily (
-    trade_date    DATE    NOT NULL,
-    symbol        VARCHAR NOT NULL,
-    name          VARCHAR,
-    close         DOUBLE,
-    pct_change    DOUBLE,
-    amount        DOUBLE,
-    floatmv       DOUBLE,
-    turnover      DOUBLE,
-    speed         DOUBLE,             -- 涨速
-    first_seal_time VARCHAR,          -- 首次封板时间
-    open_count    INTEGER,            -- 炸板次数
-    zt_stat       VARCHAR,            -- 涨停统计
-    amplitude     DOUBLE,             -- 振幅 %
-    industry      VARCHAR,
-    PRIMARY KEY (trade_date, symbol)
-);
-
--- 情绪周期每日聚合：赚钱/亏钱效应指标
+-- 情绪周期每日聚合：赚钱/亏钱效应指标（可由沉淀库股池重算）
 CREATE TABLE IF NOT EXISTS sentiment_daily (
     trade_date          DATE NOT NULL,
     zt_count            INTEGER,   -- 涨停家数（收盘封住）
@@ -175,12 +116,6 @@ CREATE TABLE IF NOT EXISTS sentiment_daily (
     break_risk_count    INTEGER,   -- 断板后3日内最低价较断板前收盘跌幅过半家数
     break_risk_ratio    DOUBLE,    -- break_risk_count / break_count
     PRIMARY KEY (trade_date)
-);
-
--- 东财行业分类（个股映射）
-CREATE TABLE IF NOT EXISTS industry_member (
-    symbol          VARCHAR PRIMARY KEY,
-    industry_name   VARCHAR   -- 东财行业名称
 );
 
 -- 活跃度每日门槛（成交额分布，Python 从当日分布计算）
@@ -293,27 +228,7 @@ CREATE TABLE IF NOT EXISTS strategy_eval_summary (
     PRIMARY KEY (eval_mode, split_tag, strategy, bucket_filter)
 );
 
--- 当前活跃持仓表（实盘用户状态表，严禁被 --drop-tables 清空）
-CREATE TABLE IF NOT EXISTS portfolio_positions (
-    symbol              VARCHAR PRIMARY KEY,
-    name                VARCHAR,
-    primary_theme       VARCHAR,
-    industry_name       VARCHAR,
-    entry_date          DATE    NOT NULL,
-    entry_price_bfq     DOUBLE  NOT NULL,
-    entry_hfq_factor    DOUBLE  DEFAULT 1.0,  -- 入场日复权因子，用于持仓期除权除息自动折算防误止损
-    shares              INTEGER NOT NULL,     -- 持仓股数（100整数倍）
-    init_stop_bfq       DOUBLE  NOT NULL,     -- 初始硬止损价（不复权）
-    current_stop_bfq    DOUBLE  NOT NULL,     -- 当前动态上移后的止损价（不复权）
-    risk_1r_yuan        DOUBLE  NOT NULL,     -- 初始单笔最大计划亏损额（元）
-    highest_close_bfq   DOUBLE,               -- 入场以来最高收盘价
-    holding_days        INTEGER DEFAULT 0,
-    is_leader_mode      BOOLEAN DEFAULT FALSE,-- 15日涨超20%激活领头羊MA20宽幅持仓
-    entry_strategy      VARCHAR,
-    updated_date        DATE
-);
-
--- 每日盘后产出的《次日交易执行指令单》
+-- 每日盘后产出的《次日交易执行指令单》（策略派生表，留在主库可随时重算）
 CREATE TABLE IF NOT EXISTS swing_order_sheet_daily (
     plan_for_date       DATE    NOT NULL,     -- 计划执行日（次一交易日或基准日 T）
     as_of_date          DATE    NOT NULL,     -- 所依据的收盘数据日期 T
@@ -334,35 +249,5 @@ CREATE TABLE IF NOT EXISTS swing_order_sheet_daily (
     PRIMARY KEY (as_of_date, order_side, symbol)
 );
 
--- 实盘交割账本（实盘用户状态表，严禁被 --drop-tables 清空）
-CREATE TABLE IF NOT EXISTS trades_ledger (
-    trade_id            VARCHAR PRIMARY KEY,
-    trade_date          DATE    NOT NULL,
-    symbol              VARCHAR NOT NULL,
-    name                VARCHAR,
-    side                VARCHAR NOT NULL,     -- 'BUY' | 'SELL'
-    planned_price       DOUBLE,
-    actual_fill_price   DOUBLE  NOT NULL,
-    shares              INTEGER NOT NULL,
-    commission_tax      DOUBLE  DEFAULT 0.0,
-    slippage_bps        DOUBLE,               -- 相对计划价滑点（买正为不利、卖负为不利，统一按不利方向为正 bps）
-    realized_pnl_yuan   DOUBLE,               -- 仅 SELL 填写净盈亏（元）
-    realized_r          DOUBLE,               -- 仅 SELL 填写实现 R 倍数
-    exit_reason         VARCHAR,
-    primary_theme       VARCHAR,
-    entry_strategy      VARCHAR,
-    created_at          TIMESTAMP
-);
-
--- 账户每日净值与回撤归因表（实盘用户状态表）
-CREATE TABLE IF NOT EXISTS account_nav_daily (
-    trade_date          DATE    PRIMARY KEY,
-    equity_yuan         DOUBLE  NOT NULL,
-    cash_yuan           DOUBLE  NOT NULL,
-    market_value_yuan   DOUBLE  NOT NULL,
-    exposure_pct        DOUBLE,
-    daily_return_pct    DOUBLE,
-    peak_equity_yuan    DOUBLE,
-    drawdown_pct        DOUBLE,               -- 负数表示回撤（如 -0.085 = -8.5%）
-    open_positions      INTEGER
-);
+-- 注：portfolio_positions / trades_ledger / account_nav_daily 属于实盘客观沉淀事实，
+-- 已物理隔离至 sql/02_create_vault_tables.sql（data/user_vault.db）。

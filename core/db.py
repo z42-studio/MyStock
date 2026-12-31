@@ -1,17 +1,51 @@
 import duckdb
 from pathlib import Path
 
+from core.vault import (
+    attach_vault,
+    has_attached_vault,
+    init_vault_tables,
+    migrate_legacy_vault_tables,
+)
+
 _SQL_CREATE = (Path(__file__).parent.parent / "sql" / "01_create_tables.sql").read_text(encoding="utf-8")
 
 
 def get_connection(db_path: str) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(db_path)
-    # 关掉 DuckDB 查询进度条：捕获 stdout 时它按 \r 刷新会变成刷屏的多行输出
     try:
-        con.execute("SET enable_progress_bar=false")
+        # 关掉 DuckDB 查询进度条：捕获 stdout 时它按 \r 刷新会变成刷屏的多行输出
+        try:
+            con.execute("SET enable_progress_bar=false")
+        except Exception:
+            pass
+        attach_vault(con, db_path, read_only=False)
+        return con
     except Exception:
-        pass
-    return con
+        con.close()
+        raise
+
+
+def open_readonly_connection(db_path: str) -> duckdb.DuckDBPyConnection:
+    """打开只读主库并自动只读挂载同目录 user_vault.db（若存在）。"""
+    con = duckdb.connect(db_path, read_only=True)
+    try:
+        attach_vault(con, db_path, read_only=True)
+        return con
+    except Exception:
+        con.close()
+        raise
+
+
+def open_cursor(con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+    """创建独立游标并继承 main,vault 搜索路径，确保隔离游标透明读取沉淀表。"""
+    cur = con.cursor()
+    if has_attached_vault(con):
+        try:
+            cur.execute("SET search_path = 'main,vault'")
+        except Exception:
+            pass
+    return cur
 
 
 _MIGRATIONS = (
@@ -23,7 +57,6 @@ _MIGRATIONS = (
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps5 DOUBLE",
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps10 DOUBLE",
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps20 DOUBLE",
-    "ALTER TABLE portfolio_positions ADD COLUMN IF NOT EXISTS entry_hfq_factor DOUBLE DEFAULT 1.0",
 )
 
 
@@ -34,6 +67,12 @@ def init_tables(con: duckdb.DuckDBPyConnection) -> None:
             con.execute(stmt)
     for stmt in _MIGRATIONS:
         con.execute(stmt)
+    if has_attached_vault(con):
+        init_vault_tables(con, catalog="vault")
+        migrate_legacy_vault_tables(con)
+    else:
+        # :memory: 连接未挂载 vault 时，在 main 中初始化沉淀表以保持单测 100% 兼容
+        init_vault_tables(con)
 
 
 def refresh_stock_pool(con: duckdb.DuckDBPyConnection) -> int:

@@ -120,7 +120,7 @@ def test_ex_dividend_factor_adjustment_prevents_false_stop_out():
             ('sh600001', 10.2, 10.6, 10.1, 10.5, 1e8, 200000, '2026-06-02');
         INSERT INTO portfolio_positions VALUES (
             'sh600001', '除权股', '光通信', '通信', '2026-06-01', 20.0, 1.0, 1000,
-            18.6, 18.6, 1400.0, 20.2, 0, FALSE, 'pocket_pivot', '2026-06-01'
+            18.6, 18.6, 1400.0, 20.2, 0, FALSE, 'pocket_pivot', '2026-06-01', '{}'
         );
     """)
     orders, kept = evaluate_open_positions(con, "2026-06-02")
@@ -148,8 +148,8 @@ def test_stateless_hold_days_time_stop_and_20cm_sell_limit_down():
 
     con.execute("""
         INSERT INTO portfolio_positions VALUES
-            ('sz300308', '创业板滞涨', '光通信', '通信', '2026-06-01', 100.0, 1.0, 500, 93.0, 93.0, 3500.0, 100.0, 0, FALSE, 'pocket_pivot', '2026-06-01'),
-            ('sh600001', '中段冲高股', '核聚变', '电力', '2026-06-01', 100.0, 1.0, 500, 93.0, 93.0, 3500.0, 100.0, 0, FALSE, 'pocket_pivot', '2026-06-01')
+            ('sz300308', '创业板滞涨', '光通信', '通信', '2026-06-01', 100.0, 1.0, 500, 93.0, 93.0, 3500.0, 100.0, 0, FALSE, 'pocket_pivot', '2026-06-01', '{}'),
+            ('sh600001', '中段冲高股', '核聚变', '电力', '2026-06-01', 100.0, 1.0, 500, 93.0, 93.0, 3500.0, 100.0, 0, FALSE, 'pocket_pivot', '2026-06-01', '{}')
     """)
     orders, kept = evaluate_open_positions(con, "2026-06-08")
     by_sym = {o["symbol"]: o for o in orders}

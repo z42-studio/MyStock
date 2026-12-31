@@ -91,9 +91,10 @@ def _close_ro_conns(db_path: str | None = None) -> None:
 
 
 def get_con(db_path: str) -> duckdb.DuckDBPyConnection:
-    """获取进程级复用的只读连接（受互斥锁保护，与写操作严格串行）。"""
+    """获取进程级复用的只读连接（受互斥锁保护，与写操作严格串行，并自动只读挂载 user_vault.db）。"""
     import gc
     import time
+    from core.db import open_readonly_connection
 
     abs_path = os.path.abspath(str(db_path))
     key = os.path.normcase(abs_path)
@@ -105,7 +106,7 @@ def get_con(db_path: str) -> duckdb.DuckDBPyConnection:
         last_err: Exception | None = None
         for attempt in range(4):
             try:
-                con = duckdb.connect(abs_path, read_only=True)
+                con = open_readonly_connection(abs_path)
                 state["ro_conns"][key] = con
                 return con
             except duckdb.ConnectionException as e:
@@ -3641,7 +3642,11 @@ def render_data_mgmt(db_path: str) -> None:
 
     # 内联二次确认
     if st.session_state.get("dm_confirm_init") and not running:
-        st.warning(f"⚠️ 初始化会**删除并重建**数据库，现有数据全部丢失：\n\n`{cur_db}`")
+        st.warning(
+            f"⚠️ 初始化会**删除并重建**行情与计算库：\n\n`{cur_db}`\n\n"
+            "🛡️ 你的不可再生沉淀数据（实盘账本、持仓、净值与历史涨跌停池）已独立保存于 `user_vault.db`，"
+            "删除前会自动抢救迁移并生成备份，不受本次重建影响。"
+        )
         cc1, cc2 = st.columns(2)
         if cc1.button("✅ 确认初始化", type="primary", use_container_width=True, key="dm_init_ok"):
             st.session_state.pop("dm_confirm_init", None)
@@ -3704,6 +3709,67 @@ def render_data_mgmt(db_path: str) -> None:
     if isinstance(dm_last_feed_sync, dict):
         _render_feed_sync_notice(dm_last_feed_sync)
 
+    st.divider()
+    st.markdown("#### 4. 沉淀数据保护（独立 `user_vault.db`，与行情库物理隔离）")
+    from core.vault import backup_vault, export_vault_archive, get_vault_stats
+
+    v_stats = get_vault_stats(cur_db)
+    if v_stats["exists"]:
+        if v_stats.get("locked"):
+            st.caption(
+                f"🛡️ 沉淀库：`{v_stats['vault_path']}`（{v_stats['size_mb']:.2f} MB）"
+                f" ｜ 后台任务写入中，完成后自动刷新表统计 ｜ 已存备份 **{v_stats['backup_count']}** 份"
+            )
+        else:
+            tbls = v_stats["tables"]
+            st.caption(
+                f"🛡️ 沉淀库：`{v_stats['vault_path']}`（{v_stats['size_mb']:.2f} MB）"
+                f" ｜ 交割账本 **{tbls.get('trades_ledger', 0)}** 笔"
+                f" ｜ 持仓 **{tbls.get('portfolio_positions', 0)}** 只"
+                f" ｜ 净值 **{tbls.get('account_nav_daily', 0)}** 天"
+                f" ｜ 涨跌停池 **{tbls.get('zt_pool_daily', 0) + tbls.get('dt_pool_daily', 0) + tbls.get('zbgc_pool_daily', 0)}** 条"
+                f" ｜ 已存备份 **{v_stats['backup_count']}** 份"
+            )
+    else:
+        st.caption(
+            f"🛡️ 沉淀库：`{v_stats['vault_path'] or '未配置'}`（尚未拆分，首次刷新数据、记账或点击下方按钮时自动无损迁移旧库数据）"
+        )
+        if os.path.exists(cur_db) and st.button(
+            "🔄 立即拆分迁移旧库沉淀数据",
+            use_container_width=True,
+            key="dm_vault_migrate",
+            disabled=running,
+        ):
+            try:
+                from core.db import init_tables
+                _run_db_write(cur_db, lambda wcon: init_tables(wcon))
+                st.success("已完成旧库沉淀数据拆分迁移至 `user_vault.db`。")
+                st.rerun()
+            except Exception as e:
+                st.error(f"拆分迁移失败：{e}")
+    vc1, vc2, vc3 = st.columns(3)
+    if vc1.button("💾 立即备份沉淀库", use_container_width=True, key="dm_vault_bk", disabled=running or not v_stats["exists"]):
+        try:
+            bk_p = backup_vault(cur_db, keep=7)
+            if bk_p:
+                st.success(f"沉淀库已备份至：`{bk_p}`（自动滚动保留最近 7 份）")
+            else:
+                st.info("沉淀库尚未创建，无需备份。")
+        except Exception as e:
+            st.error(f"备份失败：{e}")
+    if vc2.button("📦 导出标准 CSV 归档", use_container_width=True, key="dm_vault_csv", disabled=running or not v_stats["exists"]):
+        try:
+            exp = export_vault_archive(cur_db, fmt="csv")
+            st.success(f"已导出标准 CSV 归档至：`{exp['out_dir']}`")
+        except Exception as e:
+            st.error(f"导出 CSV 失败：{e}")
+    if vc3.button("📦 导出标准 Parquet 归档", use_container_width=True, key="dm_vault_pq", disabled=running or not v_stats["exists"]):
+        try:
+            exp = export_vault_archive(cur_db, fmt="parquet")
+            st.success(f"已导出标准 Parquet 归档至：`{exp['out_dir']}`")
+        except Exception as e:
+            st.error(f"导出 Parquet 失败：{e}")
+
     # ── 任务执行（侧边栏与页面按钮均已锁定状态下运行）──────────────────
     _TASK_LABELS = {
         "init": "tdx2db 全量初始化行情",
@@ -3750,9 +3816,20 @@ def render_data_mgmt(db_path: str) -> None:
                 _release_db_connections(cur_db)
                 if task == "init":
                     try:
+                        # 删除旧行情库前，先触发一次自动迁移抢救旧库内可能残留的沉淀表，并自动备份 user_vault.db
+                        if os.path.exists(cur_db):
+                            from core.db import get_connection
+                            try:
+                                _mcon = get_connection(cur_db)
+                                _mcon.close()
+                            except Exception:
+                                pass
+                        bk_p = backup_vault(cur_db, keep=7)
+                        if bk_p:
+                            st.info(f"🛡️ 已自动备份沉淀库至 `{bk_p.name}`")
                         if os.path.exists(cur_db):
                             os.remove(cur_db)
-                            st.info(f"已删除旧数据库 {cur_db}")
+                            st.info(f"已删除旧行情库 {cur_db}（沉淀库 user_vault.db 保持完好）")
                         removed = True
                     except Exception as e:
                         st.error(f"删除旧数据库失败（可能仍被占用）：{e}")
@@ -4076,6 +4153,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
     import datetime
     import time
     import yaml
+    from core.db import open_cursor
     from core.swing_backtest import run_walk_forward_backtest, select_whitelist_strategies
     from core.swing_ledger import (
         compute_ledger_attribution,
@@ -4237,7 +4315,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                 f" ｜ 单笔 1R **{last_reg.get('unit_risk_pct', 0.0):.2%}**{dd_txt}"
             )
 
-        cur = get_con(db_path).cursor()
+        cur = open_cursor(get_con(db_path))
         try:
             orders_df = cur.execute(
                 """
@@ -4284,7 +4362,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
     # ── Tab 2：活跃持仓与半自动记账 ──────────────────────────────────────
     with tab_pos:
-        cur = get_con(db_path).cursor()
+        cur = open_cursor(get_con(db_path))
         try:
             pos_df = cur.execute(
                 """
@@ -4436,7 +4514,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
     # ── Tab 3：实盘归因、滑点监控与回测成绩单 ────────────────────────────
     with tab_attr:
-        cur = get_con(db_path).cursor()
+        cur = open_cursor(get_con(db_path))
         try:
             attr = compute_ledger_attribution(
                 cur,

@@ -245,8 +245,14 @@ def list_db_objects(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=["name", "kind", "group"])
 
+    from core.vault import VAULT_TABLES
+
+    vault_set = set(VAULT_TABLES)
+
     def _classify(name: str, kind: str) -> str:
         low = str(name).lower()
+        if low in vault_set:
+            return "沉淀数据表 (user_vault)"
         if low.startswith("raw_") or low.startswith("v_") or "VIEW" in str(kind).upper():
             return "上游行情表 / 视图"
         return "本项目派生表"
