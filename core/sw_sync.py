@@ -111,14 +111,21 @@ def fetch_board_constituents(board_code: str, timeout: float = 15.0) -> list[str
 def sync_industry(
     con: duckdb.DuckDBPyConnection,
     sleep: float = 0.3,
+    min_success_ratio: float = 0.8,
 ) -> int:
-    """同步东财行业分类，返回写入个股数。"""
+    """同步东财行业分类，返回写入个股数。局部接口大面积失败时保留旧数据不清空。"""
+    from core.db import duckdb_transaction
+
     boards = fetch_industry_boards()
+    if not boards:
+        return 0
     rows: list[dict] = []
+    failed = 0
     for board_code, name in boards:
         try:
             codes = fetch_board_constituents(board_code)
         except Exception as exc:  # noqa: BLE001
+            failed += 1
             print(f"[industry] {name}({board_code}) 失败: {exc}")
             time.sleep(sleep)
             continue
@@ -127,14 +134,20 @@ def sync_industry(
             rows.append({"symbol": _to_prefixed(code), "industry_name": name})
         time.sleep(sleep)
 
-    if not rows:
+    success_ratio = (len(boards) - failed) / len(boards)
+    if not rows or success_ratio < min_success_ratio:
+        print(
+            f"[industry] 成功率过低 ({len(boards) - failed}/{len(boards)} = {success_ratio:.1%} < {min_success_ratio:.0%})，"
+            "已中止写入以保留现有 industry_member 映射。"
+        )
         return 0
 
     out = pd.DataFrame(rows).drop_duplicates("symbol")
-    con.execute("DELETE FROM industry_member")
-    con.register("_ind_mem", out)
-    try:
-        con.execute("INSERT INTO industry_member SELECT symbol, industry_name FROM _ind_mem")
-    finally:
-        con.unregister("_ind_mem")
+    with duckdb_transaction(con):
+        con.execute("DELETE FROM industry_member")
+        con.register("_ind_mem", out)
+        try:
+            con.execute("INSERT INTO industry_member SELECT symbol, industry_name FROM _ind_mem")
+        finally:
+            con.unregister("_ind_mem")
     return len(out)

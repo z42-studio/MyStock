@@ -865,30 +865,33 @@ def generate_daily_order_sheet(
     orders_df = pd.DataFrame(rows_out, columns=cols)
 
     if persist:
-        con.execute("DELETE FROM swing_order_sheet_daily WHERE as_of_date = CAST($1 AS DATE)", [t_str])
-        if not orders_df.empty:
-            con.register("_order_sheet_df", orders_df)
-            try:
-                con.execute("""
-                    INSERT INTO swing_order_sheet_daily (
-                        plan_for_date, as_of_date, order_side, priority_rank,
-                        symbol, name, primary_theme, action_reason, shares,
-                        ref_close_bfq, limit_low_bfq, limit_high_bfq, stop_price_bfq,
-                        planned_weight_pct, planned_risk_pct, expected_r,
-                        strategy, theme_stage_group, role_group
-                    )
-                    SELECT
-                        CAST(plan_for_date AS DATE), CAST(as_of_date AS DATE), order_side, priority_rank,
-                        symbol, name, primary_theme, action_reason, shares,
-                        ref_close_bfq, limit_low_bfq, limit_high_bfq, stop_price_bfq,
-                        planned_weight_pct, planned_risk_pct, expected_r,
-                        strategy, theme_stage_group, role_group
-                    FROM _order_sheet_df
-                """)
-            finally:
+        from core.db import duckdb_transaction
+
+        with duckdb_transaction(con):
+            con.execute("DELETE FROM swing_order_sheet_daily WHERE as_of_date = CAST($1 AS DATE)", [t_str])
+            if not orders_df.empty:
+                con.register("_order_sheet_df", orders_df)
                 try:
-                    con.unregister("_order_sheet_df")
-                except Exception:
-                    pass
+                    con.execute("""
+                        INSERT INTO swing_order_sheet_daily (
+                            plan_for_date, as_of_date, order_side, priority_rank,
+                            symbol, name, primary_theme, action_reason, shares,
+                            ref_close_bfq, limit_low_bfq, limit_high_bfq, stop_price_bfq,
+                            planned_weight_pct, planned_risk_pct, expected_r,
+                            strategy, theme_stage_group, role_group
+                        )
+                        SELECT
+                            CAST(plan_for_date AS DATE), CAST(as_of_date AS DATE), order_side, priority_rank,
+                            symbol, name, primary_theme, action_reason, shares,
+                            ref_close_bfq, limit_low_bfq, limit_high_bfq, stop_price_bfq,
+                            planned_weight_pct, planned_risk_pct, expected_r,
+                            strategy, theme_stage_group, role_group
+                        FROM _order_sheet_df
+                    """)
+                finally:
+                    try:
+                        con.unregister("_order_sheet_df")
+                    except Exception:
+                        pass
 
     return orders_df, regime

@@ -70,7 +70,7 @@ def _fmt_zttj(raw: Any) -> str:
     return "" if raw is None else str(raw)
 
 
-def _fetch_em_pool(endpoint: str, date_ymd: str, sort: str, timeout: float = 15.0) -> list[dict[str, Any]]:
+def _fetch_em_pool(endpoint: str, date_ymd: str, sort: str, timeout: float = 15.0) -> list[dict[str, Any]] | None:
     params = urllib.parse.urlencode({
         "ut": _EM_UT,
         "dpt": "wz.ztzt",
@@ -84,8 +84,10 @@ def _fetch_em_pool(endpoint: str, date_ymd: str, sort: str, timeout: float = 15.
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     data = payload.get("data") if isinstance(payload, dict) else None
-    pool = data.get("pool") if isinstance(data, dict) else None
-    return pool if isinstance(pool, list) else []
+    if not isinstance(data, dict):
+        return None
+    pool = data.get("pool")
+    return pool if isinstance(pool, list) else None
 
 
 def _parse_zt_pool(pool: list[dict[str, Any]], date_ymd: str) -> pd.DataFrame:
@@ -182,25 +184,25 @@ def _parse_zbgc_pool(pool: list[dict[str, Any]], date_ymd: str) -> pd.DataFrame:
 
 def _sync_zt(con: duckdb.DuckDBPyConnection, date: str) -> int:
     pool = _fetch_em_pool("getTopicZTPool", date, sort="fbt:asc")
-    out = _parse_zt_pool(pool, date)
-    if out.empty:
+    if pool is None:
         return 0
+    out = _parse_zt_pool(pool, date)
     return _insert(con, "zt_pool_daily", out, date)
 
 
 def _sync_dt(con: duckdb.DuckDBPyConnection, date: str) -> int:
     pool = _fetch_em_pool("getTopicDTPool", date, sort="fund:asc")
-    out = _parse_dt_pool(pool, date)
-    if out.empty:
+    if pool is None:
         return 0
+    out = _parse_dt_pool(pool, date)
     return _insert(con, "dt_pool_daily", out, date)
 
 
 def _sync_zbgc(con: duckdb.DuckDBPyConnection, date: str) -> int:
     pool = _fetch_em_pool("getTopicZBPool", date, sort="fbt:asc")
-    out = _parse_zbgc_pool(pool, date)
-    if out.empty:
+    if pool is None:
         return 0
+    out = _parse_zbgc_pool(pool, date)
     return _insert(con, "zbgc_pool_daily", out, date)
 
 
@@ -211,15 +213,21 @@ def _to_date(date: str) -> str:
 
 
 def _insert(con: duckdb.DuckDBPyConnection, table: str, df: pd.DataFrame, date: str) -> int:
-    """幂等写入：先删当日再插入（避免 PK 冲突）。"""
+    """幂等写入：事务内先删当日再按 symbol 去重后插入（空池亦清空旧行）。"""
+    from core.db import duckdb_transaction
+
     iso = _to_date(date)
-    con.execute(f"DELETE FROM {table} WHERE trade_date = CAST($1 AS DATE)", [iso])
-    con.register("_tmp_pool", df)
-    try:
-        con.execute(f"INSERT INTO {table} SELECT * FROM _tmp_pool")
-    finally:
-        con.unregister("_tmp_pool")
-    return len(df)
+    clean_df = df.drop_duplicates(subset=["symbol"], keep="last").reset_index(drop=True) if not df.empty else df
+    with duckdb_transaction(con):
+        con.execute(f"DELETE FROM {table} WHERE trade_date = CAST($1 AS DATE)", [iso])
+        if clean_df.empty:
+            return 0
+        con.register("_tmp_pool", clean_df)
+        try:
+            con.execute(f"INSERT INTO {table} SELECT * FROM _tmp_pool")
+        finally:
+            con.unregister("_tmp_pool")
+    return len(clean_df)
 
 
 def sync_pools(con: duckdb.DuckDBPyConnection, date: str) -> dict[str, int]:

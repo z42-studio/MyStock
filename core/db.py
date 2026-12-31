@@ -1,3 +1,4 @@
+import contextlib
 import duckdb
 from pathlib import Path
 
@@ -7,6 +8,28 @@ from core.vault import (
     init_vault_tables,
     migrate_legacy_vault_tables,
 )
+
+
+@contextlib.contextmanager
+def duckdb_transaction(con: duckdb.DuckDBPyConnection):
+    """Wrap multi-statement writes in an atomic DuckDB transaction (safe if already inside one)."""
+    started = False
+    try:
+        con.execute("BEGIN TRANSACTION")
+        started = True
+    except duckdb.TransactionException:
+        started = False
+    try:
+        yield con
+        if started:
+            con.execute("COMMIT")
+    except Exception:
+        if started:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
 
 _SQL_CREATE = (Path(__file__).parent.parent / "sql" / "01_create_tables.sql").read_text(encoding="utf-8")
 
@@ -86,13 +109,14 @@ def refresh_stock_pool(con: duckdb.DuckDBPyConnection) -> int:
     Sanxianhong applies its own ST/delisted filter at query time.
     Call after raw_symbol_name or raw_symbol_class is updated. Returns pool size.
     """
-    con.execute("DELETE FROM stock_pool")
-    con.execute("""
-        INSERT INTO stock_pool (symbol, name)
-        SELECT s.symbol, n.name
-        FROM raw_symbol_class s
-        JOIN raw_symbol_name n ON n.symbol = s.symbol
-        WHERE s.class = 'stock'
-    """)
+    with duckdb_transaction(con):
+        con.execute("DELETE FROM stock_pool")
+        con.execute("""
+            INSERT INTO stock_pool (symbol, name)
+            SELECT s.symbol, n.name
+            FROM raw_symbol_class s
+            JOIN raw_symbol_name n ON n.symbol = s.symbol
+            WHERE s.class = 'stock'
+        """)
     row = con.execute("SELECT COUNT(*) FROM stock_pool").fetchone()
     return row[0] if row else 0

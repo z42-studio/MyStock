@@ -699,7 +699,49 @@ def run_walk_forward_backtest(
         """,
         params,
     ).df()
+    def _ensure_attr3d_table() -> None:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS strategy_eval_attribution_3d (
+                eval_mode           VARCHAR NOT NULL,
+                split_tag           VARCHAR NOT NULL,
+                strategy            VARCHAR NOT NULL,
+                theme_stage_group   VARCHAR NOT NULL,
+                role_group          VARCHAR NOT NULL,
+                filled_trades       INTEGER,
+                win_rate_pct        DOUBLE,
+                payoff_ratio        DOUBLE,
+                expectancy_r        DOUBLE,
+                avg_hold_days       DOUBLE,
+                split_date          DATE,
+                updated_at          TIMESTAMP,
+                PRIMARY KEY (eval_mode, split_tag, strategy, theme_stage_group, role_group)
+            )
+        """)
+
+    def _clear_eval_scope() -> None:
+        if strategies:
+            ph_s = ", ".join(["?"] * len(strategies))
+            con.execute(
+                f"DELETE FROM strategy_eval_summary WHERE eval_mode = ? AND strategy IN ({ph_s})",
+                [effective_mode, *strategies],
+            )
+            if mode == "dragon_ab":
+                con.execute(
+                    f"DELETE FROM strategy_eval_attribution_3d WHERE eval_mode = ? AND strategy IN ({ph_s})",
+                    [effective_mode, *strategies],
+                )
+        else:
+            con.execute("DELETE FROM strategy_eval_summary WHERE eval_mode = ?", [effective_mode])
+            if mode == "dragon_ab":
+                con.execute("DELETE FROM strategy_eval_attribution_3d WHERE eval_mode = ?", [effective_mode])
+
     if sig_df.empty:
+        if save_summary:
+            from core.db import duckdb_transaction
+            if mode == "dragon_ab":
+                _ensure_attr3d_table()
+            with duckdb_transaction(con):
+                _clear_eval_scope()
         _report(1.0, "无满足条件的信号")
         return pd.DataFrame(), []
 
@@ -732,6 +774,12 @@ def run_walk_forward_backtest(
                     keep_mask.append(True)
             sig_df = sig_df.loc[keep_mask].reset_index(drop=True)
             if sig_df.empty:
+                if save_summary:
+                    from core.db import duckdb_transaction
+                    if mode == "dragon_ab":
+                        _ensure_attr3d_table()
+                    with duckdb_transaction(con):
+                        _clear_eval_scope()
                 _report(1.0, "启用中线牛熊开关后无放行信号")
                 return pd.DataFrame(), []
 
@@ -929,81 +977,69 @@ def run_walk_forward_backtest(
     non_empty = [f for f in frames if not f.empty]
     summary_df = pd.concat(non_empty, ignore_index=True) if non_empty else pd.DataFrame()
 
-    if save_summary and not summary_df.empty:
-        _report(0.97, "正在写入 strategy_eval_summary 成绩单...")
-        con.execute("DELETE FROM strategy_eval_summary WHERE eval_mode = $1", [effective_mode])
-        out = summary_df.copy()
-        out["updated_at"] = datetime.now()
-        con.register("_eval_sum_df", out)
-        try:
-            con.execute("""
-                INSERT INTO strategy_eval_summary (
-                    eval_mode, split_tag, strategy, pattern_family, bucket_filter,
-                    signals_cnt, filled_trades, unfillable_cnt, unfillable_rate_pct,
-                    skipped_gap_cnt, win_rate_pct, payoff_ratio, expectancy_r,
-                    max_consec_losses, avg_hold_days, split_date, updated_at
-                )
-                SELECT
-                    eval_mode, split_tag, strategy, pattern_family, bucket_filter,
-                    signals_cnt, filled_trades, unfillable_cnt, unfillable_rate_pct,
-                    skipped_gap_cnt, win_rate_pct, payoff_ratio, expectancy_r,
-                    max_consec_losses, avg_hold_days, CAST(split_date AS DATE), updated_at
-                FROM _eval_sum_df
-            """)
-        finally:
-            try:
-                con.unregister("_eval_sum_df")
-            except Exception:
-                pass
+    if save_summary:
+        from core.db import duckdb_transaction
 
-        # dragon_ab / dragon_ab_gated 额外落库三维场景归因表（先删后插，保证多次重跑零累积）
+        _report(0.97, "正在写入 strategy_eval_summary 成绩单...")
         if mode == "dragon_ab":
-            con.execute("""
-                CREATE TABLE IF NOT EXISTS strategy_eval_attribution_3d (
-                    eval_mode           VARCHAR NOT NULL,
-                    split_tag           VARCHAR NOT NULL,
-                    strategy            VARCHAR NOT NULL,
-                    theme_stage_group   VARCHAR NOT NULL,
-                    role_group          VARCHAR NOT NULL,
-                    filled_trades       INTEGER,
-                    win_rate_pct        DOUBLE,
-                    payoff_ratio        DOUBLE,
-                    expectancy_r        DOUBLE,
-                    avg_hold_days       DOUBLE,
-                    split_date          DATE,
-                    updated_at          TIMESTAMP,
-                    PRIMARY KEY (eval_mode, split_tag, strategy, theme_stage_group, role_group)
-                )
-            """)
-            attr_frames = [
-                summarize_attribution_3d(is_trades, eval_mode=effective_mode, split_tag="IS", split_date=split_date),
-                summarize_attribution_3d(oos_trades, eval_mode=effective_mode, split_tag="OOS", split_date=split_date),
-                summarize_attribution_3d(all_trades, eval_mode=effective_mode, split_tag="ALL", split_date=split_date),
-            ]
-            attr_non_empty = [f for f in attr_frames if not f.empty]
-            con.execute("DELETE FROM strategy_eval_attribution_3d WHERE eval_mode = $1", [effective_mode])
-            if attr_non_empty:
-                attr_df = pd.concat(attr_non_empty, ignore_index=True)
-                attr_df["updated_at"] = datetime.now()
-                con.register("_eval_attr3d_df", attr_df)
+            _ensure_attr3d_table()
+        with duckdb_transaction(con):
+            _clear_eval_scope()
+            if not summary_df.empty:
+                out = summary_df.copy()
+                out["updated_at"] = datetime.now()
+                con.register("_eval_sum_df", out)
                 try:
                     con.execute("""
-                        INSERT INTO strategy_eval_attribution_3d (
-                            eval_mode, split_tag, strategy, theme_stage_group, role_group,
-                            filled_trades, win_rate_pct, payoff_ratio, expectancy_r,
-                            avg_hold_days, split_date, updated_at
+                        INSERT INTO strategy_eval_summary (
+                            eval_mode, split_tag, strategy, pattern_family, bucket_filter,
+                            signals_cnt, filled_trades, unfillable_cnt, unfillable_rate_pct,
+                            skipped_gap_cnt, win_rate_pct, payoff_ratio, expectancy_r,
+                            max_consec_losses, avg_hold_days, split_date, updated_at
                         )
                         SELECT
-                            eval_mode, split_tag, strategy, theme_stage_group, role_group,
-                            filled_trades, win_rate_pct, payoff_ratio, expectancy_r,
-                            avg_hold_days, CAST(split_date AS DATE), updated_at
-                        FROM _eval_attr3d_df
+                            eval_mode, split_tag, strategy, pattern_family, bucket_filter,
+                            signals_cnt, filled_trades, unfillable_cnt, unfillable_rate_pct,
+                            skipped_gap_cnt, win_rate_pct, payoff_ratio, expectancy_r,
+                            max_consec_losses, avg_hold_days, CAST(split_date AS DATE), updated_at
+                        FROM _eval_sum_df
                     """)
                 finally:
                     try:
-                        con.unregister("_eval_attr3d_df")
+                        con.unregister("_eval_sum_df")
                     except Exception:
                         pass
+
+            # dragon_ab / dragon_ab_gated 额外落库三维场景归因表（先删后插，保证多次重跑零累积）
+            if mode == "dragon_ab":
+                attr_frames = [
+                    summarize_attribution_3d(is_trades, eval_mode=effective_mode, split_tag="IS", split_date=split_date),
+                    summarize_attribution_3d(oos_trades, eval_mode=effective_mode, split_tag="OOS", split_date=split_date),
+                    summarize_attribution_3d(all_trades, eval_mode=effective_mode, split_tag="ALL", split_date=split_date),
+                ]
+                attr_non_empty = [f for f in attr_frames if not f.empty]
+                if attr_non_empty:
+                    attr_df = pd.concat(attr_non_empty, ignore_index=True)
+                    attr_df["updated_at"] = datetime.now()
+                    con.register("_eval_attr3d_df", attr_df)
+                    try:
+                        con.execute("""
+                            INSERT INTO strategy_eval_attribution_3d (
+                                eval_mode, split_tag, strategy, theme_stage_group, role_group,
+                                filled_trades, win_rate_pct, payoff_ratio, expectancy_r,
+                                avg_hold_days, split_date, updated_at
+                            )
+                            SELECT
+                                eval_mode, split_tag, strategy, theme_stage_group, role_group,
+                                filled_trades, win_rate_pct, payoff_ratio, expectancy_r,
+                                avg_hold_days, CAST(split_date AS DATE), updated_at
+                            FROM _eval_attr3d_df
+                        """)
+                    finally:
+                        try:
+                            con.unregister("_eval_attr3d_df")
+                        except Exception:
+                            pass
 
     _report(1.0, f"样本外回测完成（共评估 {len(all_trades):,} 笔信号）")
     return summary_df, all_trades

@@ -16,6 +16,7 @@ from typing import Any
 import duckdb
 import pandas as pd
 
+from core.db import duckdb_transaction
 from core.swing_portfolio import is_drawdown_halved
 
 
@@ -84,73 +85,79 @@ def record_buy_fill(
     trade_id = trade_id or f"B-{d_str.replace('-', '')}-{symbol}-{uuid.uuid4().hex[:6]}"
     now_ts = datetime.now()
 
-    con.execute(
-        """
-        INSERT INTO trades_ledger (
-            trade_id, trade_date, symbol, name, side,
-            planned_price, actual_fill_price, shares, commission_tax,
-            slippage_bps, realized_pnl_yuan, realized_r, exit_reason,
-            primary_theme, entry_strategy, strategy,
-            theme_stage_group, role_group, created_at
-        ) VALUES (
-            $1, CAST($2 AS DATE), $3, $4, 'BUY',
-            $5, $6, $7, $8,
-            $9, NULL, NULL, '',
-            $10, $11, $11,
-            $12, $13, $14
-        )
-        """,
-        [
-            trade_id, d_str, symbol, name, plan_px, fill_px, qty, comm,
-            slip_bps, primary_theme, strat_s, stg_grp, r_grp, now_ts,
-        ],
-    )
+    with duckdb_transaction(con):
+        if trade_id:
+            dup = con.execute("SELECT 1 FROM trades_ledger WHERE trade_id = $1 LIMIT 1", [trade_id]).fetchone()
+            if dup is not None:
+                return {"trade_id": trade_id, "side": "BUY", "symbol": symbol, "shares": qty, "skipped_duplicate": True}
 
-    existing = con.execute(
-        "SELECT entry_price_bfq, shares, init_stop_bfq, current_stop_bfq, risk_1r_yuan, highest_close_bfq "
-        "FROM portfolio_positions WHERE symbol = $1",
-        [symbol],
-    ).fetchone()
-
-    if existing is None:
         con.execute(
             """
-            INSERT INTO portfolio_positions (
-                symbol, name, primary_theme, industry_name,
-                entry_date, entry_price_bfq, entry_hfq_factor, shares,
-                init_stop_bfq, current_stop_bfq, risk_1r_yuan,
-                highest_close_bfq, holding_days, is_leader_mode,
-                entry_strategy, strategy, theme_stage_group, role_group, updated_date
+            INSERT INTO trades_ledger (
+                trade_id, trade_date, symbol, name, side,
+                planned_price, actual_fill_price, shares, commission_tax,
+                slippage_bps, realized_pnl_yuan, realized_r, exit_reason,
+                primary_theme, entry_strategy, strategy,
+                theme_stage_group, role_group, created_at
             ) VALUES (
-                $1, $2, $3, $4,
-                CAST($5 AS DATE), $6, $7, $8,
-                $9, $9, $10,
-                $6, 0, FALSE,
-                $11, $11, $12, $13, CAST($5 AS DATE)
+                $1, CAST($2 AS DATE), $3, $4, 'BUY',
+                $5, $6, $7, $8,
+                $9, NULL, NULL, '',
+                $10, $11, $11,
+                $12, $13, $14
             )
             """,
-            [symbol, name, primary_theme, industry_name, d_str, fill_px, hfq_fac, qty, stop_px, risk_1r, strat_s, stg_grp, r_grp],
+            [
+                trade_id, d_str, symbol, name, plan_px, fill_px, qty, comm,
+                slip_bps, primary_theme, strat_s, stg_grp, r_grp, now_ts,
+            ],
         )
-    else:
-        old_px, old_sh, old_init, old_cur, old_r, old_hi = existing
-        new_sh = int(old_sh) + qty
-        avg_px = round((float(old_px) * int(old_sh) + fill_px * qty) / new_sh, 4)
-        new_cur = max(float(old_cur), stop_px)
-        new_r = round(float(old_r) + risk_1r, 2)
-        new_hi = max(float(old_hi or old_px), fill_px)
-        con.execute(
-            """
-            UPDATE portfolio_positions
-            SET entry_price_bfq = $2, shares = $3, current_stop_bfq = $4,
-                risk_1r_yuan = $5, highest_close_bfq = $6, updated_date = CAST($7 AS DATE),
-                entry_strategy = CASE WHEN COALESCE(entry_strategy, '') = '' THEN $8 ELSE entry_strategy END,
-                strategy = CASE WHEN COALESCE(strategy, '') = '' THEN $8 ELSE strategy END,
-                theme_stage_group = CASE WHEN COALESCE(theme_stage_group, 'UNMAPPED') = 'UNMAPPED' THEN $9 ELSE theme_stage_group END,
-                role_group = CASE WHEN COALESCE(role_group, 'UNMAPPED') = 'UNMAPPED' THEN $10 ELSE role_group END
-            WHERE symbol = $1
-            """,
-            [symbol, avg_px, new_sh, new_cur, new_r, new_hi, d_str, strat_s, stg_grp, r_grp],
-        )
+
+        existing = con.execute(
+            "SELECT entry_price_bfq, shares, init_stop_bfq, current_stop_bfq, risk_1r_yuan, highest_close_bfq "
+            "FROM portfolio_positions WHERE symbol = $1",
+            [symbol],
+        ).fetchone()
+
+        if existing is None:
+            con.execute(
+                """
+                INSERT INTO portfolio_positions (
+                    symbol, name, primary_theme, industry_name,
+                    entry_date, entry_price_bfq, entry_hfq_factor, shares,
+                    init_stop_bfq, current_stop_bfq, risk_1r_yuan,
+                    highest_close_bfq, holding_days, is_leader_mode,
+                    entry_strategy, strategy, theme_stage_group, role_group, updated_date
+                ) VALUES (
+                    $1, $2, $3, $4,
+                    CAST($5 AS DATE), $6, $7, $8,
+                    $9, $9, $10,
+                    $6, 0, FALSE,
+                    $11, $11, $12, $13, CAST($5 AS DATE)
+                )
+                """,
+                [symbol, name, primary_theme, industry_name, d_str, fill_px, hfq_fac, qty, stop_px, risk_1r, strat_s, stg_grp, r_grp],
+            )
+        else:
+            old_px, old_sh, old_init, old_cur, old_r, old_hi = existing
+            new_sh = int(old_sh) + qty
+            avg_px = round((float(old_px) * int(old_sh) + fill_px * qty) / new_sh, 4)
+            new_cur = max(float(old_cur), stop_px)
+            new_r = round(float(old_r) + risk_1r, 2)
+            new_hi = max(float(old_hi or old_px), fill_px)
+            con.execute(
+                """
+                UPDATE portfolio_positions
+                SET entry_price_bfq = $2, shares = $3, current_stop_bfq = $4,
+                    risk_1r_yuan = $5, highest_close_bfq = $6, updated_date = CAST($7 AS DATE),
+                    entry_strategy = CASE WHEN COALESCE(entry_strategy, '') = '' THEN $8 ELSE entry_strategy END,
+                    strategy = CASE WHEN COALESCE(strategy, '') = '' THEN $8 ELSE strategy END,
+                    theme_stage_group = CASE WHEN COALESCE(theme_stage_group, 'UNMAPPED') = 'UNMAPPED' THEN $9 ELSE theme_stage_group END,
+                    role_group = CASE WHEN COALESCE(role_group, 'UNMAPPED') = 'UNMAPPED' THEN $10 ELSE role_group END
+                WHERE symbol = $1
+                """,
+                [symbol, avg_px, new_sh, new_cur, new_r, new_hi, d_str, strat_s, stg_grp, r_grp],
+            )
 
     return {
         "trade_id": trade_id,
@@ -236,38 +243,44 @@ def record_sell_fill(
     strat_s = str(strat or "")
     stg_s = str(stg_grp or "UNMAPPED")
     role_s = str(r_grp or "UNMAPPED")
-    con.execute(
-        """
-        INSERT INTO trades_ledger (
-            trade_id, trade_date, symbol, name, side,
-            planned_price, actual_fill_price, shares, commission_tax,
-            slippage_bps, realized_pnl_yuan, realized_r, exit_reason,
-            primary_theme, entry_strategy, strategy,
-            theme_stage_group, role_group, created_at
-        ) VALUES (
-            $1, CAST($2 AS DATE), $3, $4, 'SELL',
-            $5, $6, $7, $8,
-            $9, $10, $11, $12,
-            $13, $14, $14,
-            $15, $16, $17
-        )
-        """,
-        [
-            trade_id, d_str, symbol, str(nm or ""), plan_px, fill_px, sell_qty, comm_tax,
-            slip_bps, realized_pnl, realized_r, exit_reason, str(th or ""), strat_s,
-            stg_s, role_s, now_ts,
-        ],
-    )
+    with duckdb_transaction(con):
+        if trade_id:
+            dup = con.execute("SELECT 1 FROM trades_ledger WHERE trade_id = $1 LIMIT 1", [trade_id]).fetchone()
+            if dup is not None:
+                return {"trade_id": trade_id, "side": "SELL", "symbol": symbol, "shares": qty, "skipped_duplicate": True}
 
-    rem_sh = held_sh - sell_qty
-    if rem_sh <= 0:
-        con.execute("DELETE FROM portfolio_positions WHERE symbol = $1", [symbol])
-    else:
-        rem_risk = round(float(risk_1r) * (rem_sh / held_sh), 2)
         con.execute(
-            "UPDATE portfolio_positions SET shares = $2, risk_1r_yuan = $3, updated_date = CAST($4 AS DATE) WHERE symbol = $1",
-            [symbol, rem_sh, rem_risk, d_str],
+            """
+            INSERT INTO trades_ledger (
+                trade_id, trade_date, symbol, name, side,
+                planned_price, actual_fill_price, shares, commission_tax,
+                slippage_bps, realized_pnl_yuan, realized_r, exit_reason,
+                primary_theme, entry_strategy, strategy,
+                theme_stage_group, role_group, created_at
+            ) VALUES (
+                $1, CAST($2 AS DATE), $3, $4, 'SELL',
+                $5, $6, $7, $8,
+                $9, $10, $11, $12,
+                $13, $14, $14,
+                $15, $16, $17
+            )
+            """,
+            [
+                trade_id, d_str, symbol, str(nm or ""), plan_px, fill_px, sell_qty, comm_tax,
+                slip_bps, realized_pnl, realized_r, exit_reason, str(th or ""), strat_s,
+                stg_s, role_s, now_ts,
+            ],
         )
+
+        rem_sh = held_sh - sell_qty
+        if rem_sh <= 0:
+            con.execute("DELETE FROM portfolio_positions WHERE symbol = $1", [symbol])
+        else:
+            rem_risk = round(float(risk_1r) * (rem_sh / held_sh), 2)
+            con.execute(
+                "UPDATE portfolio_positions SET shares = $2, risk_1r_yuan = $3, updated_date = CAST($4 AS DATE) WHERE symbol = $1",
+                [symbol, rem_sh, rem_risk, d_str],
+            )
 
     return {
         "trade_id": trade_id,
@@ -350,16 +363,17 @@ def snapshot_daily_nav(
         daily_ret = 0.0
     dd = round((equity / peak_eq - 1.0), 4) if peak_eq > 0 else 0.0
 
-    con.execute("DELETE FROM account_nav_daily WHERE trade_date = CAST($1 AS DATE)", [d_str])
-    con.execute(
-        """
-        INSERT INTO account_nav_daily (
-            trade_date, equity_yuan, cash_yuan, market_value_yuan,
-            exposure_pct, daily_return_pct, peak_equity_yuan, drawdown_pct, open_positions
-        ) VALUES (CAST($1 AS DATE), $2, $3, $4, $5, $6, $7, $8, $9)
-        """,
-        [d_str, equity, round(float(cash_yuan), 2), round(mv, 2), exposure, daily_ret, round(peak_eq, 2), dd, int(len(pos_df))],
-    )
+    with duckdb_transaction(con):
+        con.execute("DELETE FROM account_nav_daily WHERE trade_date = CAST($1 AS DATE)", [d_str])
+        con.execute(
+            """
+            INSERT INTO account_nav_daily (
+                trade_date, equity_yuan, cash_yuan, market_value_yuan,
+                exposure_pct, daily_return_pct, peak_equity_yuan, drawdown_pct, open_positions
+            ) VALUES (CAST($1 AS DATE), $2, $3, $4, $5, $6, $7, $8, $9)
+            """,
+            [d_str, equity, round(float(cash_yuan), 2), round(mv, 2), exposure, daily_ret, round(peak_eq, 2), dd, int(len(pos_df))],
+        )
     return {
         "trade_date": d_str,
         "equity_yuan": equity,

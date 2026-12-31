@@ -284,13 +284,15 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                     q_sh = qc3.number_input("实际股数", min_value=100, value=def_sh, step=100, key="sw_qbuy_sh")
                     qc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
                     if qc4.button("✅ 一键记入买入", use_container_width=True, key="sw_qbuy_btn", disabled=sw_running):
+                        q_sym = str(q_row["代码"]).strip()
+                        q_tid = f"OS-{q_date.isoformat().replace('-', '')}-{q_sym}"
                         try:
-                            _run_db_write(
+                            res = _run_db_write(
                                 db_path,
                                 lambda wcon: record_buy_fill(
                                     wcon,
                                     trade_date=q_date.isoformat(),
-                                    symbol=str(q_row["代码"]),
+                                    symbol=q_sym,
                                     name=str(q_row["名称"] or ""),
                                     shares=int(q_sh),
                                     actual_fill_price=float(q_px),
@@ -298,15 +300,19 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                                     init_stop_bfq=def_stop,
                                     primary_theme=str(q_row["主线题材"] or ""),
                                     entry_strategy=str(q_row["_strategy"] or ""),
+                                    trade_id=q_tid,
                                     theme_stage_group=str(q_row["_theme_stage_group"] or "UNMAPPED"),
                                     role_group=str(q_row["_role_group"] or "UNMAPPED"),
                                 ),
                             )
-                            st.success(
-                                f"已记入买入 {q_row['代码']} {int(q_sh)} 股 @ {q_px:.2f}"
-                                f"（阶段=`{q_row['_theme_stage_group']}` / 角色=`{q_row['_role_group']}`）"
-                            )
-                            st.rerun()
+                            if res.get("skipped_duplicate"):
+                                st.warning(f"该指令单买入已记录（`{q_tid}`），已自动跳过重复记账。")
+                            else:
+                                st.success(
+                                    f"已记入买入 {q_sym} {int(q_sh)} 股 @ {q_px:.2f}"
+                                    f"（阶段=`{q_row['_theme_stage_group']}` / 角色=`{q_row['_role_group']}`）"
+                                )
+                                st.rerun()
                         except Exception as e:
                             st.error(f"一键记账失败：{e}")
 
@@ -375,8 +381,9 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                         eff_strat = matched_meta.get("strategy", "")
                         eff_stg = matched_meta.get("theme_stage_group", "UNMAPPED")
                         eff_role = matched_meta.get("role_group", "UNMAPPED")
+                        b_tid = f"UI-B-{b_date.isoformat().replace('-', '')}-{sym_clean}-{int(b_shares)}-{float(b_px):.4f}"
                         try:
-                            _run_db_write(
+                            res = _run_db_write(
                                 db_path,
                                 lambda wcon: record_buy_fill(
                                     wcon,
@@ -388,12 +395,16 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                                     init_stop_bfq=float(b_stop),
                                     primary_theme=eff_theme,
                                     entry_strategy=eff_strat,
+                                    trade_id=b_tid,
                                     theme_stage_group=eff_stg,
                                     role_group=eff_role,
                                 ),
                             )
-                            st.success(f"已记入买入 {sym_clean} {int(b_shares)} 股 @ {b_px:.2f}")
-                            st.rerun()
+                            if res.get("skipped_duplicate"):
+                                st.warning(f"相同买入成交已记录（`{b_tid}`），已自动跳过重复记账。")
+                            else:
+                                st.success(f"已记入买入 {sym_clean} {int(b_shares)} 股 @ {b_px:.2f}")
+                                st.rerun()
                         except Exception as e:
                             st.error(f"记账失败：{e}")
 
@@ -415,23 +426,29 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                     if not s_sym.strip():
                         st.warning("请填写股票代码")
                     else:
+                        s_sym_clean = s_sym.strip()
+                        s_tid = f"UI-S-{s_date.isoformat().replace('-', '')}-{s_sym_clean}-{int(s_shares)}-{float(s_px):.4f}"
                         try:
                             res = _run_db_write(
                                 db_path,
                                 lambda wcon: record_sell_fill(
                                     wcon,
                                     trade_date=s_date.isoformat(),
-                                    symbol=s_sym.strip(),
+                                    symbol=s_sym_clean,
                                     shares=int(s_shares),
                                     actual_fill_price=float(s_px),
                                     exit_reason=s_reason,
+                                    trade_id=s_tid,
                                 ),
                             )
-                            st.success(
-                                f"已记入卖出 {s_sym.strip()}，净盈亏 {res['realized_pnl_yuan']:+.2f} 元"
-                                f"（实现 R = {res['realized_r']}）"
-                            )
-                            st.rerun()
+                            if res.get("skipped_duplicate"):
+                                st.warning(f"相同卖出成交已记录（`{s_tid}`），已自动跳过重复记账。")
+                            else:
+                                st.success(
+                                    f"已记入卖出 {s_sym_clean}，净盈亏 {res['realized_pnl_yuan']:+.2f} 元"
+                                    f"（实现 R = {res['realized_r']}）"
+                                )
+                                st.rerun()
                         except Exception as e:
                             st.error(f"记账失败：{e}")
 

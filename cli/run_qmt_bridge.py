@@ -210,8 +210,10 @@ def main(
         held_xt_map = {to_xt_code(str(r[0])): str(r[0]) for r in held_rows if to_xt_code(str(r[0]))}
         synced = 0
         skipped = 0
+        import hashlib
+
         today_s = pd.Timestamp.now().strftime("%Y-%m-%d")
-        for idx, tr in enumerate(trades):
+        for tr in trades:
             xc = str(getattr(tr, "stock_code", ""))
             side = "BUY" if getattr(tr, "order_type", None) == xtconstant.STOCK_BUY else "SELL"
             qty = int(getattr(tr, "traded_volume", 0))
@@ -225,11 +227,27 @@ def main(
                 skipped += 1
                 continue
             sym = str(plan_r["symbol"]) if plan_r is not None else held_xt_map.get(xc, xc)
-            broker_tid = str(getattr(tr, "traded_id", "") or getattr(tr, "order_id", "") or idx).strip()
-            det_tid = f"QMT-{today_s.replace('-', '')}-{side[0]}-{xc}-{broker_tid}"
+            raw_tdate = str(getattr(tr, "trade_date", "") or "").strip()
+            raw_ttime = getattr(tr, "traded_time", "")
+            if len(raw_tdate) == 8 and raw_tdate.isdigit():
+                fill_date_s = f"{raw_tdate[:4]}-{raw_tdate[4:6]}-{raw_tdate[6:8]}"
+            elif len(raw_tdate) >= 10 and raw_tdate[4] == "-":
+                fill_date_s = raw_tdate[:10]
+            elif isinstance(raw_ttime, (int, float)) and raw_ttime > 1_000_000_000:
+                fill_date_s = pd.Timestamp(raw_ttime, unit="s", tz="Asia/Shanghai").strftime("%Y-%m-%d")
+            else:
+                fill_date_s = today_s
+            traded_id = str(getattr(tr, "traded_id", "") or "").strip()
+            if traded_id:
+                broker_tid = traded_id
+            else:
+                order_id = str(getattr(tr, "order_id", "") or "").strip()
+                fp_raw = f"{fill_date_s}|{side}|{xc}|{order_id}|{qty}|{px:.4f}|{raw_ttime}"
+                broker_tid = "FP" + hashlib.sha1(fp_raw.encode("utf-8")).hexdigest()[:12]
+            det_tid = f"QMT-{fill_date_s.replace('-', '')}-{side[0]}-{xc}-{broker_tid}"
             if side == "BUY":
                 res = record_buy_fill(
-                    con, trade_date=today_s, symbol=sym,
+                    con, trade_date=fill_date_s, symbol=sym,
                     name=str(plan_r["name"]) if plan_r is not None else "",
                     shares=qty, actual_fill_price=px,
                     planned_price=float(plan_r["ref_close_bfq"]) if plan_r is not None else px,
@@ -242,7 +260,7 @@ def main(
                     skipped += 1
                     continue
                 res = record_sell_fill(
-                    con, trade_date=today_s, symbol=sym, shares=qty, actual_fill_price=px,
+                    con, trade_date=fill_date_s, symbol=sym, shares=qty, actual_fill_price=px,
                     planned_price=float(plan_r["ref_close_bfq"]) if plan_r is not None else px,
                     exit_reason=str(plan_r["action_reason"] or "QMT_SYNC") if plan_r is not None else "QMT_SYNC",
                     trade_id=det_tid,
