@@ -131,39 +131,53 @@ def load_gap_stress_snapshot(
     """加载 target_date 当日全市场合格个股的 49 日收盘和与 250 日高低边界快照（便于缓存复用）。
 
     使用独立 cursor 避免 Streamlit 并发 rerun 共享同一 DuckDB 连接时结果集串台；
-    同时将回看窗口收敛至 750 自然日（约 500 交易日，远大于 250 交易日需求），避免全表扫描 1990 年至今历史。
+    先筛选当日有有效成交的合格标的，再在 450 自然日窗口内倒序截取每只股最近 250 根 K 线
+    做单遍 GROUP BY 聚合，避免对全窗口数百万行逐行计算 4 个 250 日滚动窗口函数。
     """
     cur = con.cursor()
     try:
         return cur.execute(
             """
-            WITH stock_hist AS (
-                SELECT
-                    q.date                                                                   AS trade_date,
-                    q.symbol,
-                    CAST(q.close AS DOUBLE)                                                  AS close_t,
-                    ROW_NUMBER() OVER w                                                      AS bar_cnt,
-                    SUM(CAST(q.close AS DOUBLE)) OVER (w ROWS BETWEEN 48  PRECEDING AND CURRENT ROW) AS sum49_close,
-                    MIN(CAST(q.low   AS DOUBLE)) OVER (w ROWS BETWEEN 249 PRECEDING AND CURRENT ROW) AS llv250_incl,
-                    MAX(CAST(q.high  AS DOUBLE)) OVER (w ROWS BETWEEN 248 PRECEDING AND CURRENT ROW) AS hhv249_incl
-                FROM v_stock_qfq q
-                JOIN stock_pool      sp ON sp.symbol = q.symbol
-                JOIN raw_kline_daily k  ON k.symbol  = q.symbol AND k.date = q.date
+            WITH eligible AS (
+                SELECT sp.symbol
+                FROM stock_pool sp
+                JOIN raw_kline_daily k
+                  ON k.symbol = sp.symbol
+                 AND k.date   = CAST($1 AS DATE)
                 WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')
                   AND sp.name IS NOT NULL
                   AND sp.name NOT LIKE '%ST%'
                   AND sp.name NOT LIKE '%退%'
                   AND k.volume > 0
+            ),
+            ranked AS (
+                SELECT
+                    q.symbol,
+                    q.date                  AS q_date,
+                    CAST(q.close AS DOUBLE) AS close_qfq,
+                    CAST(q.high  AS DOUBLE) AS high_qfq,
+                    CAST(q.low   AS DOUBLE) AS low_qfq,
+                    ROW_NUMBER() OVER (PARTITION BY q.symbol ORDER BY q.date DESC) AS rn
+                FROM v_stock_qfq q
+                JOIN eligible        e ON e.symbol = q.symbol
+                JOIN raw_kline_daily k ON k.symbol = q.symbol AND k.date = q.date
+                WHERE k.volume > 0
                   AND q.close  > 0
-                  AND k.date  >= CAST($1 AS DATE) - INTERVAL 750 DAY
+                  AND k.date  >= CAST($1 AS DATE) - INTERVAL 550 DAY
                   AND k.date  <= CAST($1 AS DATE)
-                  AND q.date  >= CAST($1 AS DATE) - INTERVAL 750 DAY
+                  AND q.date  >= CAST($1 AS DATE) - INTERVAL 550 DAY
                   AND q.date  <= CAST($1 AS DATE)
-                WINDOW w AS (PARTITION BY q.symbol ORDER BY q.date)
+                QUALIFY rn <= 250
             )
-            SELECT close_t, bar_cnt, sum49_close, llv250_incl, hhv249_incl
-            FROM stock_hist
-            WHERE trade_date = CAST($1 AS DATE)
+            SELECT
+                MAX(close_qfq) FILTER (WHERE rn = 1)     AS close_t,
+                COUNT(*)                                  AS bar_cnt,
+                SUM(close_qfq) FILTER (WHERE rn <= 49)   AS sum49_close,
+                MIN(low_qfq)                              AS llv250_incl,
+                MAX(high_qfq)  FILTER (WHERE rn <= 249)  AS hhv249_incl
+            FROM ranked
+            GROUP BY symbol
+            HAVING MAX(q_date) = CAST($1 AS DATE)
             """,
             [target_date],
         ).df()

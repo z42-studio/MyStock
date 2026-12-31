@@ -1188,7 +1188,7 @@ def _load_market_radar_cfg() -> dict:
         return dict(DEFAULT_RADAR_CFG)
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_market_breadth_all(_con_id: int, db_path: str) -> pd.DataFrame:
     """加载全部 market_breadth_daily 日度择时宽度序列（按日期升序）。"""
     cur = get_con(db_path).cursor()
@@ -1209,10 +1209,18 @@ def load_radar_benchmark(_con_id: int, db_path: str) -> tuple[str, pd.DataFrame]
     return load_benchmark_series(get_con(db_path))
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def _load_gap_stress_snapshot(_con_id: int, db_path: str, target_date: str) -> pd.DataFrame:
     from core.market_radar import load_gap_stress_snapshot
     return load_gap_stress_snapshot(get_con(db_path), target_date)
+
+
+@st.cache_data(ttl=1800)
+def _load_dual_pioneer_pools(
+    _con_id: int, db_path: str, target_date: str
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    from core.market_radar import load_dual_pioneer_pools
+    return load_dual_pioneer_pools(get_con(db_path), target_date, db_path=db_path)
 
 
 def _render_market_radar_tab(con_id: int, db_path: str) -> None:
@@ -1628,8 +1636,7 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
     # ── 底部扩展区 2：新老双先手池（依赖 dragon-engine Feed，离线自动降级） ──
     st.divider()
     st.markdown(f"##### 🧭 冰点/蓄势新老双先手池（{selected_date} · 叙事主线 × 技术形态正交）")
-    from core.market_radar import load_dual_pioneer_pools
-    pool_a, pool_b = load_dual_pioneer_pools(get_con(db_path), selected_date, db_path=db_path)
+    pool_a, pool_b = _load_dual_pioneer_pools(con_id, db_path, selected_date)
     p_col1, p_col2 = st.columns(2)
     with p_col1:
         st.markdown("**🔥 池 A：老主线休眠二波池（曾强主线 + 回踩收敛）**")
@@ -1857,13 +1864,19 @@ def _render_industry_breadth_tab(con_id: int, db_path: str) -> None:
 
 
 def render_breadth(con_id: int, db_path: str) -> None:
-    tab_radar, tab_l2 = st.tabs([
-        "📡 择时雷达与大盘全景图",
-        "🔥 二级行业宽度与板块效应热力表",
-    ])
-    with tab_radar:
+    view = st.radio(
+        "市场宽度视图",
+        [
+            "📡 择时雷达与大盘全景图",
+            "🔥 二级行业宽度与板块效应热力表",
+        ],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="bw_active_view",
+    )
+    if view == "📡 择时雷达与大盘全景图":
         _render_market_radar_tab(con_id, db_path)
-    with tab_l2:
+    else:
         _render_industry_breadth_tab(con_id, db_path)
 
 
@@ -1871,7 +1884,7 @@ def render_breadth(con_id: int, db_path: str) -> None:
 # 自选 RPS 筛选
 # ---------------------------------------------------------------------------
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_screen_dates(_con_id: int, db_path: str) -> list[str]:
     con = get_con(db_path)
     rows = con.execute(
@@ -1880,7 +1893,7 @@ def load_screen_dates(_con_id: int, db_path: str) -> list[str]:
     return [str(r[0]) for r in rows]
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_screen(
     _con_id: int, db_path: str, trade_date: str,
     rps50_min: float, rps120_min: float, rps250_min: float,
@@ -1922,7 +1935,7 @@ def load_screen(
     return con.execute(sql, [trade_date, mode]).df()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_board_only(
     _con_id: int, db_path: str, trade_date: str,
     rps50_min: float, rps120_min: float, rps250_min: float,
@@ -2046,16 +2059,22 @@ _AMT_BUCKETS = [
 ]
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_turnover_dates(_con_id: int, db_path: str) -> list[str]:
     con = get_con(db_path)
     rows = con.execute(
-        "SELECT DISTINCT date FROM raw_kline_daily ORDER BY date DESC LIMIT 120"
+        """
+        SELECT DISTINCT date
+        FROM raw_kline_daily
+        WHERE date >= (SELECT MAX(date) FROM raw_kline_daily) - INTERVAL 220 DAY
+        ORDER BY date DESC
+        LIMIT 120
+        """
     ).fetchall()
     return [str(r[0]) for r in rows]
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_turnover_values(_con_id: int, db_path: str, trade_date: str) -> np.ndarray:
     """当天所有股票成交额（亿），用于对数分布与分位数分析。"""
     con = get_con(db_path)
@@ -2069,7 +2088,7 @@ def load_turnover_values(_con_id: int, db_path: str, trade_date: str) -> np.ndar
     return np.array([r[0] for r in rows], dtype=float)
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_active_stocks(_con_id: int, db_path: str, trade_date: str,
                        min_amt_yi: float) -> pd.DataFrame:
     """成交额 ≥ 门槛的股票清单，交叉 RPS（若已计算）。"""
@@ -2150,7 +2169,7 @@ def _kline_dialog(
     components.html(html, height=628, scrolling=False)
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_knee_trend(_con_id: int, db_path: str, trade_date: str) -> pd.DataFrame:
     """最近 60 个交易日的拐点门槛走势（读 active_threshold_daily，需先刷新）。"""
     con = get_con(db_path)
@@ -2166,7 +2185,7 @@ def load_knee_trend(_con_id: int, db_path: str, trade_date: str) -> pd.DataFrame
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_active_pool(_con_id: int, db_path: str, trade_date: str, zone: str) -> pd.DataFrame:
     """某日某分区在榜个股（含连续天数），标注是否新进榜。"""
     con = get_con(db_path)
@@ -2176,17 +2195,13 @@ def load_active_pool(_con_id: int, db_path: str, trade_date: str, zone: str) -> 
                 SELECT trade_date FROM active_threshold_daily
                 WHERE trade_date <= $1 ORDER BY trade_date DESC LIMIT 60
             ),
-            d60 AS (
-                SELECT symbol, COUNT(*) AS days60
+            stats60 AS (
+                SELECT
+                    symbol,
+                    COUNT(*)                                     AS days60,
+                    COUNT(*) FILTER (WHERE consecutive_days = 1) AS times60
                 FROM active_pool_daily
                 WHERE zone = $2 AND trade_date IN (SELECT trade_date FROM win)
-                GROUP BY symbol
-            ),
-            t60 AS (   -- 60日上榜次数：窗口内 consecutive_days=1 的进榜段数
-                SELECT symbol, COUNT(*) AS times60
-                FROM active_pool_daily
-                WHERE zone = $2 AND consecutive_days = 1
-                  AND trade_date IN (SELECT trade_date FROM win)
                 GROUP BY symbol
             ),
             ind AS (   -- 通达信二级行业
@@ -2203,13 +2218,12 @@ def load_active_pool(_con_id: int, db_path: str, trade_date: str, zone: str) -> 
                    p.rps50, p.rps120, p.rps250,
                    p.change_pct AS 涨跌幅, p.close_bfq AS 现价,
                    p.consecutive_days AS 连续天数,
-                   COALESCE(d60.days60, 0) AS "60日在榜",
-                   COALESCE(t60.times60, 0) AS "60日上榜次数",
+                   COALESCE(s60.days60, 0)  AS "60日在榜",
+                   COALESCE(s60.times60, 0) AS "60日上榜次数",
                    p.join_date AS 本轮进榜,
                    (p.consecutive_days = 1) AS 新进榜
             FROM active_pool_daily p
-            LEFT JOIN d60 ON d60.symbol = p.symbol
-            LEFT JOIN t60 ON t60.symbol = p.symbol
+            LEFT JOIN stats60 s60 ON s60.symbol = p.symbol
             LEFT JOIN ind ON ind.symbol = p.symbol
             WHERE p.trade_date = $1 AND p.zone = $2
             ORDER BY p.amount_yi DESC
@@ -2218,7 +2232,7 @@ def load_active_pool(_con_id: int, db_path: str, trade_date: str, zone: str) -> 
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_active_exits(_con_id: int, db_path: str, trade_date: str, zone: str) -> pd.DataFrame:
     """退榜：上一交易日在榜、今日不在榜。"""
     con = get_con(db_path)
@@ -2244,36 +2258,22 @@ def load_active_exits(_con_id: int, db_path: str, trade_date: str, zone: str) ->
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_turnover_dist(_con_id: int, db_path: str, trade_date: str) -> pd.DataFrame:
-    """即时统计当天全市场成交额分桶家数 + 每桶合计成交额（亿）。"""
-    con = get_con(db_path)
-    case_bucket = "CASE\n"
-    for i, (lo, hi, _label) in enumerate(_AMT_BUCKETS):
-        amt_hi = "" if hi is None else f" AND amt_yi < {hi}"
-        case_bucket += f"  WHEN amt_yi >= {lo}{amt_hi} THEN {i}\n"
-    case_bucket += "END"
-    sql = f"""
-        WITH base AS (
-            SELECT k.amount / 1e8 AS amt_yi
-            FROM raw_kline_daily k
-            JOIN stock_pool sp ON sp.symbol = k.symbol   -- 只统计股票，排除指数/ETF/板块
-            WHERE k.date = $1 AND k.amount > 0
-        )
-        SELECT {case_bucket} AS bucket_idx,
-               COUNT(*)              AS 家数,
-               ROUND(SUM(amt_yi), 1) AS 成交额亿
-        FROM base
-        GROUP BY bucket_idx
-    """
-    df = con.execute(sql, [trade_date]).df()
-    labels = [b[2] for b in _AMT_BUCKETS]
-    out = pd.DataFrame({"区间": labels, "家数": 0, "成交额亿": 0.0})
-    for _, r in df.iterrows():
-        if pd.notna(r["bucket_idx"]):
-            out.loc[int(r["bucket_idx"]), "家数"] = int(r["家数"])
-            out.loc[int(r["bucket_idx"]), "成交额亿"] = float(r["成交额亿"])
-    return out
+    """直接基于 load_turnover_values 内存分桶，避免重复扫描 raw_kline_daily。"""
+    vals = load_turnover_values(_con_id, db_path, trade_date)
+    rows = []
+    for lo, hi, label in _AMT_BUCKETS:
+        if hi is None:
+            mask = vals >= lo
+        else:
+            mask = (vals >= lo) & (vals < hi)
+        rows.append({
+            "区间": label,
+            "家数": int(np.sum(mask)),
+            "成交额亿": round(float(np.sum(vals[mask])), 1) if vals.size else 0.0,
+        })
+    return pd.DataFrame(rows)
 
 
 def render_turnover(con_id: int, db_path: str) -> None:
@@ -2517,7 +2517,7 @@ def _vol_surge_cols(method: str) -> tuple[str, str]:
     return upper_col, flag_col
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_volume_surge_dates(_con_id: int, db_path: str, method: str = "linear") -> list[str]:
     """返回已计算对应放量标志位的最近 120 个交易日（降序）。"""
     con = get_con(db_path)
@@ -2535,7 +2535,7 @@ def load_volume_surge_dates(_con_id: int, db_path: str, method: str = "linear") 
         return []
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_volume_surge_summary(
     _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True, method: str = "linear"
 ) -> dict[str, int]:
@@ -2560,7 +2560,7 @@ def load_volume_surge_summary(
         return {"total": 0, "eligible": 0}
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_volume_surge_stocks(
     _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True, method: str = "linear"
 ) -> pd.DataFrame:
@@ -2624,7 +2624,7 @@ def load_volume_surge_stocks(
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_volume_surge_industry(
     _con_id: int, db_path: str, trade_date: str, exclude_st: bool = True, method: str = "linear"
 ) -> pd.DataFrame:
@@ -2667,7 +2667,7 @@ def load_volume_surge_industry(
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_volume_surge_trend(
     _con_id: int, db_path: str, end_date: str, n_days: int = 60,
     exclude_st: bool = True, method: str = "linear"
@@ -2676,6 +2676,7 @@ def load_volume_surge_trend(
     con = get_con(db_path)
     _, flag_col = _vol_surge_cols(method)
     st_filter = "AND name NOT LIKE '%ST%' AND name NOT LIKE '%退%'" if exclude_st else ""
+    lookback_days = max(int(n_days) * 3, 180)
     try:
         df = con.execute(f"""
             SELECT
@@ -2691,7 +2692,8 @@ def load_volume_surge_trend(
                     2
                 )                                                                    AS surge_pct
             FROM rps_stock_daily
-            WHERE trade_date <= $1
+            WHERE trade_date <= CAST($1 AS DATE)
+              AND trade_date >= CAST($1 AS DATE) - INTERVAL '{lookback_days} DAY'
               AND {flag_col} IS NOT NULL
               {st_filter}
             GROUP BY trade_date
@@ -2962,7 +2964,7 @@ _PATTERN_COLORS = {
 }
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_pattern_dates(_con_id: int, db_path: str) -> list[str]:
     """返回 strategy_signals_daily 最近 120 个有数据的交易日（降序）。"""
     con = get_con(db_path)
@@ -2978,7 +2980,7 @@ def load_pattern_dates(_con_id: int, db_path: str) -> list[str]:
         return []
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_pattern_counts(_con_id: int, db_path: str, trade_date: str) -> dict[str, int]:
     """当日各策略命中家数。"""
     con = get_con(db_path)
@@ -2997,7 +2999,7 @@ def load_pattern_counts(_con_id: int, db_path: str, trade_date: str) -> dict[str
     return counts
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_pattern_signals(
     _con_id: int, db_path: str, trade_date: str, strategy: str | None = None
 ) -> pd.DataFrame:
@@ -3046,24 +3048,28 @@ def load_pattern_signals(
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def load_pattern_trend(
     _con_id: int, db_path: str, end_date: str, n_days: int = 60
 ) -> pd.DataFrame:
     """近 N 个交易日各形态策略每日命中家数走势。"""
     con = get_con(db_path)
+    lookback_days = max(int(n_days) * 3, 180)
     try:
-        return con.execute("""
+        return con.execute(f"""
             WITH dates AS (
                 SELECT DISTINCT trade_date
                 FROM strategy_signals_daily
-                WHERE trade_date <= $1
+                WHERE trade_date <= CAST($1 AS DATE)
+                  AND trade_date >= CAST($1 AS DATE) - INTERVAL '{lookback_days} DAY'
                 ORDER BY trade_date DESC
                 LIMIT $2
             )
             SELECT p.trade_date, p.strategy, COUNT(*) AS cnt
             FROM strategy_signals_daily p
             JOIN dates d ON d.trade_date = p.trade_date
+            WHERE p.trade_date >= CAST($1 AS DATE) - INTERVAL '{lookback_days} DAY'
+              AND p.trade_date <= CAST($1 AS DATE)
             GROUP BY p.trade_date, p.strategy
             ORDER BY p.trade_date
         """, [end_date, n_days]).df()
@@ -3878,7 +3884,6 @@ def _run_db_write(db_path: str, fn):
             finally:
                 wcon = None
                 gc.collect()
-    st.cache_data.clear()
     return res
 
 
