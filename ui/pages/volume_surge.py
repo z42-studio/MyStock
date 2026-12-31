@@ -303,7 +303,7 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
 
     tab_list, tab_ind, tab_trend = st.tabs([
         "📋 放量个股",
-        "🏭 行业聚集",
+        "🔥 概念聚集",
         "📈 近60日放量走势",
     ])
 
@@ -369,56 +369,134 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
                         stock_list=_extract_stock_list(view),
                     )
 
-    # ── Tab 2: 行业聚集（通达信二级行业）───────────────────────────────
+    # ── Tab 2: 概念题材聚集（优先 Dragon Feed 概念，仅无 Feed 且开启旧开关时回退二级行业）──
     with tab_ind:
-        ind_agg = load_volume_surge_industry(
-            con_id, db_path, selected_date, exclude_st=exclude_st, method=method
+        from core.concept_breadth import (
+            has_dragon_feed_data,
+            load_volume_surge_concepts,
+            show_legacy_l2_breadth_enabled,
         )
-        if ind_agg.empty:
-            st.info(f"{selected_date} 暂无行业放量聚集数据")
+
+        has_feed = has_dragon_feed_data(get_con(db_path), db_path=db_path)
+        if has_feed:
+            upper_col, flag_col = _vol_surge_cols(method)
+            concept_agg = load_volume_surge_concepts(
+                get_con(db_path),
+                selected_date,
+                exclude_st=exclude_st,
+                upper_col=upper_col,
+                flag_col=flag_col,
+                db_path=db_path,
+            )
+            if concept_agg.empty:
+                st.info(f"{selected_date} 暂无概念题材放量聚集数据")
+            else:
+                rank_by = st.radio(
+                    "排行口径", ["放量家数", "放量占比"], horizontal=True, key="vs_ind_rank"
+                )
+                ranked_c = concept_agg.sort_values(
+                    [rank_by, "放量家数", "概念题材"], ascending=[False, False, True]
+                ).reset_index(drop=True)
+                top = ranked_c.head(20).iloc[::-1]
+
+                x_vals = top[rank_by]
+                x_text = [f"{v:.1f}%" if rank_by == "放量占比" else f"{int(v)}" for v in x_vals]
+                bar_fig = go.Figure(go.Bar(
+                    x=x_vals,
+                    y=top["概念题材"],
+                    orientation="h",
+                    text=x_text,
+                    textposition="outside",
+                    marker_color="#3B82F6",
+                    hovertemplate=(
+                        "%{y}<br>放量家数: %{customdata[0]} / %{customdata[1]}"
+                        "<br>放量占比: %{customdata[2]:.1f}%"
+                        "<br>平均放量倍数: %{customdata[3]:.2f}x"
+                        "<br>平均涨跌幅: %{customdata[4]:+.2f}%<extra></extra>"
+                    ),
+                    customdata=top[["放量家数", "概念成员数", "放量占比", "平均放量倍数", "平均涨跌幅"]].values,
+                ))
+                bar_fig.update_layout(
+                    height=max(360, len(top) * 26 + 60),
+                    margin=dict(l=10, r=40, t=20, b=20),
+                    xaxis_title="放量占比 (%)" if rank_by == "放量占比" else "放量家数",
+                    yaxis_title="",
+                )
+                apply_plotly_theme(bar_fig)
+                bar_fig.update_xaxes(showgrid=True, gridcolor="#F1F5F9")
+                bar_fig.update_yaxes(showgrid=False)
+                st.plotly_chart(bar_fig, use_container_width=True)
+
+                st.dataframe(
+                    ranked_c,
+                    use_container_width=True,
+                    height=420,
+                    column_config={
+                        "概念题材": st.column_config.TextColumn("概念题材", width="medium"),
+                        "当前阶段": st.column_config.TextColumn("当前阶段", width="small"),
+                        "动作桶": st.column_config.TextColumn("动作桶", width="small"),
+                        "放量家数": st.column_config.NumberColumn("放量家数", format="%d"),
+                        "概念成员数": st.column_config.NumberColumn("概念成员数", format="%d"),
+                        "放量占比": st.column_config.NumberColumn("放量占比%", format="%.1f%%"),
+                        "放量上涨": st.column_config.NumberColumn("放量上涨", format="%d"),
+                        "平均放量倍数": st.column_config.NumberColumn("平均放量倍数", format="%.2fx"),
+                        "平均涨跌幅": st.column_config.NumberColumn("平均涨跌幅%", format="%+.2f%%"),
+                    },
+                    hide_index=True,
+                )
+        elif show_legacy_l2_breadth_enabled():
+            ind_agg = load_volume_surge_industry(
+                con_id, db_path, selected_date, exclude_st=exclude_st, method=method
+            )
+            if ind_agg.empty:
+                st.info(f"{selected_date} 暂无行业放量聚集数据")
+            else:
+                rank_by = st.radio(
+                    "排行口径", ["放量家数", "放量占比"], horizontal=True, key="vs_ind_rank"
+                )
+                ranked_ind = ind_agg.sort_values(
+                    [rank_by, "放量家数"], ascending=[False, False]
+                ).reset_index(drop=True)
+                top = ranked_ind.head(20).iloc[::-1]
+
+                x_vals = top[rank_by]
+                x_text = [f"{v:.1f}%" if rank_by == "放量占比" else f"{int(v)}" for v in x_vals]
+                bar_fig = go.Figure(go.Bar(
+                    x=x_vals,
+                    y=top["行业"],
+                    orientation="h",
+                    text=x_text,
+                    textposition="outside",
+                    marker_color="#3B82F6",
+                    hovertemplate=(
+                        "%{y}<br>放量家数: %{customdata[0]} / %{customdata[1]}"
+                        "<br>放量占比: %{customdata[2]:.1f}%"
+                        "<br>平均放量倍数: %{customdata[3]:.2f}x"
+                        "<br>平均涨跌幅: %{customdata[4]:+.2f}%<extra></extra>"
+                    ),
+                    customdata=top[["放量家数", "行业成员数", "放量占比", "平均放量倍数", "平均涨跌幅"]].values,
+                ))
+                bar_fig.update_layout(
+                    height=max(360, len(top) * 26 + 60),
+                    margin=dict(l=10, r=40, t=20, b=20),
+                    xaxis_title="放量占比 (%)" if rank_by == "放量占比" else "放量家数",
+                    yaxis_title="",
+                )
+                apply_plotly_theme(bar_fig)
+                bar_fig.update_xaxes(showgrid=True, gridcolor="#F1F5F9")
+                bar_fig.update_yaxes(showgrid=False)
+                st.plotly_chart(bar_fig, use_container_width=True)
+
+                st.dataframe(
+                    ranked_ind,
+                    use_container_width=True,
+                    height=420,
+                    column_config=_VOL_IND_COL_CFG,
+                    hide_index=True,
+                )
         else:
-            rank_by = st.radio(
-                "排行口径", ["放量家数", "放量占比"], horizontal=True, key="vs_ind_rank"
-            )
-            ranked_ind = ind_agg.sort_values(
-                [rank_by, "放量家数"], ascending=[False, False]
-            ).reset_index(drop=True)
-            top = ranked_ind.head(20).iloc[::-1]
-
-            x_vals = top[rank_by]
-            x_text = [f"{v:.1f}%" if rank_by == "放量占比" else f"{int(v)}" for v in x_vals]
-            bar_fig = go.Figure(go.Bar(
-                x=x_vals,
-                y=top["行业"],
-                orientation="h",
-                text=x_text,
-                textposition="outside",
-                marker_color="#3B82F6",
-                hovertemplate=(
-                    "%{y}<br>放量家数: %{customdata[0]} / %{customdata[1]}"
-                    "<br>放量占比: %{customdata[2]:.1f}%"
-                    "<br>平均放量倍数: %{customdata[3]:.2f}x"
-                    "<br>平均涨跌幅: %{customdata[4]:+.2f}%<extra></extra>"
-                ),
-                customdata=top[["放量家数", "行业成员数", "放量占比", "平均放量倍数", "平均涨跌幅"]].values,
-            ))
-            bar_fig.update_layout(
-                height=max(360, len(top) * 26 + 60),
-                margin=dict(l=10, r=40, t=20, b=20),
-                xaxis_title="放量占比 (%)" if rank_by == "放量占比" else "放量家数",
-                yaxis_title="",
-            )
-            apply_plotly_theme(bar_fig)
-            bar_fig.update_xaxes(showgrid=True, gridcolor="#F1F5F9")
-            bar_fig.update_yaxes(showgrid=False)
-            st.plotly_chart(bar_fig, use_container_width=True)
-
-            st.dataframe(
-                ranked_ind,
-                use_container_width=True,
-                height=420,
-                column_config=_VOL_IND_COL_CFG,
-                hide_index=True,
+            st.info(
+                "本地尚未同步 `dragon_feed` 概念数据。请前往左侧 **⚙️ 数据管理 → 同步 Dragon Feed** 后即可查看概念题材放量聚集。"
             )
 
     # ── Tab 3: 近 60 日放量家数与占比走势 ───────────────────────────────

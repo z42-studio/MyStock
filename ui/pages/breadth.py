@@ -883,19 +883,149 @@ def _render_industry_breadth_tab(con_id: int, db_path: str) -> None:
         st.bar_chart(series[["NH-NL"]], height=300)
 
 
+@st.cache_data(ttl=600)
+def _load_concept_dates(_con_id: int, db_path: str) -> list[str]:
+    from core.concept_breadth import load_concept_breadth_dates
+    return load_concept_breadth_dates(get_con(db_path), db_path=db_path, limit=120)
+
+
+@st.cache_data(ttl=600)
+def _load_concept_snapshot(_con_id: int, db_path: str, trade_date: str, min_members: int) -> pd.DataFrame:
+    from core.concept_breadth import load_concept_breadth_snapshot
+    return load_concept_breadth_snapshot(
+        get_con(db_path), trade_date, db_path=db_path, min_members=int(min_members)
+    )
+
+
+@st.cache_data(ttl=600)
+def _load_concept_series(_con_id: int, db_path: str, theme: str, end_date: str, lookback_days: int = 60) -> tuple[pd.DataFrame, bool]:
+    from core.concept_breadth import load_concept_breadth_series
+    return load_concept_breadth_series(
+        get_con(db_path), theme, end_date, lookback_days=int(lookback_days), db_path=db_path
+    )
+
+
+def _render_concept_breadth_tab(con_id: int, db_path: str) -> None:
+    import plotly.graph_objects as go
+    from core.concept_breadth import has_dragon_feed_data
+
+    if not has_dragon_feed_data(get_con(db_path), db_path=db_path):
+        st.info(
+            "本地尚未同步 `dragon_feed` 概念主线数据。"
+            "请前往左侧 **⚙️ 数据管理 → 同步 Dragon Feed** 拉取最新 Feed 后即可查看概念趋势宽度与资金走势。"
+        )
+        return
+
+    dates = _load_concept_dates(con_id, db_path)
+    if not dates:
+        st.info("本地行情日期与 `dragon_feed` 尚无交集日期，请先在「⚙️ 数据管理」同步行情与 Dragon Feed。")
+        return
+
+    c_nav, c_min = st.columns([3.2, 1.2])
+    with c_nav:
+        selected_date = render_date_nav(dates, "cb_date", key_prefix="cb")
+    with c_min:
+        min_members = st.number_input(
+            "最小成分股数",
+            min_value=1,
+            max_value=50,
+            value=5,
+            step=1,
+            key="cb_min_members",
+        )
+
+    snap = _load_concept_snapshot(con_id, db_path, selected_date, int(min_members))
+    if snap.empty:
+        st.info(f"{selected_date} 暂无满足「成分股数 ≥ {int(min_members)}」的概念题材数据（可尝试调低最小成分股数）。")
+        return
+
+    st.subheader(f"概念主线趋势宽度表 — {selected_date}")
+    st.dataframe(
+        snap,
+        use_container_width=True,
+        height=440,
+        hide_index=True,
+        column_config={
+            "概念题材": st.column_config.TextColumn("概念题材", width="medium"),
+            "当前阶段": st.column_config.TextColumn("当前阶段", width="small"),
+            "动作桶": st.column_config.TextColumn("动作桶", width="small"),
+            "成分股数": st.column_config.NumberColumn("成分股数", format="%d"),
+            "MA20占比%": st.column_config.ProgressColumn("MA20占比%", min_value=0, max_value=100, format="%.1f%%"),
+            "MA50占比%": st.column_config.ProgressColumn("MA50占比%", min_value=0, max_value=100, format="%.1f%%"),
+            "NH-NL%": st.column_config.NumberColumn("NH-NL%", format="%+.1f%%"),
+            "成交额占比%": st.column_config.NumberColumn("成交额占比%", format="%.2f%%"),
+            "趋势信号数": st.column_config.NumberColumn("趋势信号数", format="%d"),
+        },
+    )
+    csv = snap.to_csv(index=False, encoding="utf-8-sig")
+    st.download_button(
+        "下载 CSV",
+        data=csv,
+        file_name=f"concept_breadth_{selected_date}.csv",
+        mime="text/csv",
+        key="cb_dl_csv",
+    )
+
+    st.divider()
+    st.subheader("单概念近 60 日宽度与资金趋势")
+    themes = snap["概念题材"].tolist()
+    sel_theme = st.selectbox("选择概念题材", themes, index=0, key="cb_sel_theme")
+    series_df, used_static_backfill = _load_concept_series(con_id, db_path, sel_theme, selected_date, lookback_days=60)
+    if series_df.empty:
+        st.info(f"概念「{sel_theme}」暂无近 60 日走势数据。")
+        return
+
+    x_dates = series_df["日期"].astype(str)
+    g1, g2, g3 = st.columns(3)
+    with g1:
+        fig1 = go.Figure()
+        fig1.add_trace(go.Scatter(x=x_dates, y=series_df["MA20占比%"], name="MA20占比%", mode="lines", line=dict(color="#EF4444", width=2)))
+        fig1.add_trace(go.Scatter(x=x_dates, y=series_df["MA50占比%"], name="MA50占比%", mode="lines", line=dict(color="#3B82F6", width=2)))
+        fig1.update_layout(title="MA20% / MA50% 趋势宽度", height=320, margin=dict(l=10, r=10, t=36, b=10), legend=dict(orientation="h", y=1.08), hovermode="x unified")
+        apply_plotly_theme(fig1)
+        st.plotly_chart(fig1, use_container_width=True)
+    with g2:
+        fig2 = go.Figure()
+        fig2.add_trace(go.Scatter(x=x_dates, y=series_df["成交额占比%"], name="成交额占比%", mode="lines", line=dict(color="#F59E0B", width=1.6)))
+        fig2.add_trace(go.Scatter(x=x_dates, y=series_df["成交额占比MA5%"], name="成交额占比MA5%", mode="lines", line=dict(color="#7C3AED", width=2.2)))
+        fig2.update_layout(title="成交额占比% 与 MA5", height=320, margin=dict(l=10, r=10, t=36, b=10), legend=dict(orientation="h", y=1.08), hovermode="x unified")
+        apply_plotly_theme(fig2)
+        st.plotly_chart(fig2, use_container_width=True)
+    with g3:
+        fig3 = go.Figure()
+        fig3.add_trace(go.Bar(x=x_dates, y=series_df["趋势信号数"], name="趋势信号数", marker_color="#10B981"))
+        fig3.update_layout(title="趋势信号堆积数", height=320, margin=dict(l=10, r=10, t=36, b=10), hovermode="x unified")
+        apply_plotly_theme(fig3)
+        st.plotly_chart(fig3, use_container_width=True)
+
+    if used_static_backfill:
+        st.caption("注：历史区间未覆盖部分采用最新成分股口径回溯，仅用于趋势观察，不参与 PIT 回测。")
+
+
 def render_breadth(con_id: int, db_path: str) -> None:
+    from core.concept_breadth import show_legacy_l2_breadth_enabled
+
+    views = [
+        "📡 择时雷达与大盘全景图",
+        "🔥 概念主线宽度与资金趋势",
+    ]
+    if show_legacy_l2_breadth_enabled():
+        views.append("🔥 二级行业宽度与板块效应热力表")
+
+    if st.session_state.get("bw_active_view") not in views:
+        st.session_state["bw_active_view"] = views[0]
+
     view = st.radio(
         "市场宽度视图",
-        [
-            "📡 择时雷达与大盘全景图",
-            "🔥 二级行业宽度与板块效应热力表",
-        ],
+        views,
         horizontal=True,
         label_visibility="collapsed",
         key="bw_active_view",
     )
     if view == "📡 择时雷达与大盘全景图":
         _render_market_radar_tab(con_id, db_path)
+    elif view == "🔥 概念主线宽度与资金趋势":
+        _render_concept_breadth_tab(con_id, db_path)
     else:
         _render_industry_breadth_tab(con_id, db_path)
 
