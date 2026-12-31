@@ -162,3 +162,68 @@ def test_stateless_hold_days_time_stop_and_20cm_sell_limit_down():
     assert "RAISE_TO_BREAKEVEN" in by_sym["sh600001"]["action_reason"]
     assert by_sym["sh600001"]["stop_price_bfq"] == pytest.approx(100.50)
 
+
+def test_size_new_candidates_deterministic_and_theme_priority():
+    """同分候选股打乱输入顺序后多次调用必须 100% 确定一致，且有主线题材 / dragon_action_score > 0 优先于无题材票。"""
+    import random
+
+    base_cands = [
+        # 无题材、无 dragon_action_score（缺失默认 0.0）
+        {
+            "symbol": "sh600010", "name": "无题材A", "strategy": "pocket_pivot",
+            "primary_theme": "", "industry_name": "机械",
+            "action_bucket": "UNMAPPED", "dragon_action_score": None,
+            "close_bfq": 20.0, "atr14_bfq": 0.60, "expected_r": 0.30,
+        },
+        {
+            "symbol": "sh600002", "name": "无题材B", "strategy": "pocket_pivot",
+            "primary_theme": "", "industry_name": "化工",
+            "action_bucket": "UNMAPPED", "dragon_action_score": None,
+            "close_bfq": 20.0, "atr14_bfq": 0.60, "expected_r": 0.30,
+        },
+        # 同 expected_r，但有主线题材且 dragon_action_score=0.0（应压过无题材票）
+        {
+            "symbol": "sz300099", "name": "题材零分", "strategy": "pocket_pivot",
+            "primary_theme": "低空经济", "industry_name": "军工",
+            "action_bucket": "OFFENSE", "dragon_action_score": 0.0,
+            "close_bfq": 20.0, "atr14_bfq": 0.60, "expected_r": 0.30,
+        },
+        # 同 expected_r，有主线题材且 dragon_action_score=0.4（缺失默认值改为 0.0 后，0.4 > 0.0 必排第一）
+        {
+            "symbol": "sz300308", "name": "主线核心", "strategy": "pocket_pivot",
+            "primary_theme": "光通信", "industry_name": "通信",
+            "action_bucket": "OFFENSE", "dragon_action_score": 0.4,
+            "close_bfq": 20.0, "atr14_bfq": 0.60, "expected_r": 0.30,
+        },
+        # 同 expected_r、无题材，symbol 更小，用于验证 symbol 升序 tie-breaker
+        {
+            "symbol": "sh600001", "name": "无题材C", "strategy": "rps_pullback",
+            "primary_theme": "", "industry_name": "电力",
+            "action_bucket": "UNMAPPED", "dragon_action_score": None,
+            "close_bfq": 20.0, "atr14_bfq": 0.60, "expected_r": 0.30,
+        },
+        # 同 expected_r、无题材，超出 max_positions=4 时应稳定被截断
+        {
+            "symbol": "sz002999", "name": "无题材D", "strategy": "pocket_pivot",
+            "primary_theme": "", "industry_name": "医药",
+            "action_bucket": "UNMAPPED", "dragon_action_score": None,
+            "close_bfq": 20.0, "atr14_bfq": 0.60, "expected_r": 0.30,
+        },
+    ]
+
+    expected_order = ["sz300308", "sz300099", "sh600001", "sh600002"]
+    rng = random.Random(42)
+    for _ in range(15):
+        shuffled = list(base_cands)
+        rng.shuffle(shuffled)
+        orders = size_new_candidates(
+            shuffled,
+            account_equity=1_000_000.0,
+            max_total_exposure=0.90,
+            unit_risk_pct=0.010,
+            max_positions=4,
+        )
+        assert [o["symbol"] for o in orders] == expected_order
+        assert [o["priority_rank"] for o in orders] == [1, 2, 3, 4]
+
+

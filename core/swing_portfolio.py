@@ -224,13 +224,34 @@ def size_new_candidates(
     max_group_mv = account_equity * float(single_theme_cap_pct)
     base_risk_pct = float(unit_risk_pct) * (0.5 if drawdown_halved else 1.0)
 
-    # 按 expected_r * (1 + 0.2 * COALESCE(dragon_action_score, 0.5)) 降序，单只股票仅保留得分最高的一条策略
+    # 按 expected_r * (1 + 0.2 * COALESCE(dragon_action_score, 0.0)) 降序，单只股票仅保留得分最高的一条策略；
+    # 使用完整确定性元组作为排序键，并对 None/NaN 兜底，避免同分或异常浮点导致排序漂移。
+    def _safe_float(val: Any, default: float) -> float:
+        if val is None:
+            return default
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return default
+        return f if math.isfinite(f) else default
+
     def _rank_score(item: dict[str, Any]) -> float:
-        exp_r = float(item.get("expected_r") if item.get("expected_r") is not None else 0.25)
-        d_sc = float(item.get("dragon_action_score") if item.get("dragon_action_score") is not None else 0.5)
+        exp_r = _safe_float(item.get("expected_r"), 0.25)
+        d_sc = _safe_float(item.get("dragon_action_score"), 0.0)
         return exp_r * (1.0 + 0.2 * d_sc)
 
-    sorted_cands = sorted(candidates, key=_rank_score, reverse=True)
+    def _sort_key(item: dict[str, Any]) -> tuple[float, int, float, str, str]:
+        has_theme = 1 if str(item.get("primary_theme") or "").strip() else 0
+        d_sc = _safe_float(item.get("dragon_action_score"), 0.0)
+        return (
+            -round(_rank_score(item), 8),
+            -has_theme,
+            -round(d_sc, 8),
+            str(item.get("symbol") or ""),
+            str(item.get("strategy") or ""),
+        )
+
+    sorted_cands = sorted(candidates, key=_sort_key)
     orders: list[dict[str, Any]] = []
     picked_symbols: set[str] = set(held_symbols)
 
@@ -666,6 +687,7 @@ def generate_daily_order_sheet(
                      END AS atr14_bfq
             FROM sigs s
             LEFT JOIN atr_calc a ON a.symbol = s.symbol
+            ORDER BY s.symbol ASC, s.strategy ASC
             """,
             [t_str, *whitelist, t_str, t_str, t_str],
         ).df()

@@ -376,7 +376,7 @@ def summarize_trade_results(
             sig_cnt = int(len(grp))
             unfill = int((grp["status"] == "UNFILLABLE").sum())
             skip_gap = int((grp["status"] == "SKIPPED_GAP").sum())
-            filled = grp[grp["status"] == "FILLED"].sort_values("signal_date")
+            filled = grp[grp["status"] == "FILLED"].sort_values(["signal_date", "symbol"])
             n_fill = int(len(filled))
             if n_fill > 0:
                 rs = filled["r_multiple"].dropna().to_numpy(dtype=float)
@@ -447,7 +447,10 @@ def select_whitelist_strategies(
     ].copy()
     if sub.empty:
         return []
-    sub = sub.sort_values(["pattern_family", "expectancy_r"], ascending=[True, False])
+    sub = sub.sort_values(
+        ["pattern_family", "expectancy_r", "strategy"],
+        ascending=[True, False, True],
+    )
     picked: list[str] = []
     for _fam, grp in sub.groupby("pattern_family", sort=True):
         picked.extend(grp.head(int(max_per_family))["strategy"].tolist())
