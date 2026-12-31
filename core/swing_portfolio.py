@@ -440,8 +440,10 @@ def evaluate_open_positions(
         hhv250_bfq = float(px["hhv250_qfq"]) * qfq_to_bfq if pd.notna(px["hhv250_qfq"]) else np.nan
 
         # 检查是否需要清仓 (SELL)
+        # 买入当日（hold_days == 0）全天 low_bfq 可能包含入场前低点，仅以收盘破止损判定，避免早盘低点误杀新仓
+        stop_hit = (close_bfq <= eff_stop) if hold_days == 0 else (low_bfq <= eff_stop or close_bfq <= eff_stop)
         sell_reason = ""
-        if low_bfq <= eff_stop or close_bfq <= eff_stop:
+        if stop_hit:
             sell_reason = ("BREAKEVEN_STOP" if eff_stop >= eff_entry else "STOP_LOSS") + ex_div_tag
         elif (
             hold_days >= int(c["time_stop_days"])
@@ -570,11 +572,28 @@ def generate_daily_order_sheet(
     except Exception:
         pass
 
+    # 推断上游全市场退潮标志：当 dragon_theme_cycle 当日非空且全部题材均被折叠为 VETO 时视为 EBB
+    dragon_mood_stage: str | None = None
+    try:
+        cyc_stat = con.execute(
+            """
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE action_bucket = 'VETO')
+            FROM dragon_theme_cycle
+            WHERE trade_date = CAST($1 AS DATE)
+            """,
+            [t_str],
+        ).fetchone()
+        if cyc_stat and int(cyc_stat[0] or 0) > 0 and int(cyc_stat[0]) == int(cyc_stat[1] or 0):
+            dragon_mood_stage = "EBB"
+    except Exception:
+        pass
+
     regime = compute_regime_exposure_cap(
         radar_level,
         break_count=b_cnt,
         break_risk_ratio=b_ratio,
         dt_count=dt_cnt,
+        dragon_mood_stage=dragon_mood_stage,
     )
     dd_halved = is_drawdown_halved(
         con, t_str, account_equity=equity, threshold=float(lcfg["drawdown_halve_pct"])

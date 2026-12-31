@@ -98,7 +98,7 @@ def register_pit_views(
         if fpath is not None and fpath.is_file():
             try:
                 con.execute(
-                    f"CREATE OR REPLACE TEMP VIEW {view_name} AS SELECT * FROM read_parquet('{_sql_quote(fpath)}')"
+                    f"CREATE OR REPLACE TEMP VIEW {view_name} AS SELECT * FROM read_parquet('{_sql_quote(fpath)}', hive_partitioning=false)"
                 )
                 loaded[view_name] = True
                 continue

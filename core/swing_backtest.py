@@ -269,9 +269,9 @@ def simulate_single_trade(
         if hold_days <= 15 and highest_close >= open_t1 * (1.0 + float(c["leader_trigger_pct"])):
             is_leader_mode = True
 
-        # 2d. 规则 2：时间止损（持有满 5 个交易日 = T+6 收盘检查）
+        # 2d. 规则 2：时间止损（持有满 5 个交易日起收盘检查，与实盘 evaluate_open_positions 口径一致）
         if (
-            hold_days == int(c["time_stop_days"])
+            hold_days >= int(c["time_stop_days"])
             and (highest_high / open_t1 - 1.0) < float(c["time_stop_min_peak_pct"])
             and np.isfinite(c_qfq[k])
             and c_qfq[k] <= open_t1 * (1.0 + float(c["time_stop_close_cap_pct"]))
@@ -497,6 +497,10 @@ def run_walk_forward_backtest(
         clauses.append(f"strategy IN ({ph})")
         params.extend(strategies)
 
+    # 纯量价基线（price_only）不混入上游 dragon_is_vetoed 过滤，避免 IS/OOS 跨时间段口径污染
+    if mode == "dragon_ab":
+        clauses.append("COALESCE(dragon_is_vetoed, FALSE) = FALSE")
+
     sig_df = con.execute(
         f"""
         SELECT
@@ -509,7 +513,6 @@ def run_walk_forward_backtest(
             COALESCE(dragon_buyability, '')     AS dragon_buyability
         FROM v_strategy_signals_enriched
         WHERE {' AND '.join(clauses)}
-          AND COALESCE(dragon_is_vetoed, FALSE) = FALSE
         ORDER BY symbol, strategy, trade_date
         """,
         params,

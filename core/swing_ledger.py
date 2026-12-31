@@ -54,13 +54,18 @@ def record_buy_fill(
     commission_rate: float = 0.00025,
     min_commission: float = 5.0,
     entry_hfq_factor: float | None = None,
+    trade_id: str | None = None,
 ) -> dict[str, Any]:
-    """记录买入成交并更新 portfolio_positions（支持新开仓与加仓摊薄成本）。"""
+    """记录买入成交并更新 portfolio_positions（支持新开仓与加仓摊薄成本，支持按 trade_id 幂等去重）。"""
     d_str = str(trade_date)[:10]
     qty = int(shares)
     fill_px = float(actual_fill_price)
     if qty <= 0 or fill_px <= 0:
         raise ValueError("shares and actual_fill_price must be positive")
+    if trade_id:
+        dup = con.execute("SELECT 1 FROM trades_ledger WHERE trade_id = $1 LIMIT 1", [trade_id]).fetchone()
+        if dup is not None:
+            return {"trade_id": trade_id, "side": "BUY", "symbol": symbol, "shares": qty, "skipped_duplicate": True}
 
     plan_px = float(planned_price) if planned_price is not None and planned_price > 0 else fill_px
     slip_bps = round((fill_px - plan_px) / plan_px * 10000.0, 2) if plan_px > 0 else 0.0
@@ -70,7 +75,7 @@ def record_buy_fill(
     risk_1r = round(qty * stop_dist, 2)
     hfq_fac = float(entry_hfq_factor) if (entry_hfq_factor is not None and entry_hfq_factor > 0) else _lookup_hfq_factor(con, symbol, d_str)
 
-    trade_id = f"B-{d_str.replace('-', '')}-{symbol}-{uuid.uuid4().hex[:6]}"
+    trade_id = trade_id or f"B-{d_str.replace('-', '')}-{symbol}-{uuid.uuid4().hex[:6]}"
     now_ts = datetime.now()
 
     con.execute(
@@ -151,40 +156,52 @@ def record_sell_fill(
     commission_rate: float = 0.00025,
     stamp_tax_rate: float = 0.0005,
     min_commission: float = 5.0,
+    exit_hfq_factor: float | None = None,
+    trade_id: str | None = None,
 ) -> dict[str, Any]:
-    """记录卖出成交、核算净盈亏与实现 R 倍数，并从 portfolio_positions 扣减或清仓。"""
+    """记录卖出成交、核算除权折算后净盈亏与实现 R 倍数，并从 portfolio_positions 扣减或清仓（支持按 trade_id 幂等去重）。"""
     d_str = str(trade_date)[:10]
     qty = int(shares)
     fill_px = float(actual_fill_price)
     if qty <= 0 or fill_px <= 0:
         raise ValueError("shares and actual_fill_price must be positive")
+    if trade_id:
+        dup = con.execute("SELECT 1 FROM trades_ledger WHERE trade_id = $1 LIMIT 1", [trade_id]).fetchone()
+        if dup is not None:
+            return {"trade_id": trade_id, "side": "SELL", "symbol": symbol, "shares": qty, "skipped_duplicate": True}
 
     pos = con.execute(
-        "SELECT name, primary_theme, entry_price_bfq, shares, risk_1r_yuan, entry_strategy "
+        "SELECT name, primary_theme, entry_price_bfq, shares, risk_1r_yuan, entry_strategy, COALESCE(entry_hfq_factor, 1.0) "
         "FROM portfolio_positions WHERE symbol = $1",
         [symbol],
     ).fetchone()
     if pos is None:
         raise ValueError(f"portfolio_positions 中未找到活跃持仓: {symbol}")
 
-    nm, th, entry_px, held_sh, risk_1r, strat = pos
+    nm, th, entry_px, held_sh, risk_1r, strat, entry_fac = pos
     held_sh = int(held_sh)
     sell_qty = min(qty, held_sh)
     plan_px = float(planned_price) if planned_price is not None and planned_price > 0 else fill_px
     # 卖出滑点：成交价低于计划价为不利（正 bps）
     slip_bps = round((plan_px - fill_px) / plan_px * 10000.0, 2) if plan_px > 0 else 0.0
 
+    # 持仓期除权除息折算：避免分红/送转股把除权缺口误算成实盘巨亏并误触 -8% 熔断
+    entry_fac_f = float(entry_fac or 1.0)
+    today_fac_f = float(exit_hfq_factor) if (exit_hfq_factor is not None and exit_hfq_factor > 0) else _lookup_hfq_factor(con, symbol, d_str)
+    adj_ratio = (entry_fac_f / today_fac_f) if (entry_fac_f > 0 and today_fac_f > 0) else 1.0
+    eff_entry_px = float(entry_px) * adj_ratio
+
     gross_val = sell_qty * fill_px
     comm = max(min_commission, gross_val * float(commission_rate))
     stamp = gross_val * float(stamp_tax_rate)
     comm_tax = round(comm + stamp, 2)
 
-    buy_comm_est = max(min_commission, sell_qty * float(entry_px) * float(commission_rate))
-    realized_pnl = round((fill_px - float(entry_px)) * sell_qty - comm_tax - buy_comm_est, 2)
+    buy_comm_est = max(min_commission, sell_qty * eff_entry_px * float(commission_rate))
+    realized_pnl = round((fill_px - eff_entry_px) * sell_qty - comm_tax - buy_comm_est, 2)
     prop_risk_1r = float(risk_1r) * (sell_qty / held_sh) if held_sh > 0 else float(risk_1r)
     realized_r = round(realized_pnl / prop_risk_1r, 3) if prop_risk_1r > 1e-6 else None
 
-    trade_id = f"S-{d_str.replace('-', '')}-{symbol}-{uuid.uuid4().hex[:6]}"
+    trade_id = trade_id or f"S-{d_str.replace('-', '')}-{symbol}-{uuid.uuid4().hex[:6]}"
     now_ts = datetime.now()
     con.execute(
         """

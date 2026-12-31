@@ -102,3 +102,38 @@ def test_qmt_bridge_auction_limit_band_filtering():
     assert by_sym["sz300308"]["decision"] == "SKIP_OUT_OF_BAND"
     assert by_sym["sz000001"]["decision"] == "SUBMIT" and by_sym["sz000001"]["order_price"] == 10.80
     assert by_sym["sh600519"]["decision"] == "NOTE_ONLY"
+
+
+def test_ledger_idempotent_trade_id_and_ex_div_sell_pnl():
+    con = duckdb.connect(":memory:")
+    init_tables(con)
+
+    # Buy with entry_hfq_factor = 1.0, duplicate trade_id must be skipped without doubling shares
+    r1 = record_buy_fill(
+        con, trade_date="2026-12-01", symbol="sh603169", name="兰石重装",
+        shares=1000, actual_fill_price=20.0, init_stop_bfq=18.6,
+        entry_hfq_factor=1.0, trade_id="QMT-20261201-B-603169.SH-1001",
+    )
+    r1_dup = record_buy_fill(
+        con, trade_date="2026-12-01", symbol="sh603169", name="兰石重装",
+        shares=1000, actual_fill_price=20.0, init_stop_bfq=18.6,
+        entry_hfq_factor=1.0, trade_id="QMT-20261201-B-603169.SH-1001",
+    )
+    assert r1_dup.get("skipped_duplicate") is True
+    sh = con.execute("SELECT shares FROM portfolio_positions WHERE symbol = 'sh603169'").fetchone()[0]
+    assert sh == 1000
+
+    # Simulate 10送10 ex-dividend (hfq_factor doubles 1.0 -> 2.0, unadjusted price halves 20 -> 10.5 = +5% gain!)
+    s1 = record_sell_fill(
+        con, trade_date="2026-12-10", symbol="sh603169",
+        shares=1000, actual_fill_price=10.5, exit_hfq_factor=2.0,
+        trade_id="QMT-20261210-S-603169.SH-2001",
+    )
+    assert s1["realized_pnl_yuan"] > 450.0, f"Ex-div sell should be profitable, got {s1}"
+    s1_dup = record_sell_fill(
+        con, trade_date="2026-12-10", symbol="sh603169",
+        shares=1000, actual_fill_price=10.5, exit_hfq_factor=2.0,
+        trade_id="QMT-20261210-S-603169.SH-2001",
+    )
+    assert s1_dup.get("skipped_duplicate") is True
+    con.close()

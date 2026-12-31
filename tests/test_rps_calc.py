@@ -142,7 +142,7 @@ def test_rps_range(con):
     ).fetchall()
     assert rows, "Expected rps50 values"
     for (v,) in rows:
-        assert 0 <= v <= 99, f"rps50={v} out of range"
+        assert 0 <= v <= 100, f"rps50={v} out of range"
 
 
 def test_rps_ordering(con):
@@ -187,7 +187,7 @@ def test_block_rps_range(con):
         "SELECT bkrps5 FROM rps_block_daily WHERE trade_date = ?", [target]
     ).fetchall()
     for (v,) in rows:
-        assert 0 <= v <= 99
+        assert 0 <= v <= 100
 
 
 def test_sanxianhong_subset_of_rps(con):

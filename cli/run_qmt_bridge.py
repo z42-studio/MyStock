@@ -153,16 +153,28 @@ def main(
                 if trader.connect() != 0:
                     raise click.ClickException("连接 miniQMT 交易客户端失败")
                 acc = StockAccount(account)
+                # 报单前查询当日已提交的 MyStockSwing 委托，防止重复执行造成双倍下单
+                existing_orders = trader.query_stock_orders(acc) or []
+                submitted_keys = {
+                    (str(getattr(o, "stock_code", "")), getattr(o, "order_type", None))
+                    for o in existing_orders
+                    if str(getattr(o, "strategy_name", "")) == "MyStockSwing"
+                }
                 for d in decisions:
                     if d["decision"] != "SUBMIT":
                         continue
                     xt_side = xtconstant.STOCK_BUY if d["order_side"] == "BUY" else xtconstant.STOCK_SELL
+                    if (d["xt_code"], xt_side) in submitted_keys:
+                        d["decision"] = "SKIP_ALREADY_SUBMITTED"
+                        d["reason"] = "当日已存在同标的同方向 MyStockSwing 委托，防重复下单跳过"
+                        continue
                     oid = trader.order_stock(
                         acc, d["xt_code"], xt_side, int(d["shares"]),
                         xtconstant.FIX_PRICE, float(d["order_price"]),
                         "MyStockSwing", d["reason"][:32],
                     )
                     d["broker_order_id"] = oid
+                    submitted_keys.add((d["xt_code"], xt_side))
                 trader.stop()
             else:
                 # Dry-run：使用指令单参考收盘价模拟开盘价演练
@@ -194,9 +206,12 @@ def main(
         trader.stop()
 
         plan_map = {(str(r["order_side"]).upper(), to_xt_code(str(r["symbol"]))): r for _, r in orders_df.iterrows()}
+        held_rows = con.execute("SELECT symbol FROM portfolio_positions").fetchall()
+        held_xt_map = {to_xt_code(str(r[0])): str(r[0]) for r in held_rows if to_xt_code(str(r[0]))}
         synced = 0
+        skipped = 0
         today_s = pd.Timestamp.now().strftime("%Y-%m-%d")
-        for tr in trades:
+        for idx, tr in enumerate(trades):
             xc = str(getattr(tr, "stock_code", ""))
             side = "BUY" if getattr(tr, "order_type", None) == xtconstant.STOCK_BUY else "SELL"
             qty = int(getattr(tr, "traded_volume", 0))
@@ -204,24 +219,39 @@ def main(
             if qty <= 0 or px <= 0:
                 continue
             plan_r = plan_map.get((side, xc))
-            sym = str(plan_r["symbol"]) if plan_r is not None else xc
+            is_swing_tag = str(getattr(tr, "strategy_name", "")) == "MyStockSwing"
+            # 仅同步命中指令单、本策略标签或已有策略持仓的成交，避免误把账户内无关手工单写入账本
+            if plan_r is None and not is_swing_tag and xc not in held_xt_map:
+                skipped += 1
+                continue
+            sym = str(plan_r["symbol"]) if plan_r is not None else held_xt_map.get(xc, xc)
+            broker_tid = str(getattr(tr, "traded_id", "") or getattr(tr, "order_id", "") or idx).strip()
+            det_tid = f"QMT-{today_s.replace('-', '')}-{side[0]}-{xc}-{broker_tid}"
             if side == "BUY":
-                record_buy_fill(
+                res = record_buy_fill(
                     con, trade_date=today_s, symbol=sym,
                     name=str(plan_r["name"]) if plan_r is not None else "",
                     shares=qty, actual_fill_price=px,
                     planned_price=float(plan_r["ref_close_bfq"]) if plan_r is not None else px,
                     init_stop_bfq=float(plan_r["stop_price_bfq"]) if plan_r is not None else None,
                     primary_theme=str(plan_r["primary_theme"] or "") if plan_r is not None else "",
+                    trade_id=det_tid,
                 )
             else:
-                record_sell_fill(
+                if xc not in held_xt_map and plan_r is None:
+                    skipped += 1
+                    continue
+                res = record_sell_fill(
                     con, trade_date=today_s, symbol=sym, shares=qty, actual_fill_price=px,
                     planned_price=float(plan_r["ref_close_bfq"]) if plan_r is not None else px,
                     exit_reason=str(plan_r["action_reason"] or "QMT_SYNC") if plan_r is not None else "QMT_SYNC",
+                    trade_id=det_tid,
                 )
-            synced += 1
-        click.echo(f"[qmt_bridge] synced {synced} fills into trades_ledger.")
+            if res.get("skipped_duplicate"):
+                skipped += 1
+            else:
+                synced += 1
+        click.echo(f"[qmt_bridge] synced {synced} fills into trades_ledger (skipped={skipped}).")
     finally:
         con.close()
 

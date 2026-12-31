@@ -166,14 +166,26 @@ def sync_dragon_feed(
             remote_manifest = json.loads(remote_manifest_bytes.decode("utf-8"))
             if _local_feed_matches_manifest(target_dir, remote_manifest):
                 return {"status": "up_to_date", "feed_dir": str(target_dir), "as_of_date": remote_manifest.get("as_of_date")}
-            for fname in FEED_PARQUET_FILES:
-                raw = _http_get_bytes(f"{eff_base_url}/{fname}", token=eff_token, timeout=timeout)
-                tmp = target_dir / f"{fname}.tmp"
-                tmp.write_bytes(raw)
-                os.replace(tmp, target_dir / fname)
-            tmp_m = target_dir / f"{FEED_MANIFEST_FILE}.tmp"
-            tmp_m.write_bytes(remote_manifest_bytes)
-            os.replace(tmp_m, target_dir / FEED_MANIFEST_FILE)
+            staged: list[tuple[Path, Path]] = []
+            files_meta = remote_manifest.get("files") or {}
+            try:
+                for fname in FEED_PARQUET_FILES:
+                    raw = _http_get_bytes(f"{eff_base_url}/{fname}", token=eff_token, timeout=timeout)
+                    want_sha = (files_meta.get(fname) or {}).get("sha256")
+                    if want_sha and hashlib.sha256(raw).hexdigest() != want_sha:
+                        raise ValueError(f"{fname} sha256 校验失败，已中止切换")
+                    tmp = target_dir / f"{fname}.tmp"
+                    tmp.write_bytes(raw)
+                    staged.append((tmp, target_dir / fname))
+                tmp_m = target_dir / f"{FEED_MANIFEST_FILE}.tmp"
+                tmp_m.write_bytes(remote_manifest_bytes)
+                staged.append((tmp_m, target_dir / FEED_MANIFEST_FILE))
+                for tmp_p, dst_p in staged:
+                    os.replace(tmp_p, dst_p)
+            except Exception:
+                for tmp_p, _ in staged:
+                    tmp_p.unlink(missing_ok=True)
+                raise
             return {"status": "downloaded", "feed_dir": str(target_dir), "as_of_date": remote_manifest.get("as_of_date")}
         except Exception as exc:
             return {"status": "offline_fallback", "feed_dir": str(target_dir), "error": str(exc)}
@@ -191,18 +203,30 @@ def sync_dragon_feed(
                 remote_manifest = json.loads(remote_manifest_bytes.decode("utf-8"))
                 if _local_feed_matches_manifest(target_dir, remote_manifest):
                     return {"status": "up_to_date", "feed_dir": str(target_dir), "as_of_date": remote_manifest.get("as_of_date")}
-                for fname in FEED_PARQUET_FILES:
-                    if fname not in assets:
-                        continue
-                    a_meta = assets[fname]
-                    dl_url = a_meta["url"] if eff_token else a_meta["browser_download_url"]
-                    raw = _http_get_bytes(dl_url, token=eff_token, timeout=timeout)
-                    tmp = target_dir / f"{fname}.tmp"
-                    tmp.write_bytes(raw)
-                    os.replace(tmp, target_dir / fname)
-                tmp_m = target_dir / f"{FEED_MANIFEST_FILE}.tmp"
-                tmp_m.write_bytes(remote_manifest_bytes)
-                os.replace(tmp_m, target_dir / FEED_MANIFEST_FILE)
+                staged: list[tuple[Path, Path]] = []
+                files_meta = remote_manifest.get("files") or {}
+                try:
+                    for fname in FEED_PARQUET_FILES:
+                        if fname not in assets:
+                            raise ValueError(f"Release 缺少必需文件: {fname}")
+                        a_meta = assets[fname]
+                        dl_url = a_meta["url"] if eff_token else a_meta["browser_download_url"]
+                        raw = _http_get_bytes(dl_url, token=eff_token, timeout=timeout)
+                        want_sha = (files_meta.get(fname) or {}).get("sha256")
+                        if want_sha and hashlib.sha256(raw).hexdigest() != want_sha:
+                            raise ValueError(f"{fname} sha256 校验失败，已中止切换")
+                        tmp = target_dir / f"{fname}.tmp"
+                        tmp.write_bytes(raw)
+                        staged.append((tmp, target_dir / fname))
+                    tmp_m = target_dir / f"{FEED_MANIFEST_FILE}.tmp"
+                    tmp_m.write_bytes(remote_manifest_bytes)
+                    staged.append((tmp_m, target_dir / FEED_MANIFEST_FILE))
+                    for tmp_p, dst_p in staged:
+                        os.replace(tmp_p, dst_p)
+                except Exception:
+                    for tmp_p, _ in staged:
+                        tmp_p.unlink(missing_ok=True)
+                    raise
                 return {"status": "downloaded", "feed_dir": str(target_dir), "as_of_date": remote_manifest.get("as_of_date")}
         except Exception as api_exc:
             # 私有仓库无 GITHUB_TOKEN 时尝试本地已登录的 gh CLI
@@ -365,7 +389,7 @@ def register_dragon_views(
         if fpath is not None and fpath.is_file():
             try:
                 con.execute(
-                    f"CREATE OR REPLACE TEMP VIEW {view_name} AS SELECT * FROM read_parquet('{_sql_quote(fpath)}')"
+                    f"CREATE OR REPLACE TEMP VIEW {view_name} AS SELECT * FROM read_parquet('{_sql_quote(fpath)}', hive_partitioning=false)"
                 )
                 loaded[view_name] = True
                 continue
