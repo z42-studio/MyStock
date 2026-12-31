@@ -161,9 +161,13 @@ def load_concept_breadth_snapshot(
         with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
             has_name_tbl = _table_exists(cur, "raw_symbol_name")
             has_sig_tbl = _table_exists(cur, "strategy_signals_daily")
+            has_pool_tbl = _table_exists(cur, "stock_pool") and bool(
+                cur.execute("SELECT 1 FROM stock_pool LIMIT 1").fetchall()
+            )
             if not _table_exists(cur, "v_stock_qfq") or not _table_exists(cur, "raw_kline_daily"):
                 return pd.DataFrame(columns=SNAPSHOT_COLUMNS)
 
+            pool_join = "JOIN stock_pool sp ON sp.symbol = k.symbol" if has_pool_tbl else ""
             st_join = (
                 "LEFT JOIN raw_symbol_name n ON n.symbol = k.symbol"
                 if has_name_tbl
@@ -214,6 +218,7 @@ def load_concept_breadth_snapshot(
                     RIGHT(CAST(k.symbol AS VARCHAR), 6) AS code6,
                     k.amount
                 FROM raw_kline_daily k
+                {pool_join}
                 {st_join}
                 WHERE k.date = CAST($1 AS DATE)
                   AND COALESCE(k.amount, 0) > 0
@@ -221,10 +226,11 @@ def load_concept_breadth_snapshot(
                   {st_where}
             ),
             mkt_amt AS (
-                SELECT COALESCE(SUM(amount), 0.0) AS total_amount
-                FROM raw_kline_daily
-                WHERE date = CAST($1 AS DATE)
-                  AND COALESCE(amount, 0) > 0
+                SELECT COALESCE(SUM(k.amount), 0.0) AS total_amount
+                FROM raw_kline_daily k
+                {pool_join}
+                WHERE k.date = CAST($1 AS DATE)
+                  AND COALESCE(k.amount, 0) > 0
             ),
             valid_members AS (
                 SELECT DISTINCT m.theme, k.symbol, m.code6, k.amount
@@ -272,7 +278,7 @@ def load_concept_breadth_snapshot(
                 FROM v_stock_qfq q
                 JOIN needed_syms ns ON ns.symbol = q.symbol
                 WHERE q.date <= CAST($1 AS DATE)
-                  AND q.date >= CAST($1 AS DATE) - INTERVAL '420 DAY'
+                  AND q.date >= CAST($1 AS DATE) - INTERVAL '550 DAY'
             ),
             qfq_today AS (
                 SELECT
@@ -478,6 +484,10 @@ def load_concept_breadth_series(
 
             has_name_tbl = _table_exists(cur, "raw_symbol_name")
             has_sig_tbl = _table_exists(cur, "strategy_signals_daily")
+            has_pool_tbl = _table_exists(cur, "stock_pool") and bool(
+                cur.execute("SELECT 1 FROM stock_pool LIMIT 1").fetchall()
+            )
+            pool_join = "JOIN stock_pool sp ON sp.symbol = k.symbol" if has_pool_tbl else ""
             st_join = "LEFT JOIN raw_symbol_name n ON n.symbol = k.symbol" if has_name_tbl else ""
             st_where = (
                 "AND COALESCE(n.name, '') NOT LIKE '%ST%' AND COALESCE(n.name, '') NOT LIKE '%退%'"
@@ -512,12 +522,13 @@ def load_concept_breadth_series(
                 SELECT DISTINCT code6 FROM pairs
             ),
             mkt_amt AS (
-                SELECT CAST(date AS DATE) AS d, COALESCE(SUM(amount), 0.0) AS total_amount
-                FROM raw_kline_daily
-                WHERE date >= CAST($1 AS DATE)
-                  AND date <= CAST($2 AS DATE)
-                  AND COALESCE(amount, 0) > 0
-                GROUP BY CAST(date AS DATE)
+                SELECT CAST(k.date AS DATE) AS d, COALESCE(SUM(k.amount), 0.0) AS total_amount
+                FROM raw_kline_daily k
+                {pool_join}
+                WHERE k.date >= CAST($1 AS DATE)
+                  AND k.date <= CAST($2 AS DATE)
+                  AND COALESCE(k.amount, 0) > 0
+                GROUP BY CAST(k.date AS DATE)
             ),
             k_sub AS (
                 SELECT
@@ -527,6 +538,7 @@ def load_concept_breadth_series(
                     k.amount
                 FROM raw_kline_daily k
                 JOIN needed_codes nc ON nc.code6 = RIGHT(CAST(k.symbol AS VARCHAR), 6)
+                {pool_join}
                 {st_join}
                 WHERE k.date >= CAST($1 AS DATE)
                   AND k.date <= CAST($2 AS DATE)

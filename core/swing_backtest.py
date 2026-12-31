@@ -759,29 +759,32 @@ def run_walk_forward_backtest(
         except Exception:
             radar_level_by_date = {}
 
-        if radar_level_by_date:
-            keep_mask: list[bool] = []
-            for r in sig_df.itertuples(index=False):
-                td_k = str(r.trade_date)[:10]
-                lvl = radar_level_by_date.get(td_k, "neutral")
-                if lvl == "extreme_hot":
-                    keep_mask.append(False)
-                elif lvl == "overheat":
-                    keep_mask.append(get_pattern_family(str(r.strategy)) == "PULLBACK")
-                elif lvl in ("low", "extreme_low"):
-                    keep_mask.append(str(r.strategy) in weak_set)
-                else:
-                    keep_mask.append(True)
-            sig_df = sig_df.loc[keep_mask].reset_index(drop=True)
-            if sig_df.empty:
-                if save_summary:
-                    from core.db import duckdb_transaction
-                    if mode == "dragon_ab":
-                        _ensure_attr3d_table()
-                    with duckdb_transaction(con):
-                        _clear_eval_scope()
-                _report(1.0, "启用中线牛熊开关后无放行信号")
-                return pd.DataFrame(), []
+        if not radar_level_by_date:
+            _report(1.0, "market_breadth_daily 为空，无法启用中线牛熊开关")
+            return pd.DataFrame(), []
+
+        keep_mask: list[bool] = []
+        for r in sig_df.itertuples(index=False):
+            td_k = str(r.trade_date)[:10]
+            lvl = radar_level_by_date.get(td_k, "neutral")
+            if lvl == "extreme_hot":
+                keep_mask.append(False)
+            elif lvl == "overheat":
+                keep_mask.append(get_pattern_family(str(r.strategy)) == "PULLBACK")
+            elif lvl in ("low", "extreme_low"):
+                keep_mask.append(str(r.strategy) in weak_set)
+            else:
+                keep_mask.append(True)
+        sig_df = sig_df.loc[keep_mask].reset_index(drop=True)
+        if sig_df.empty:
+            if save_summary:
+                from core.db import duckdb_transaction
+                if mode == "dragon_ab":
+                    _ensure_attr3d_table()
+                with duckdb_transaction(con):
+                    _clear_eval_scope()
+            _report(1.0, "启用中线牛熊开关后无放行信号")
+            return pd.DataFrame(), []
 
     uniq_syms = sorted(sig_df["symbol"].unique().tolist())
     n_syms = len(uniq_syms)

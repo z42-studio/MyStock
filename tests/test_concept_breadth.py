@@ -250,3 +250,33 @@ def test_concept_breadth_without_feed_returns_empty_safely(tmp_path: Path):
         assert used_backfill is False
     finally:
         con.close()
+
+
+def test_concept_breadth_excludes_index_etf_from_market_amount_denominator(tmp_path: Path):
+    """raw_kline_daily 混入高成交额宽基指数（不在 stock_pool 中）时，概念成交额占比% 不受干扰。"""
+    con, dates = _make_minimal_market_db()
+    feed_dir = tmp_path / "dragon_feed"
+    _write_concept_feed(feed_dir, dates)
+    last_d = dates[-1]
+    try:
+        # 仅把 A 股股票写入 stock_pool（不含宽基指数 sh000001）
+        con.execute("INSERT INTO stock_pool SELECT symbol, name FROM raw_symbol_name")
+        # 往 raw_kline_daily 注入巨额宽基指数 sh000001（单日成交额 100000，远超全市场股票 4500）
+        for d in dates:
+            con.execute(
+                "INSERT INTO raw_kline_daily VALUES ('sh000001', 3000, 3050, 2980, 3020, 100000.0, 50000000, ?)",
+                [d],
+            )
+
+        snap = load_concept_breadth_snapshot(con, last_d.isoformat(), feed_dir=feed_dir, min_members=5)
+        row_a = snap[snap["概念题材"] == "商业航天"].iloc[0]
+        # 商业航天有效成交额 = 1000.0，A股股票池总成交额 = 4500.0 -> 22.22%（若混入指数则仅 0.96%）
+        assert row_a["成交额占比%"] == pytest.approx(22.22)
+
+        ser, _ = load_concept_breadth_series(
+            con, "商业航天", last_d.isoformat(), lookback_days=10, feed_dir=feed_dir
+        )
+        assert ser.iloc[-1]["成交额占比%"] == pytest.approx(22.22)
+    finally:
+        con.close()
+

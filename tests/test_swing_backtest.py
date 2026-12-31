@@ -328,3 +328,53 @@ def test_walk_forward_regime_gate_and_3d_attribution_zero_accumulation(tmp_path:
     con.close()
 
 
+def test_regime_gate_aborts_when_market_breadth_daily_empty():
+    """use_regime_gate=True 且 market_breadth_daily 为空时，禁止静默裸跑或写入 price_only_gated。"""
+    con = duckdb.connect(":memory:")
+    init_tables(con)
+    con.execute("""
+        CREATE TABLE raw_kline_daily (
+            symbol VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE,
+            close DOUBLE, volume BIGINT, amount DOUBLE
+        );
+        CREATE TABLE raw_adjust_factor (symbol VARCHAR, date DATE, hfq_factor DOUBLE);
+        CREATE VIEW v_stock_qfq AS
+        SELECT k.symbol, k.date, k.open, k.high, k.low, k.close, k.volume, k.amount,
+               COALESCE(f.hfq_factor, 1.0) AS hfq_factor
+        FROM raw_kline_daily k
+        LEFT JOIN raw_adjust_factor f ON f.symbol = k.symbol AND f.date = k.date;
+    """)
+    base_d = date(2025, 11, 1)
+    for i in range(60):
+        dt = base_d + timedelta(days=i)
+        px = 10.0 + i * 0.1
+        con.execute(
+            "INSERT INTO raw_kline_daily VALUES ('sh600001', ?, ?, ?, ?, ?, 1000000, 1e8)",
+            [dt, px, px * 1.02, px * 0.98, px],
+        )
+        con.execute("INSERT INTO raw_adjust_factor VALUES ('sh600001', ?, 1.0)", [dt])
+    con.execute("""
+        INSERT INTO strategy_signals_daily VALUES
+            ('2025-12-01', 'ma_volume', 'sh600001', '测试股', 13.0, 2.0, 3.0, 1e8, 5e9, 92, 94, 95, 'sig')
+    """)
+
+    msgs: list[str] = []
+    summary_df, trades = run_walk_forward_backtest(
+        con,
+        split_date="2026-01-01",
+        mode="price_only",
+        use_regime_gate=True,
+        save_summary=True,
+        progress_cb=lambda _pct, msg: msgs.append(msg),
+    )
+    assert summary_df.empty
+    assert trades == []
+    assert any("market_breadth_daily" in m for m in msgs)
+    cnt = con.execute(
+        "SELECT COUNT(*) FROM strategy_eval_summary WHERE eval_mode = 'price_only_gated'"
+    ).fetchone()[0]
+    assert cnt == 0
+    con.close()
+
+
+

@@ -639,20 +639,27 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
         st.markdown("##### 🧭 三维场景归因（形态 × 题材阶段 × 角色）")
         from core.pattern_strategies import STRATEGY_META as _SW_STRAT_META
 
-        d1, d2, d3 = st.columns([1.4, 1.3, 1.3])
+        d1, d2, d3, d4 = st.columns([1.3, 0.9, 1.1, 1.2])
         attr_src = d1.selectbox(
             "数据源",
             ["回测 dragon_ab", "回测 dragon_ab_gated", "实盘交割账本"],
             index=0,
             key="sw_3d_src",
         )
-        role_filter = d2.selectbox(
+        split_filter = d2.selectbox(
+            "区间",
+            ["ALL", "OOS", "IS"],
+            index=0,
+            key="sw_3d_split",
+            disabled=(attr_src == "实盘交割账本"),
+        )
+        role_filter = d3.selectbox(
             "角色筛选",
             ["全部", "CORE", "PIONEER", "FOLLOW", "UNMAPPED"],
             index=0,
             key="sw_3d_role",
         )
-        min_n = d3.slider("最小样本数 N ≥", min_value=1, max_value=30, value=5, key="sw_3d_min_n")
+        min_n = d4.slider("最小样本数 N ≥", min_value=1, max_value=30, value=5, key="sw_3d_min_n")
 
         cur3d = open_cursor(get_con(db_path))
         try:
@@ -666,10 +673,10 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                         strategy, theme_stage_group, role_group,
                         filled_trades, win_rate_pct, payoff_ratio, expectancy_r
                     FROM strategy_eval_attribution_3d
-                    WHERE eval_mode = $1 AND split_tag = 'ALL'
+                    WHERE eval_mode = $1 AND split_tag = $2
                     ORDER BY expectancy_r DESC NULLS LAST, filled_trades DESC, strategy ASC
                     """,
-                    [target_mode],
+                    [target_mode, split_filter],
                 ).df()
         except Exception:
             raw_3d = pd.DataFrame()
