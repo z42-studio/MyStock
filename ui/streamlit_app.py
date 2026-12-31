@@ -4003,19 +4003,20 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                 st.session_state["sw_last_regime"] = reg
             elif sw_kind == "backtest":
                 t0 = time.perf_counter()
-                with st.spinner("正在运行 T+1 样本外回测，请稍候..."):
-                    summary_df, trades = _run_db_write(
-                        db_path,
-                        lambda wcon: run_walk_forward_backtest(
-                            wcon,
-                            split_date=str(sw_task["split_date"]),
-                            start_date=sw_task.get("start_date"),
-                            mode=str(sw_task["mode"]),
-                            cfg=bt_cfg,
-                            db_path=db_path,
-                            save_summary=True,
-                        ),
-                    )
+                prog_bar = st.progress(0.0, text="正在准备 T+1 样本外回测...")
+                summary_df, trades = _run_db_write(
+                    db_path,
+                    lambda wcon: run_walk_forward_backtest(
+                        wcon,
+                        split_date=str(sw_task["split_date"]),
+                        start_date=sw_task.get("start_date"),
+                        mode=str(sw_task["mode"]),
+                        cfg=bt_cfg,
+                        db_path=db_path,
+                        save_summary=True,
+                        progress_cb=lambda frac, msg: prog_bar.progress(frac, text=msg),
+                    ),
+                )
                 elapsed = time.perf_counter() - t0
                 n_strats = int(summary_df["strategy"].nunique()) if not summary_df.empty else 0
                 wl = (

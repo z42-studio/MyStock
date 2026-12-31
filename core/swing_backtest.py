@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import duckdb
 import numpy as np
@@ -105,6 +106,286 @@ class TradeResult:
     r_multiple: float | None = None
 
 
+@dataclass(slots=True)
+class _BarArrays:
+    """单只标的预提取的只读数组视图（避免每条信号重复做 DataFrame 列转换与字符串切片）。"""
+
+    dates: list[str]
+    o_qfq: np.ndarray
+    h_qfq: np.ndarray
+    l_qfq: np.ndarray
+    c_qfq: np.ndarray
+    o_bfq: np.ndarray
+    h_bfq: np.ndarray
+    l_bfq: np.ndarray
+    pre_bfq: np.ndarray
+    atr14: np.ndarray
+    ma10: np.ndarray
+    ma20: np.ndarray
+    hhv250: np.ndarray
+
+
+def _bars_df_to_arrays(bars: pd.DataFrame) -> _BarArrays:
+    return _BarArrays(
+        dates=[str(d)[:10] for d in bars["trade_date"].tolist()],
+        o_qfq=bars["open_qfq"].to_numpy(dtype=float, copy=False),
+        h_qfq=bars["high_qfq"].to_numpy(dtype=float, copy=False),
+        l_qfq=bars["low_qfq"].to_numpy(dtype=float, copy=False),
+        c_qfq=bars["close_qfq"].to_numpy(dtype=float, copy=False),
+        o_bfq=bars["open_bfq"].to_numpy(dtype=float, copy=False),
+        h_bfq=bars["high_bfq"].to_numpy(dtype=float, copy=False),
+        l_bfq=bars["low_bfq"].to_numpy(dtype=float, copy=False),
+        pre_bfq=bars["preclose_bfq"].to_numpy(dtype=float, copy=False),
+        atr14=bars["atr14_qfq"].to_numpy(dtype=float, copy=False),
+        ma10=bars["ma10_qfq"].to_numpy(dtype=float, copy=False),
+        ma20=bars["ma20_qfq"].to_numpy(dtype=float, copy=False),
+        hhv250=bars["hhv250_qfq"].to_numpy(dtype=float, copy=False),
+    )
+
+
+def _simulate_from_arrays(
+    arr: _BarArrays,
+    signal_idx: int,
+    *,
+    symbol: str,
+    strategy: str,
+    action_bucket: str = "UNMAPPED",
+    dragon_role: str = "",
+    dragon_buyability: str = "",
+    primary_theme: str | None = None,
+    ebb_dates_for_theme: set[str] | None = None,
+    st_dates_for_symbol: set[str] | None = None,
+    cfg: dict | None = None,
+) -> TradeResult:
+    """在预提取数组上执行单笔信号的严格 A 股 T+1 微观撮合与 4 条机械出场模拟。"""
+    c = DEFAULT_BACKTEST_CFG if cfg is None else {**DEFAULT_BACKTEST_CFG, **cfg}
+    family = get_pattern_family(strategy)
+    dates = arr.dates
+    n = len(dates)
+    # 至少需要 T+1（入场）与 T+2（A股 T+1 最早合法卖出日），避免末尾数据伪造当日 T+1 平仓
+    if signal_idx < 0 or signal_idx + 2 >= n:
+        return TradeResult(
+            signal_date=dates[signal_idx] if 0 <= signal_idx < n else "",
+            symbol=symbol,
+            strategy=strategy,
+            pattern_family=family,
+            action_bucket=action_bucket,
+            dragon_role=dragon_role,
+            status="NO_DATA",
+        )
+
+    o_qfq = arr.o_qfq
+    h_qfq = arr.h_qfq
+    l_qfq = arr.l_qfq
+    c_qfq = arr.c_qfq
+    o_bfq = arr.o_bfq
+    h_bfq = arr.h_bfq
+    l_bfq = arr.l_bfq
+    pre_bfq = arr.pre_bfq
+    atr14 = arr.atr14
+    ma10 = arr.ma10
+    ma20 = arr.ma20
+    hhv250 = arr.hhv250
+
+    isfinite = math.isfinite
+    sig_date = dates[signal_idx]
+    t1_idx = signal_idx + 1
+    t1_date = dates[t1_idx]
+    st_set = st_dates_for_symbol
+    ebb_set = ebb_dates_for_theme
+
+    # 1. 入场撮合（T+1 开盘）：剔除一字涨停 & LIKELY_ONE_WORD
+    is_st_t1 = (t1_date in st_set) if st_set else False
+    lu_t1, _ = calc_limit_prices(symbol, float(pre_bfq[t1_idx]), t1_date, is_st=is_st_t1)
+    if (dragon_buyability and dragon_buyability.upper() == "LIKELY_ONE_WORD") or is_one_word_limit_up(
+        float(o_bfq[t1_idx]), float(l_bfq[t1_idx]), lu_t1
+    ):
+        return TradeResult(
+            signal_date=sig_date,
+            symbol=symbol,
+            strategy=strategy,
+            pattern_family=family,
+            action_bucket=action_bucket,
+            dragon_role=dragon_role,
+            status="UNFILLABLE",
+            exit_reason="ONE_WORD_LIMIT_UP",
+        )
+
+    close_t = float(c_qfq[signal_idx])
+    open_t1 = float(o_qfq[t1_idx])
+    if not (isfinite(close_t) and close_t > 0.0 and isfinite(open_t1) and open_t1 > 0.0):
+        return TradeResult(
+            signal_date=sig_date,
+            symbol=symbol,
+            strategy=strategy,
+            pattern_family=family,
+            action_bucket=action_bucket,
+            dragon_role=dragon_role,
+            status="NO_DATA",
+        )
+
+    # 跳空超界过滤
+    max_gap_up = float(c["max_gap_up_pct"])
+    max_gap_dn = float(c["max_gap_down_pct"])
+    gap_pct = (open_t1 / close_t - 1.0) * 100.0
+    if gap_pct > max_gap_up or gap_pct < max_gap_dn:
+        return TradeResult(
+            signal_date=sig_date,
+            symbol=symbol,
+            strategy=strategy,
+            pattern_family=family,
+            action_bucket=action_bucket,
+            dragon_role=dragon_role,
+            status="SKIPPED_GAP",
+            exit_reason=f"GAP_{gap_pct:+.1f}%",
+        )
+
+    # 按 T+1 开盘 + 滑点 + 买佣成交
+    slip_bps = float(c["slippage_bps"])
+    buy_cost_mult = 1.0 + (slip_bps + float(c["buy_fee_bps"])) / 10000.0
+    sell_cost_mult = 1.0 - (slip_bps + float(c["sell_fee_bps"])) / 10000.0
+    entry_px = open_t1 * buy_cost_mult
+
+    # 严格取 T 日（信号日收盘）的 ATR14，绝不偷看 T+1 收盘
+    atr_t = float(atr14[signal_idx])
+    if not isfinite(atr_t) or atr_t <= 0.0:
+        atr_t = open_t1 * 0.035
+    init_stop = max(
+        open_t1 - float(c["stop_atr_mult"]) * atr_t,
+        open_t1 * (1.0 - float(c["max_stop_pct"])),
+    )
+    risk_1r = max(entry_px - init_stop, entry_px * 0.01)
+
+    breakeven_lvl = open_t1 * (1.0 + float(c["breakeven_trigger_pct"]))
+    breakeven_stop = open_t1 * 1.005
+    leader_lvl = open_t1 * (1.0 + float(c["leader_trigger_pct"]))
+    time_stop_days = int(c["time_stop_days"])
+    time_stop_min_peak = float(c["time_stop_min_peak_pct"])
+    time_stop_close_cap = open_t1 * (1.0 + float(c["time_stop_close_cap_pct"]))
+    max_hold_days = int(c["max_hold_days"])
+
+    current_stop = init_stop
+    # T+1 当日严格锁仓不可卖出；收盘后更新最高价基准
+    c_t1 = float(c_qfq[t1_idx])
+    h_t1 = float(h_qfq[t1_idx])
+    highest_close = c_t1 if isfinite(c_t1) else open_t1
+    highest_high = h_t1 if isfinite(h_t1) else open_t1
+    is_leader_mode = False
+    pending_exit_reason: str | None = None
+
+    exit_idx: int | None = None
+    exit_px: float | None = None
+    exit_reason = ""
+    has_theme_ebb = bool(primary_theme and ebb_set)
+
+    # 2. 从 T+2 开始逐日扫描 4 条机械出场规则
+    for k in range(t1_idx + 1, n):
+        dk = dates[k]
+        hold_days = k - t1_idx
+        is_st_k = (dk in st_set) if st_set else False
+        _, ld_k = calc_limit_prices(symbol, float(pre_bfq[k]), dk, is_st=is_st_k)
+        ld_sealed = is_one_word_limit_down(float(o_bfq[k]), float(h_bfq[k]), ld_k)
+
+        # 2a. 处理前一日收盘触发（或前日跌停顺延）的次日开盘出场指令
+        if pending_exit_reason is not None:
+            if ld_sealed:
+                # 核按钮一字跌停封死：禁止成交，继续顺延到下一个开板日
+                continue
+            exit_idx = k
+            exit_px = float(o_qfq[k]) * sell_cost_mult
+            exit_reason = pending_exit_reason
+            break
+
+        # 2b. 规则 1：空间硬止损 / 保本止损（盘中低点触及即判定）
+        lk = float(l_qfq[k])
+        if isfinite(lk) and lk <= current_stop:
+            if ld_sealed:
+                pending_exit_reason = "STOP_LOSS_DEFERRED_LD"
+                continue
+            ok = float(o_qfq[k])
+            raw_exit = ok if ok < current_stop else current_stop
+            exit_idx = k
+            exit_px = raw_exit * sell_cost_mult
+            exit_reason = "BREAKEVEN_STOP" if current_stop >= open_t1 else "STOP_LOSS"
+            break
+
+        # 2c. 盘后更新持仓状态（最高收盘 / 保本推进 / 领头羊宽幅模式）
+        ck = float(c_qfq[k])
+        ck_fin = isfinite(ck)
+        if ck_fin and ck > highest_close:
+            highest_close = ck
+        hk = float(h_qfq[k])
+        if isfinite(hk) and hk > highest_high:
+            highest_high = hk
+
+        if highest_close >= breakeven_lvl and breakeven_stop > current_stop:
+            current_stop = breakeven_stop
+        if not is_leader_mode and hold_days <= 15 and highest_close >= leader_lvl:
+            is_leader_mode = True
+
+        # 2d. 规则 2：时间止损（持有满 5 个交易日起收盘检查，与实盘 evaluate_open_positions 口径一致）
+        if (
+            hold_days >= time_stop_days
+            and (highest_high / open_t1 - 1.0) < time_stop_min_peak
+            and ck_fin
+            and ck <= time_stop_close_cap
+        ):
+            pending_exit_reason = "TIME_STOP"
+            continue
+
+        # 2e. 规则 3：题材退潮抢跑（所属主线 EBB 且破 MA10）
+        if has_theme_ebb and (dk in ebb_set) and ck_fin:  # type: ignore[operator]
+            m10k = float(ma10[k])
+            if isfinite(m10k) and ck < m10k:
+                pending_exit_reason = "CYCLE_EBB_EXIT"
+                continue
+
+        # 2f. 规则 4：移动止盈（领头羊宽幅锁仓 vs 普通 MA10）
+        if is_leader_mode:
+            if ck_fin:
+                m20k = float(ma20[k])
+                hhvk = float(hhv250[k])
+                if (isfinite(m20k) and ck < m20k) or (isfinite(hhvk) and ck < 0.90 * hhvk):
+                    pending_exit_reason = "LEADER_TRAILING_EXIT"
+                    continue
+        else:
+            if hold_days >= 2 and ck_fin:
+                m10k = float(ma10[k])
+                if isfinite(m10k) and ck < m10k:
+                    pending_exit_reason = "TRAILING_MA10"
+                    continue
+            if hold_days >= max_hold_days:
+                pending_exit_reason = "MAX_HOLD"
+                continue
+
+    # 若扫描到数据末尾仍未触发平仓，按最后一根有效收盘价盯市结算
+    if exit_idx is None:
+        exit_idx = n - 1
+        exit_px = float(c_qfq[exit_idx]) * sell_cost_mult
+        exit_reason = pending_exit_reason or "END_OF_DATA"
+
+    pnl_pct = (exit_px / entry_px - 1.0) * 100.0
+    r_mult = (exit_px - entry_px) / risk_1r
+    return TradeResult(
+        signal_date=sig_date,
+        symbol=symbol,
+        strategy=strategy,
+        pattern_family=family,
+        action_bucket=action_bucket,
+        dragon_role=dragon_role,
+        status="FILLED",
+        entry_date=t1_date,
+        exit_date=dates[exit_idx],
+        entry_price=round(entry_px, 4),
+        exit_price=round(exit_px, 4),
+        init_stop=round(init_stop, 4),
+        exit_reason=exit_reason,
+        hold_days=int(exit_idx - t1_idx),
+        pnl_pct=round(pnl_pct, 2),
+        r_multiple=round(r_mult, 3),
+    )
+
+
 def simulate_single_trade(
     bars: pd.DataFrame,
     signal_idx: int,
@@ -126,210 +407,18 @@ def simulate_single_trade(
     open_bfq, high_bfq, low_bfq, close_bfq, preclose_bfq,
     atr14_qfq, ma10_qfq, ma20_qfq, hhv250_qfq
     """
-    c = {**DEFAULT_BACKTEST_CFG, **(cfg or {})}
-    family = get_pattern_family(strategy)
-    n = len(bars)
-    # 至少需要 T+1（入场）与 T+2（A股 T+1 最早合法卖出日），避免末尾数据伪造当日 T+1 平仓
-    if signal_idx < 0 or signal_idx + 2 >= n:
-        return TradeResult(
-            signal_date=str(bars["trade_date"].iloc[signal_idx])[:10] if 0 <= signal_idx < n else "",
-            symbol=symbol,
-            strategy=strategy,
-            pattern_family=family,
-            action_bucket=action_bucket,
-            dragon_role=dragon_role,
-            status="NO_DATA",
-        )
-
-    dates = bars["trade_date"].astype(str).str.slice(0, 10).to_numpy()
-    o_qfq = bars["open_qfq"].to_numpy(dtype=float)
-    h_qfq = bars["high_qfq"].to_numpy(dtype=float)
-    l_qfq = bars["low_qfq"].to_numpy(dtype=float)
-    c_qfq = bars["close_qfq"].to_numpy(dtype=float)
-    o_bfq = bars["open_bfq"].to_numpy(dtype=float)
-    h_bfq = bars["high_bfq"].to_numpy(dtype=float)
-    l_bfq = bars["low_bfq"].to_numpy(dtype=float)
-    pre_bfq = bars["preclose_bfq"].to_numpy(dtype=float)
-    atr14 = bars["atr14_qfq"].to_numpy(dtype=float)
-    ma10 = bars["ma10_qfq"].to_numpy(dtype=float)
-    ma20 = bars["ma20_qfq"].to_numpy(dtype=float)
-    hhv250 = bars["hhv250_qfq"].to_numpy(dtype=float)
-
-    sig_date = dates[signal_idx]
-    t1_idx = signal_idx + 1
-    t1_date = dates[t1_idx]
-    st_set = st_dates_for_symbol or set()
-    ebb_set = ebb_dates_for_theme or set()
-
-    # 1. 入场撮合（T+1 开盘）：剔除一字涨停 & LIKELY_ONE_WORD
-    lu_t1, _ = calc_limit_prices(symbol, pre_bfq[t1_idx], t1_date, is_st=(t1_date in st_set))
-    if str(dragon_buyability or "").upper() == "LIKELY_ONE_WORD" or is_one_word_limit_up(
-        o_bfq[t1_idx], l_bfq[t1_idx], lu_t1
-    ):
-        return TradeResult(
-            signal_date=sig_date,
-            symbol=symbol,
-            strategy=strategy,
-            pattern_family=family,
-            action_bucket=action_bucket,
-            dragon_role=dragon_role,
-            status="UNFILLABLE",
-            exit_reason="ONE_WORD_LIMIT_UP",
-        )
-
-    close_t = c_qfq[signal_idx]
-    open_t1 = o_qfq[t1_idx]
-    if not (np.isfinite(close_t) and close_t > 0 and np.isfinite(open_t1) and open_t1 > 0):
-        return TradeResult(
-            signal_date=sig_date,
-            symbol=symbol,
-            strategy=strategy,
-            pattern_family=family,
-            action_bucket=action_bucket,
-            dragon_role=dragon_role,
-            status="NO_DATA",
-        )
-
-    # 跳空超界过滤
-    gap_pct = (open_t1 / close_t - 1.0) * 100.0
-    if gap_pct > float(c["max_gap_up_pct"]) or gap_pct < float(c["max_gap_down_pct"]):
-        return TradeResult(
-            signal_date=sig_date,
-            symbol=symbol,
-            strategy=strategy,
-            pattern_family=family,
-            action_bucket=action_bucket,
-            dragon_role=dragon_role,
-            status="SKIPPED_GAP",
-            exit_reason=f"GAP_{gap_pct:+.1f}%",
-        )
-
-    # 按 T+1 开盘 + 滑点 + 买佣成交
-    buy_cost_mult = 1.0 + (float(c["slippage_bps"]) + float(c["buy_fee_bps"])) / 10000.0
-    sell_cost_mult = 1.0 - (float(c["slippage_bps"]) + float(c["sell_fee_bps"])) / 10000.0
-    entry_px = open_t1 * buy_cost_mult
-
-    # 严格取 T 日（信号日收盘）的 ATR14，绝不偷看 T+1 收盘
-    atr_t = atr14[signal_idx]
-    if not np.isfinite(atr_t) or atr_t <= 0:
-        atr_t = open_t1 * 0.035
-    init_stop = max(
-        open_t1 - float(c["stop_atr_mult"]) * atr_t,
-        open_t1 * (1.0 - float(c["max_stop_pct"])),
-    )
-    risk_1r = max(entry_px - init_stop, entry_px * 0.01)
-
-    current_stop = init_stop
-    # T+1 当日严格锁仓不可卖出；收盘后更新最高价基准
-    highest_close = c_qfq[t1_idx] if np.isfinite(c_qfq[t1_idx]) else open_t1
-    highest_high = h_qfq[t1_idx] if np.isfinite(h_qfq[t1_idx]) else open_t1
-    is_leader_mode = False
-    pending_exit_reason: str | None = None
-
-    exit_idx: int | None = None
-    exit_px: float | None = None
-    exit_reason = ""
-
-    # 2. 从 T+2 开始逐日扫描 4 条机械出场规则
-    for k in range(t1_idx + 1, n):
-        dk = dates[k]
-        hold_days = k - t1_idx
-        _, ld_k = calc_limit_prices(symbol, pre_bfq[k], dk, is_st=(dk in st_set))
-        ld_sealed = is_one_word_limit_down(o_bfq[k], h_bfq[k], ld_k)
-
-        # 2a. 处理前一日收盘触发（或前日跌停顺延）的次日开盘出场指令
-        if pending_exit_reason is not None:
-            if ld_sealed:
-                # 核按钮一字跌停封死：禁止成交，继续顺延到下一个开板日
-                continue
-            exit_idx = k
-            exit_px = o_qfq[k] * sell_cost_mult
-            exit_reason = pending_exit_reason
-            break
-
-        # 2b. 规则 1：空间硬止损 / 保本止损（盘中低点触及即判定）
-        if np.isfinite(l_qfq[k]) and l_qfq[k] <= current_stop:
-            if ld_sealed:
-                pending_exit_reason = "STOP_LOSS_DEFERRED_LD"
-                continue
-            raw_exit = min(o_qfq[k], current_stop)
-            exit_idx = k
-            exit_px = raw_exit * sell_cost_mult
-            exit_reason = "BREAKEVEN_STOP" if current_stop >= open_t1 else "STOP_LOSS"
-            break
-
-        # 2c. 盘后更新持仓状态（最高收盘 / 保本推进 / 领头羊宽幅模式）
-        if np.isfinite(c_qfq[k]):
-            highest_close = max(highest_close, c_qfq[k])
-        if np.isfinite(h_qfq[k]):
-            highest_high = max(highest_high, h_qfq[k])
-
-        if highest_close >= open_t1 * (1.0 + float(c["breakeven_trigger_pct"])):
-            current_stop = max(current_stop, open_t1 * 1.005)
-        if hold_days <= 15 and highest_close >= open_t1 * (1.0 + float(c["leader_trigger_pct"])):
-            is_leader_mode = True
-
-        # 2d. 规则 2：时间止损（持有满 5 个交易日起收盘检查，与实盘 evaluate_open_positions 口径一致）
-        if (
-            hold_days >= int(c["time_stop_days"])
-            and (highest_high / open_t1 - 1.0) < float(c["time_stop_min_peak_pct"])
-            and np.isfinite(c_qfq[k])
-            and c_qfq[k] <= open_t1 * (1.0 + float(c["time_stop_close_cap_pct"]))
-        ):
-            pending_exit_reason = "TIME_STOP"
-            continue
-
-        # 2e. 规则 3：题材退潮抢跑（所属主线 EBB 且破 MA10）
-        if (
-            primary_theme
-            and (dk in ebb_set)
-            and np.isfinite(ma10[k])
-            and np.isfinite(c_qfq[k])
-            and c_qfq[k] < ma10[k]
-        ):
-            pending_exit_reason = "CYCLE_EBB_EXIT"
-            continue
-
-        # 2f. 规则 4：移动止盈（领头羊宽幅锁仓 vs 普通 MA10）
-        if is_leader_mode:
-            broke_ma20 = np.isfinite(ma20[k]) and np.isfinite(c_qfq[k]) and c_qfq[k] < ma20[k]
-            broke_hhv = np.isfinite(hhv250[k]) and np.isfinite(c_qfq[k]) and c_qfq[k] < 0.90 * hhv250[k]
-            if broke_ma20 or broke_hhv:
-                pending_exit_reason = "LEADER_TRAILING_EXIT"
-                continue
-        else:
-            if hold_days >= 2 and np.isfinite(ma10[k]) and np.isfinite(c_qfq[k]) and c_qfq[k] < ma10[k]:
-                pending_exit_reason = "TRAILING_MA10"
-                continue
-            if hold_days >= int(c["max_hold_days"]):
-                pending_exit_reason = "MAX_HOLD"
-                continue
-
-    # 若扫描到数据末尾仍未触发平仓，按最后一根有效收盘价盯市结算
-    if exit_idx is None:
-        exit_idx = n - 1
-        exit_px = c_qfq[exit_idx] * sell_cost_mult
-        exit_reason = pending_exit_reason or "END_OF_DATA"
-
-    pnl_pct = (exit_px / entry_px - 1.0) * 100.0
-    r_mult = (exit_px - entry_px) / risk_1r
-    return TradeResult(
-        signal_date=sig_date,
+    return _simulate_from_arrays(
+        _bars_df_to_arrays(bars),
+        signal_idx,
         symbol=symbol,
         strategy=strategy,
-        pattern_family=family,
         action_bucket=action_bucket,
         dragon_role=dragon_role,
-        status="FILLED",
-        entry_date=t1_date,
-        exit_date=dates[exit_idx],
-        entry_price=round(float(entry_px), 4),
-        exit_price=round(float(exit_px), 4),
-        init_stop=round(float(init_stop), 4),
-        exit_reason=exit_reason,
-        hold_days=int(exit_idx - t1_idx),
-        pnl_pct=round(float(pnl_pct), 2),
-        r_multiple=round(float(r_mult), 3),
+        dragon_buyability=dragon_buyability,
+        primary_theme=primary_theme,
+        ebb_dates_for_theme=ebb_dates_for_theme,
+        st_dates_for_symbol=st_dates_for_symbol,
+        cfg=cfg,
     )
 
 
@@ -471,8 +560,17 @@ def run_walk_forward_backtest(
     pit_dir: str | Path | None = None,
     dedup_holding_overlap: bool = True,
     save_summary: bool = False,
+    progress_cb: Callable[[float, str], None] | None = None,
 ) -> tuple[pd.DataFrame, list[TradeResult]]:
     """从 DuckDB 加载信号与日线，执行双模式（price_only / dragon_ab）Walk-Forward 真实摩擦回测。"""
+    def _report(frac: float, msg: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(max(0.0, min(1.0, float(frac))), msg)
+            except Exception:
+                pass
+
+    _report(0.03, "正在初始化视图并加载历史策略信号...")
     register_dragon_views(con, resolve_feed_dir(db_path=db_path, feed_dir=feed_dir))
     register_pit_views(con, resolve_pit_dir(db_path=db_path, pit_dir=pit_dir))
 
@@ -483,6 +581,7 @@ def run_walk_forward_backtest(
             "SELECT CAST(MIN(trade_date) AS VARCHAR), CAST(MAX(trade_date) AS VARCHAR) FROM dragon_theme_cycle"
         ).fetchone()
         if not row or not row[0]:
+            _report(1.0, "未检测到 Dragon Feed 周期数据")
             return pd.DataFrame(), []
         eff_start = max(eff_start, str(row[0])[:10]) if eff_start else str(row[0])[:10]
         eff_end = min(eff_end, str(row[1])[:10]) if eff_end else str(row[1])[:10]
@@ -521,7 +620,13 @@ def run_walk_forward_backtest(
         params,
     ).df()
     if sig_df.empty:
+        _report(1.0, "无满足条件的信号")
         return pd.DataFrame(), []
+
+    uniq_syms = sorted(sig_df["symbol"].unique().tolist())
+    n_syms = len(uniq_syms)
+    n_sigs_total = len(sig_df)
+    _report(0.10, f"已加载 {n_sigs_total:,} 条信号（涉及 {n_syms:,} 只标的），正在预加载日线与指标...")
 
     # 预加载题材 EBB 退潮日集合
     ebb_map: dict[str, set[str]] = {}
@@ -546,63 +651,115 @@ def run_walk_forward_backtest(
         pass
 
     # 仅加载涉及标的的日线 + 预计算 ATR14/MA10/MA20/HHV250（550 自然日覆盖停牌后的完整 250 交易日）
-    uniq_syms = sorted(sig_df["symbol"].unique().tolist())
-    ph_sym = ", ".join(["?"] * len(uniq_syms))
+    # 用临时表 JOIN 替代数千个占位符 IN (...)，并把日期下界显式下推到 k/b 表
     min_sig_d = str(sig_df["trade_date"].min())[:10]
-    bars_df = con.execute(
-        f"""
-        WITH base AS (
+    con.register("_bt_syms", pd.DataFrame({"symbol": uniq_syms}))
+    try:
+        bars_df = con.execute(
+            """
+            WITH base AS (
+                SELECT
+                    q.symbol,
+                    CAST(q.date AS VARCHAR) AS trade_date,
+                    CAST(q.open  AS DOUBLE) AS open_qfq,
+                    CAST(q.high  AS DOUBLE) AS high_qfq,
+                    CAST(q.low   AS DOUBLE) AS low_qfq,
+                    CAST(q.close AS DOUBLE) AS close_qfq,
+                    CAST(k.open  AS DOUBLE) AS open_bfq,
+                    CAST(k.high  AS DOUBLE) AS high_bfq,
+                    CAST(k.low   AS DOUBLE) AS low_bfq,
+                    CAST(k.close AS DOUBLE) AS close_bfq,
+                    CAST(b.preclose AS DOUBLE) AS preclose_bfq,
+                    LAG(CAST(q.close AS DOUBLE)) OVER (PARTITION BY q.symbol ORDER BY q.date) AS prev_close_qfq
+                FROM v_stock_qfq q
+                JOIN _bt_syms        bs ON bs.symbol = q.symbol
+                JOIN raw_kline_daily k  ON k.symbol = q.symbol AND k.date = q.date
+                JOIN raw_basic_daily b  ON b.symbol = q.symbol AND b.date = q.date
+                WHERE q.date >= CAST(? AS DATE) - INTERVAL 550 DAY
+                  AND k.date >= CAST(? AS DATE) - INTERVAL 550 DAY
+                  AND b.date >= CAST(? AS DATE) - INTERVAL 550 DAY
+                  AND k.volume > 0
+            ),
+            tr_cte AS (
+                SELECT
+                    *,
+                    GREATEST(
+                        high_qfq - low_qfq,
+                        ABS(high_qfq - COALESCE(prev_close_qfq, close_qfq)),
+                        ABS(low_qfq  - COALESCE(prev_close_qfq, close_qfq))
+                    ) AS tr_qfq
+                FROM base
+            )
             SELECT
-                q.symbol,
-                CAST(q.date AS VARCHAR) AS trade_date,
-                CAST(q.open  AS DOUBLE) AS open_qfq,
-                CAST(q.high  AS DOUBLE) AS high_qfq,
-                CAST(q.low   AS DOUBLE) AS low_qfq,
-                CAST(q.close AS DOUBLE) AS close_qfq,
-                CAST(k.open  AS DOUBLE) AS open_bfq,
-                CAST(k.high  AS DOUBLE) AS high_bfq,
-                CAST(k.low   AS DOUBLE) AS low_bfq,
-                CAST(k.close AS DOUBLE) AS close_bfq,
-                CAST(b.preclose AS DOUBLE) AS preclose_bfq,
-                LAG(CAST(q.close AS DOUBLE)) OVER (PARTITION BY q.symbol ORDER BY q.date) AS prev_close_qfq
-            FROM v_stock_qfq q
-            JOIN raw_kline_daily k ON k.symbol = q.symbol AND k.date = q.date
-            JOIN raw_basic_daily b ON b.symbol = q.symbol AND b.date = q.date
-            WHERE q.symbol IN ({ph_sym})
-              AND q.date >= CAST(? AS DATE) - INTERVAL 550 DAY
-              AND k.volume > 0
-        ),
-        tr_cte AS (
-            SELECT
-                *,
-                GREATEST(
-                    high_qfq - low_qfq,
-                    ABS(high_qfq - COALESCE(prev_close_qfq, close_qfq)),
-                    ABS(low_qfq  - COALESCE(prev_close_qfq, close_qfq))
-                ) AS tr_qfq
-            FROM base
-        )
-        SELECT
-            symbol, trade_date,
-            open_qfq, high_qfq, low_qfq, close_qfq,
-            open_bfq, high_bfq, low_bfq, close_bfq, preclose_bfq,
-            AVG(tr_qfq)    OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 13  PRECEDING AND CURRENT ROW) AS atr14_qfq,
-            AVG(close_qfq) OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 9   PRECEDING AND CURRENT ROW) AS ma10_qfq,
-            AVG(close_qfq) OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 19  PRECEDING AND CURRENT ROW) AS ma20_qfq,
-            MAX(high_qfq)  OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 249 PRECEDING AND CURRENT ROW) AS hhv250_qfq
-        FROM tr_cte
-        ORDER BY symbol, trade_date
-        """,
-        [*uniq_syms, min_sig_d],
-    ).df()
+                symbol, trade_date,
+                open_qfq, high_qfq, low_qfq, close_qfq,
+                open_bfq, high_bfq, low_bfq, close_bfq, preclose_bfq,
+                AVG(tr_qfq)    OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 13  PRECEDING AND CURRENT ROW) AS atr14_qfq,
+                AVG(close_qfq) OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 9   PRECEDING AND CURRENT ROW) AS ma10_qfq,
+                AVG(close_qfq) OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 19  PRECEDING AND CURRENT ROW) AS ma20_qfq,
+                MAX(high_qfq)  OVER (PARTITION BY symbol ORDER BY trade_date ROWS BETWEEN 249 PRECEDING AND CURRENT ROW) AS hhv250_qfq
+            FROM tr_cte
+            ORDER BY symbol, trade_date
+            """,
+            [min_sig_d, min_sig_d, min_sig_d],
+        ).df()
+    finally:
+        try:
+            con.unregister("_bt_syms")
+        except Exception:
+            pass
 
+    _report(0.32, f"日线加载完成（{len(bars_df):,} 根 K 线），正在按标的切片并执行 T+1 微观撮合...")
+
+    # 一次性提取整表数组并按已排序的 symbol 边界切片，彻底消除每条信号重复做 DataFrame/字符串转换
+    arrays_by_sym: dict[str, _BarArrays] = {}
+    if not bars_df.empty:
+        sym_col = bars_df["symbol"].to_numpy()
+        dates_all = [str(d)[:10] for d in bars_df["trade_date"].tolist()]
+        o_qfq_all = bars_df["open_qfq"].to_numpy(dtype=float, copy=False)
+        h_qfq_all = bars_df["high_qfq"].to_numpy(dtype=float, copy=False)
+        l_qfq_all = bars_df["low_qfq"].to_numpy(dtype=float, copy=False)
+        c_qfq_all = bars_df["close_qfq"].to_numpy(dtype=float, copy=False)
+        o_bfq_all = bars_df["open_bfq"].to_numpy(dtype=float, copy=False)
+        h_bfq_all = bars_df["high_bfq"].to_numpy(dtype=float, copy=False)
+        l_bfq_all = bars_df["low_bfq"].to_numpy(dtype=float, copy=False)
+        pre_bfq_all = bars_df["preclose_bfq"].to_numpy(dtype=float, copy=False)
+        atr14_all = bars_df["atr14_qfq"].to_numpy(dtype=float, copy=False)
+        ma10_all = bars_df["ma10_qfq"].to_numpy(dtype=float, copy=False)
+        ma20_all = bars_df["ma20_qfq"].to_numpy(dtype=float, copy=False)
+        hhv250_all = bars_df["hhv250_qfq"].to_numpy(dtype=float, copy=False)
+
+        n_bars_total = len(sym_col)
+        change_idx = np.flatnonzero(sym_col[1:] != sym_col[:-1]) + 1
+        starts = np.concatenate(([0], change_idx))
+        ends = np.concatenate((change_idx, [n_bars_total]))
+        for s_i, e_i in zip(starts, ends):
+            sym_k = str(sym_col[s_i])
+            arrays_by_sym[sym_k] = _BarArrays(
+                dates=dates_all[s_i:e_i],
+                o_qfq=o_qfq_all[s_i:e_i],
+                h_qfq=h_qfq_all[s_i:e_i],
+                l_qfq=l_qfq_all[s_i:e_i],
+                c_qfq=c_qfq_all[s_i:e_i],
+                o_bfq=o_bfq_all[s_i:e_i],
+                h_bfq=h_bfq_all[s_i:e_i],
+                l_bfq=l_bfq_all[s_i:e_i],
+                pre_bfq=pre_bfq_all[s_i:e_i],
+                atr14=atr14_all[s_i:e_i],
+                ma10=ma10_all[s_i:e_i],
+                ma20=ma20_all[s_i:e_i],
+                hhv250=hhv250_all[s_i:e_i],
+            )
+
+    merged_cfg = DEFAULT_BACKTEST_CFG if cfg is None else {**DEFAULT_BACKTEST_CFG, **cfg}
     all_trades: list[TradeResult] = []
-    bars_by_sym = {sym: g.reset_index(drop=True) for sym, g in bars_df.groupby("symbol", sort=False)}
-    for sym, sig_grp in sig_df.groupby("symbol", sort=False):
-        s_bars = bars_by_sym.get(sym)
-        if s_bars is None or s_bars.empty:
+    report_step = max(1, n_syms // 25)
+
+    for sym_idx, (sym, sig_grp) in enumerate(sig_df.groupby("symbol", sort=False), start=1):
+        arr = arrays_by_sym.get(str(sym))
+        if arr is None or not arr.dates:
             continue
-        date_to_idx = {str(d)[:10]: i for i, d in enumerate(s_bars["trade_date"])}
+        date_to_idx = {d: i for i, d in enumerate(arr.dates)}
         c6 = normalize_code6(sym)
         st_ivs = pit_st_map.get(c6, [])
         st_dates: set[str] = set()
@@ -613,10 +770,11 @@ def run_walk_forward_backtest(
 
         # 按同 (symbol, strategy) 去重持仓重叠信号，避免连续多日触发把 1 笔行情重复计成 10 笔
         busy_until: dict[str, str] = {}
+        sym_str = str(sym)
         for r in sig_grp.itertuples(index=False):
             td = str(r.trade_date)[:10]
             st_key = str(r.strategy)
-            if td in st_dates:
+            if st_dates and td in st_dates:
                 continue  # PIT ST 股不参与信号入场
             if dedup_holding_overlap and st_key in busy_until and td <= busy_until[st_key]:
                 continue
@@ -624,25 +782,31 @@ def run_walk_forward_backtest(
             if s_idx is None:
                 continue
             p_theme = None if pd.isna(r.primary_theme) else str(r.primary_theme)
-            tr = simulate_single_trade(
-                s_bars,
+            tr = _simulate_from_arrays(
+                arr,
                 s_idx,
-                symbol=str(sym),
+                symbol=sym_str,
                 strategy=st_key,
                 action_bucket=str(r.action_bucket or "UNMAPPED"),
                 dragon_role=str(r.dragon_role or ""),
                 dragon_buyability=str(r.dragon_buyability or ""),
                 primary_theme=p_theme,
                 ebb_dates_for_theme=ebb_map.get(p_theme) if p_theme else None,
-                st_dates_for_symbol=st_dates,
-                cfg=cfg,
+                st_dates_for_symbol=st_dates or None,
+                cfg=merged_cfg,
             )
             if dedup_holding_overlap and tr.status == "FILLED" and tr.exit_date:
                 busy_until[st_key] = tr.exit_date
             all_trades.append(tr)
 
-    is_trades = [t for t in all_trades if t.signal_date < str(split_date)[:10]]
-    oos_trades = [t for t in all_trades if t.signal_date >= str(split_date)[:10]]
+        if sym_idx % report_step == 0 or sym_idx == n_syms:
+            frac = 0.35 + 0.57 * (sym_idx / max(1, n_syms))
+            _report(frac, f"正在模拟 T+1 撮合：{sym_idx:,} / {n_syms:,} 只标的 · 已评估 {len(all_trades):,} 笔信号")
+
+    _report(0.94, f"正在汇总 IS / OOS 样本外指标（共 {len(all_trades):,} 笔信号）...")
+    split_s = str(split_date)[:10]
+    is_trades = [t for t in all_trades if t.signal_date < split_s]
+    oos_trades = [t for t in all_trades if t.signal_date >= split_s]
 
     frames = [
         summarize_trade_results(is_trades, eval_mode=mode, split_tag="IS", split_date=split_date),
@@ -653,6 +817,7 @@ def run_walk_forward_backtest(
     summary_df = pd.concat(non_empty, ignore_index=True) if non_empty else pd.DataFrame()
 
     if save_summary and not summary_df.empty:
+        _report(0.97, "正在写入 strategy_eval_summary 成绩单...")
         con.execute("DELETE FROM strategy_eval_summary WHERE eval_mode = $1", [mode])
         out = summary_df.copy()
         out["updated_at"] = datetime.now()
@@ -678,4 +843,5 @@ def run_walk_forward_backtest(
             except Exception:
                 pass
 
+    _report(1.0, f"样本外回测完成（共评估 {len(all_trades):,} 笔信号）")
     return summary_df, all_trades
