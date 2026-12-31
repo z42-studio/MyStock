@@ -3490,6 +3490,50 @@ def render_data_mgmt(db_path: str) -> None:
             st.session_state.pop("dm_confirm_rps_init", None)
             st.rerun()
 
+    st.divider()
+    st.markdown("#### 3. Dragon Feed 题材特征总线（dragon-engine）")
+    dm_feed_st = _read_local_dragon_feed_status(cur_db)
+    if dm_feed_st.get("as_of_date"):
+        st.caption(
+            f"🐉 本地 Dragon Feed 最新日期：**{dm_feed_st['as_of_date']}** ｜ 目录：`{dm_feed_st['feed_dir']}`"
+        )
+    else:
+        st.caption(
+            f"🐉 本地 Dragon Feed：**尚未同步**（目录：`{dm_feed_st['feed_dir'] or '未配置'}`；"
+            "未同步时纯量价模式仍可离线正常运行）"
+        )
+    if st.button("🔄 同步 Dragon Feed", use_container_width=True, key="dm_sync_feed_btn", disabled=running):
+        import yaml
+        from core.dragon_feed import sync_dragon_feed
+
+        cfg_path = Path(repo_root) / "config" / "thresholds.yaml"
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                _dm_cfg = (yaml.safe_load(f) or {}).get("dragon_feed") or {}
+        except Exception:
+            _dm_cfg = {}
+        with st.spinner("正在同步 Dragon Feed（支持离线降级）..."):
+            try:
+                dm_sync_res = sync_dragon_feed(
+                    db_path=cur_db,
+                    repo=_dm_cfg.get("repo"),
+                    tag=_dm_cfg.get("release_tag"),
+                )
+            except Exception as exc:
+                dm_sync_res = {
+                    "status": "offline_fallback",
+                    "feed_dir": dm_feed_st.get("feed_dir") or "",
+                    "error": str(exc),
+                }
+        st.session_state["dm_last_feed_sync"] = dm_sync_res
+        if str(dm_sync_res.get("status") or "") in ("downloaded", "downloaded_gh", "up_to_date", "local_dir"):
+            st.cache_data.clear()
+            st.rerun()
+
+    dm_last_feed_sync = st.session_state.pop("dm_last_feed_sync", None)
+    if isinstance(dm_last_feed_sync, dict):
+        _render_feed_sync_notice(dm_last_feed_sync)
+
     # ── 任务执行（侧边栏与页面按钮均已锁定状态下运行）──────────────────
     _TASK_LABELS = {
         "init": "tdx2db 全量初始化行情",
@@ -3829,7 +3873,6 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
     import datetime
     import time
     import yaml
-    from core.dragon_feed import sync_dragon_feed
     from core.swing_backtest import run_walk_forward_backtest, select_whitelist_strategies
     from core.swing_ledger import (
         compute_ledger_attribution,
@@ -3848,7 +3891,6 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
         full_cfg = {}
     live_cfg = {**DEFAULT_LIVE_CFG, **(full_cfg.get("swing_live") or {})}
     bt_cfg = full_cfg.get("swing_backtest") or {}
-    dragon_cfg = full_cfg.get("dragon_feed") or {}
     radar_cfg = _load_market_radar_cfg()
 
     latest_dt = _load_latest_trade_date(con_id, db_path) or datetime.date.today().isoformat()
@@ -3861,7 +3903,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
     else:
         st.caption(
             f"🐉 本地 Dragon Feed：**尚未同步**（目录：`{feed_st['feed_dir'] or '未配置'}`；"
-            "可点击下方「🔄 同步 Dragon Feed」，或保持纯量价模式离线使用）"
+            "可前往「⚙️ 数据管理」同步，或保持纯量价模式离线使用）"
         )
 
     tab_orders, tab_pos, tab_attr = st.tabs([
@@ -3872,7 +3914,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
     # ── Tab 1：明日交易指令单 ────────────────────────────────────────────
     with tab_orders:
-        tc1, tc2, tc3, tc4 = st.columns([1.2, 1.2, 1.15, 1.05])
+        tc1, tc2, tc3 = st.columns([1.4, 1.4, 1.2])
         as_of_in = tc1.text_input("依据收盘日 (YYYY-MM-DD)", value=latest_dt, key="sw_as_of")
         equity_in = tc2.number_input(
             "账户总权益（元）",
@@ -3902,30 +3944,6 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                 st.rerun()
             except Exception as e:
                 st.error(f"生成指令单失败：{e}")
-
-        tc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
-        if tc4.button("🔄 同步 Dragon Feed", use_container_width=True, key="sw_sync_feed_btn"):
-            with st.spinner("正在同步 Dragon Feed（支持离线降级）..."):
-                try:
-                    sync_res = sync_dragon_feed(
-                        db_path=db_path,
-                        repo=dragon_cfg.get("repo"),
-                        tag=dragon_cfg.get("release_tag"),
-                    )
-                except Exception as exc:
-                    sync_res = {
-                        "status": "offline_fallback",
-                        "feed_dir": feed_st.get("feed_dir") or "",
-                        "error": str(exc),
-                    }
-            st.session_state["sw_last_feed_sync"] = sync_res
-            if str(sync_res.get("status") or "") in ("downloaded", "downloaded_gh", "up_to_date", "local_dir"):
-                st.cache_data.clear()
-                st.rerun()
-
-        last_feed_sync = st.session_state.pop("sw_last_feed_sync", None)
-        if isinstance(last_feed_sync, dict):
-            _render_feed_sync_notice(last_feed_sync)
 
         last_reg = st.session_state.get("sw_last_regime")
         if isinstance(last_reg, dict):
