@@ -1,8 +1,10 @@
 tdx2db
+tdx2db.exe
 datatool
 datatool.exe
 .tmp
 data/
+dist/
 *.duckdb
 *.db
 

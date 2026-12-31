@@ -24,7 +24,31 @@ MyStock\
 └── README_打包说明.md
 ```
 
-## 打包步骤
+## 一键自动打包（推荐）
+
+在仓库根目录直接双击 `windows\一键打包.bat`（或在 PowerShell 执行）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\build_bundle.ps1
+```
+
+脚本会自动完成：
+1. 下载并缓存嵌入式 Python 3.12（存放于 `dist\.cache\`，后续复用免重下）
+2. 解压、修改 `python*._pth` 启用 `site-packages` 与根目录导入、安装 `pip`
+3. 使用清华源安装精简后的 6 个核心依赖（不含 `matplotlib` / `akshare`）
+4. 自动运行 `windows\slim_bundle.py --strip-pip` 瘦身
+5. 拷贝 `cli/ core/ ui/ sql/ config/ .streamlit/ 启动.bat` 及仓库根目录下的 `tdx2db.exe`（若有）到 `dist\MyStock\`
+6. 运行导入冒烟自检，并优先调用 7-Zip Ultra 压缩为 `dist\MyStock-<日期>.7z`（未装 7-Zip 时回退 `.zip`）
+
+**常用参数：**
+- **日常只更新代码（几秒出包）**：`windows\一键打包.bat -SkipPython`
+- **指定 `tdx2db.exe` 路径**：`powershell -ExecutionPolicy Bypass -File windows\build_bundle.ps1 -Tdx2dbPath D:\tools\tdx2db.exe`
+- **保留 pip（后续还想在绿色包里装包）**：`windows\一键打包.bat -KeepPip`
+- **只生成文件夹不压缩**：`windows\一键打包.bat -NoArchive`
+
+---
+
+## 手动打包步骤（参考）
 
 ### 1. 准备嵌入式 Python
 
