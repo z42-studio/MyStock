@@ -3,16 +3,16 @@
 模块拆分结构：
     ui/db_state.py          — 进程级 DuckDB 连接池、RLock 互斥锁与公共加载器
     ui/kline_modal.py       — 个股 K 线弹窗与上下只切换组件
-    ui/pages/sanxianhong.py — 📈 三线红榜单（长周期 + 短周期）
-    ui/pages/screen.py      — 🔍 自选筛选
-    ui/pages/breadth.py     — 🌡️ 市场宽度 + 择时雷达 + TRIN
-    ui/pages/sentiment.py   — 🧭 情绪周期（涨跌停/炸板池）
-    ui/pages/turnover.py    — 💰 成交额分布与资金主力区
-    ui/pages/volume_surge.py— 📊 放量异动
-    ui/pages/patterns.py    — 🎯 形态选股（Sequoia-X）
-    ui/pages/swing.py       — ⚔️ EOD Systematic Swing 工作台
-    ui/pages/data_mgmt.py   — ⚙️ 数据管理与沉淀库保护
-    ui/pages/sql_console.py — 🧪 只读 SQL 诊断台
+    ui/views/sanxianhong.py — 📈 三线红榜单（长周期 + 短周期）
+    ui/views/screen.py      — 🔍 自选筛选
+    ui/views/breadth.py     — 🌡️ 市场宽度 + 择时雷达 + TRIN
+    ui/views/sentiment.py   — 🧭 情绪周期（涨跌停/炸板池）
+    ui/views/turnover.py    — 💰 成交额分布与资金主力区
+    ui/views/volume_surge.py— 📊 放量异动
+    ui/views/patterns.py    — 🎯 形态选股（Sequoia-X）
+    ui/views/swing.py       — ⚔️ EOD Systematic Swing 工作台
+    ui/views/data_mgmt.py   — ⚙️ 数据管理与沉淀库保护
+    ui/views/sql_console.py — 🧪 只读 SQL 诊断台
 
 Run from repo root:
     streamlit run ui/streamlit_app.py -- --db /path/to/your.duckdb
@@ -41,16 +41,16 @@ from ui.db_state import (
     _load_latest_trade_date,
     get_con,
 )
-from ui.pages.breadth import render_breadth
-from ui.pages.data_mgmt import render_data_mgmt
-from ui.pages.patterns import render_patterns
-from ui.pages.sanxianhong import render_sanxianhong, render_sanxianhong_short
-from ui.pages.screen import render_screen
-from ui.pages.sentiment import render_sentiment
-from ui.pages.sql_console import render_sql_console
-from ui.pages.swing import render_swing_workbench
-from ui.pages.turnover import render_turnover
-from ui.pages.volume_surge import render_volume_surge
+from ui.views.breadth import render_breadth
+from ui.views.data_mgmt import render_data_mgmt
+from ui.views.patterns import render_patterns
+from ui.views.sanxianhong import render_sanxianhong, render_sanxianhong_short
+from ui.views.screen import render_screen
+from ui.views.sentiment import render_sentiment
+from ui.views.sql_console import render_sql_console
+from ui.views.swing import render_swing_workbench
+from ui.views.turnover import render_turnover
+from ui.views.volume_surge import render_volume_surge
 from ui.theme import (
     inject_theme_css,
     render_page_header,
