@@ -2285,9 +2285,9 @@ def _kline_dialog(
         st.info(f"{cur_sym} {cur_name} 无 K 线数据")
         return
     html = build_kline_html(
-        daily, cur_sym, cur_name, height=620, default_sub=default_sub
+        daily, cur_sym, cur_name, height=480, default_sub=default_sub
     )
-    components.html(html, height=628, scrolling=False)
+    components.html(html, height=486, scrolling=False)
 
 
 @st.cache_data(ttl=1800)
