@@ -85,6 +85,22 @@ def _load_latest_trade_date(_con_id: int, db_path: str) -> str | None:
         return None
 
 
+@st.cache_data(ttl=300)
+def _load_recent_trade_dates(_con_id: int, db_path: str, limit: int = 250) -> list[str]:
+    """Return recent trade dates in raw_kline_daily descending (YYYY-MM-DD)."""
+    cur = get_con(db_path).cursor()
+    try:
+        rows = cur.execute(
+            "SELECT DISTINCT CAST(date AS VARCHAR) AS d FROM raw_kline_daily ORDER BY d DESC LIMIT $1",
+            [int(limit)],
+        ).fetchall()
+        return [str(r[0])[:10] for r in rows if r and r[0]]
+    except Exception:
+        return []
+    finally:
+        cur.close()
+
+
 # ---------------------------------------------------------------------------
 # Data loaders — 三线红
 # ---------------------------------------------------------------------------
@@ -3894,6 +3910,11 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
     radar_cfg = _load_market_radar_cfg()
 
     latest_dt = _load_latest_trade_date(con_id, db_path) or datetime.date.today().isoformat()
+    try:
+        default_dt = datetime.date.fromisoformat(latest_dt[:10])
+    except ValueError:
+        default_dt = datetime.date.today()
+    trade_dates = _load_recent_trade_dates(con_id, db_path, limit=250)
 
     feed_st = _read_local_dragon_feed_status(db_path)
     if feed_st.get("as_of_date"):
@@ -3915,7 +3936,10 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
     # ── Tab 1：明日交易指令单 ────────────────────────────────────────────
     with tab_orders:
         tc1, tc2, tc3 = st.columns([1.4, 1.4, 1.2])
-        as_of_in = tc1.text_input("依据收盘日 (YYYY-MM-DD)", value=latest_dt, key="sw_as_of")
+        if trade_dates:
+            as_of_in = str(tc1.selectbox("依据收盘日", options=trade_dates, index=0, key="sw_as_of_sel"))
+        else:
+            as_of_in = tc1.date_input("依据收盘日", value=default_dt, key="sw_as_of_cal").isoformat()
         equity_in = tc2.number_input(
             "账户总权益（元）",
             min_value=50_000.0,
@@ -4038,7 +4062,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                 b_sym = st.text_input("代码（如 sh603169）", key="sw_b_sym")
                 b_name = st.text_input("名称", key="sw_b_name")
                 bc1, bc2 = st.columns(2)
-                b_date = bc1.text_input("成交日期", value=latest_dt, key="sw_b_date")
+                b_date = bc1.date_input("成交日期", value=default_dt, key="sw_b_date")
                 b_shares = bc2.number_input("股数（100整数倍）", min_value=100, step=100, value=1000, key="sw_b_sh")
                 bc3, bc4 = st.columns(2)
                 b_px = bc3.number_input("实际成交价", min_value=0.01, step=0.1, value=10.0, format="%.2f", key="sw_b_px")
@@ -4053,7 +4077,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                                 db_path,
                                 lambda wcon: record_buy_fill(
                                     wcon,
-                                    trade_date=b_date.strip(),
+                                    trade_date=b_date.isoformat(),
                                     symbol=b_sym.strip(),
                                     name=b_name.strip(),
                                     shares=int(b_shares),
@@ -4072,7 +4096,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
             with st.form("sw_sell_form"):
                 s_sym = st.text_input("代码（须在当前持仓中）", key="sw_s_sym")
                 sc1, sc2 = st.columns(2)
-                s_date = sc1.text_input("成交日期", value=latest_dt, key="sw_s_date")
+                s_date = sc1.date_input("成交日期", value=default_dt, key="sw_s_date")
                 s_shares = sc2.number_input("卖出股数", min_value=100, step=100, value=1000, key="sw_s_sh")
                 sc3, sc4 = st.columns(2)
                 s_px = sc3.number_input("实际卖出价", min_value=0.01, step=0.1, value=10.5, format="%.2f", key="sw_s_px")
@@ -4090,7 +4114,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                                 db_path,
                                 lambda wcon: record_sell_fill(
                                     wcon,
-                                    trade_date=s_date.strip(),
+                                    trade_date=s_date.isoformat(),
                                     symbol=s_sym.strip(),
                                     shares=int(s_shares),
                                     actual_fill_price=float(s_px),
@@ -4132,13 +4156,13 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
             with st.form("sw_nav_form"):
                 nc1, nc2 = st.columns(2)
-                nav_date = nc1.text_input("净值快照日", value=latest_dt, key="sw_nav_d")
+                nav_date = nc1.date_input("净值快照日", value=default_dt, key="sw_nav_d")
                 nav_cash = nc2.number_input("可用现金（元）", min_value=0.0, step=10_000.0, value=float(live_cfg.get("account_equity_yuan", 500_000.0)), key="sw_nav_c")
                 if st.form_submit_button("📸 记录今日账户净值快照", use_container_width=True):
                     try:
                         snap = _run_db_write(
                             db_path,
-                            lambda wcon: snapshot_daily_nav(wcon, nav_date.strip(), cash_yuan=float(nav_cash)),
+                            lambda wcon: snapshot_daily_nav(wcon, nav_date.isoformat(), cash_yuan=float(nav_cash)),
                         )
                         st.success(f"净值已记录：总权益 {snap['equity_yuan']:,.2f} 元，回撤 {snap['drawdown_pct']*100:.2f}%")
                         st.rerun()
@@ -4224,16 +4248,15 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
         st.divider()
         st.markdown("##### 🧪 T+1 真实摩擦样本外回测成绩单（`strategy_eval_summary`）")
         bc1, bc2, bc3, bc4 = st.columns([1.2, 1.2, 1.1, 1.25])
-        bt_start_in = bc1.text_input(
+        bt_start_in = bc1.date_input(
             "起始日期（留空=全量历史）",
-            value="",
-            placeholder="YYYY-MM-DD",
-            key="sw_bt_start",
+            value=None,
+            key="sw_bt_start_d",
         )
-        bt_split_in = bc2.text_input(
+        bt_split_in = bc2.date_input(
             "样本内外切分日 (split_date)",
-            value="2026-01-01",
-            key="sw_bt_split",
+            value=datetime.date(2026, 1, 1),
+            key="sw_bt_split_d",
         )
         bt_mode_in = bc3.selectbox(
             "回测模式",
@@ -4243,18 +4266,11 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
         )
         bc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
         if bc4.button("🧪 运行样本外回测", type="primary", use_container_width=True, key="sw_bt_run_btn"):
-            start_val = bt_start_in.strip() or None
-            split_val = bt_split_in.strip()
-            valid_dates = True
-            try:
-                datetime.date.fromisoformat(split_val)
-                if start_val is not None:
-                    datetime.date.fromisoformat(start_val)
-            except ValueError:
-                valid_dates = False
-                st.error("日期格式须为 YYYY-MM-DD（起始日期可留空）。")
-
-            if valid_dates:
+            if bt_split_in is None:
+                st.error("请选择样本内外切分日。")
+            else:
+                start_val = bt_start_in.isoformat() if bt_start_in is not None else None
+                split_val = bt_split_in.isoformat()
                 t0 = time.perf_counter()
                 try:
                     with st.spinner("正在运行 T+1 样本外回测，请稍候..."):
