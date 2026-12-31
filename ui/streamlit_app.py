@@ -3454,6 +3454,12 @@ def render_data_mgmt(db_path: str) -> None:
         "「初始化历史 / 日常刷新」会先用 tdx2db 增量更新行情，再重算本项目数据；"
         "「仅补算形态选股 / 仅补算全市场择时宽度」仅增量重算对应表，秒级完成。"
     )
+    st.checkbox(
+        "日常刷新时同时同步 Dragon Feed（--sync-dragon-feed）",
+        value=True,
+        key="dm_sync_dragon_feed",
+        disabled=running,
+    )
     d1, d2, d3, d4 = st.columns(4)
     if d1.button("🆕 初始化历史", use_container_width=True, key="dm_rps_init", disabled=running):
         st.session_state["dm_confirm_rps_init"] = True
@@ -3533,7 +3539,10 @@ def render_data_mgmt(db_path: str) -> None:
                                               "--init-history", "--drop-tables"),
                                      cwd=repo_root)
                     else:
-                        _run_command(_cli_cmd(py, repo_root, "--db", cur_db), cwd=repo_root)
+                        daily_args = ["--db", cur_db]
+                        if st.session_state.get("dm_sync_dragon_feed", True):
+                            daily_args.append("--sync-dragon-feed")
+                        _run_command(_cli_cmd(py, repo_root, *daily_args), cwd=repo_root)
                 else:
                     st.error("行情更新失败，已中止本项目数据计算。")
         finally:
@@ -3776,10 +3785,52 @@ def _run_db_write(db_path: str, fn):
     return res
 
 
+def _read_local_dragon_feed_status(db_path: str) -> dict:
+    """读取本地 dragon_feed/manifest.json 状态，缺失或损坏时优雅返回未同步信息。"""
+    from core.dragon_feed import FEED_MANIFEST_FILE, resolve_feed_dir
+
+    feed_dir = resolve_feed_dir(db_path=db_path)
+    if feed_dir is None:
+        return {"exists": False, "feed_dir": "", "as_of_date": None}
+    m_path = feed_dir / FEED_MANIFEST_FILE
+    if not m_path.is_file():
+        return {"exists": False, "feed_dir": str(feed_dir), "as_of_date": None}
+    try:
+        meta = json.loads(m_path.read_text(encoding="utf-8"))
+        as_of = meta.get("as_of_date") if isinstance(meta, dict) else None
+        return {"exists": True, "feed_dir": str(feed_dir), "as_of_date": str(as_of) if as_of else None}
+    except Exception:
+        return {"exists": False, "feed_dir": str(feed_dir), "as_of_date": None}
+
+
+def _render_feed_sync_notice(res: dict) -> None:
+    """按 sync_dragon_feed 返回状态在 UI 展示同步结果或离线降级提示。"""
+    status = str(res.get("status") or "unknown")
+    as_of = res.get("as_of_date") or "未知"
+    fdir = res.get("feed_dir") or "未配置"
+    err = res.get("error") or ""
+    if status in ("downloaded", "downloaded_gh"):
+        src = "gh CLI" if status == "downloaded_gh" else "Release / HTTP"
+        st.success(f"Dragon Feed 同步完成（{src}）：最新日期 **{as_of}** ｜ 目录：`{fdir}`")
+    elif status == "up_to_date":
+        st.info(f"Dragon Feed 已是最新：最新日期 **{as_of}** ｜ 目录：`{fdir}`")
+    elif status == "local_dir":
+        st.info(f"正在使用本地环境变量 DRAGON_FEED_DIR：`{fdir}`")
+    else:
+        detail = f"（{err}）" if err else ""
+        st.warning(
+            f"Dragon Feed 未能在线同步（status=`{status}`）{detail}；"
+            f"当前目录：`{fdir}`。纯量价模式仍可离线正常运行。"
+        )
+
+
 def render_swing_workbench(con_id: int, db_path: str) -> None:
     """EOD Systematic Swing 明日作战单、活跃持仓半自动记账、滑点归因与样本外成绩单工作台。"""
     import datetime
+    import time
     import yaml
+    from core.dragon_feed import sync_dragon_feed
+    from core.swing_backtest import run_walk_forward_backtest, select_whitelist_strategies
     from core.swing_ledger import (
         compute_ledger_attribution,
         record_buy_fill,
@@ -3797,9 +3848,21 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
         full_cfg = {}
     live_cfg = {**DEFAULT_LIVE_CFG, **(full_cfg.get("swing_live") or {})}
     bt_cfg = full_cfg.get("swing_backtest") or {}
+    dragon_cfg = full_cfg.get("dragon_feed") or {}
     radar_cfg = _load_market_radar_cfg()
 
     latest_dt = _load_latest_trade_date(con_id, db_path) or datetime.date.today().isoformat()
+
+    feed_st = _read_local_dragon_feed_status(db_path)
+    if feed_st.get("as_of_date"):
+        st.caption(
+            f"🐉 本地 Dragon Feed 最新日期：**{feed_st['as_of_date']}** ｜ 目录：`{feed_st['feed_dir']}`"
+        )
+    else:
+        st.caption(
+            f"🐉 本地 Dragon Feed：**尚未同步**（目录：`{feed_st['feed_dir'] or '未配置'}`；"
+            "可点击下方「🔄 同步 Dragon Feed」，或保持纯量价模式离线使用）"
+        )
 
     tab_orders, tab_pos, tab_attr = st.tabs([
         "📋 明日交易指令单",
@@ -3809,7 +3872,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
     # ── Tab 1：明日交易指令单 ────────────────────────────────────────────
     with tab_orders:
-        tc1, tc2, tc3 = st.columns([1.4, 1.4, 1.2])
+        tc1, tc2, tc3, tc4 = st.columns([1.2, 1.2, 1.15, 1.05])
         as_of_in = tc1.text_input("依据收盘日 (YYYY-MM-DD)", value=latest_dt, key="sw_as_of")
         equity_in = tc2.number_input(
             "账户总权益（元）",
@@ -3839,6 +3902,30 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                 st.rerun()
             except Exception as e:
                 st.error(f"生成指令单失败：{e}")
+
+        tc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
+        if tc4.button("🔄 同步 Dragon Feed", use_container_width=True, key="sw_sync_feed_btn"):
+            with st.spinner("正在同步 Dragon Feed（支持离线降级）..."):
+                try:
+                    sync_res = sync_dragon_feed(
+                        db_path=db_path,
+                        repo=dragon_cfg.get("repo"),
+                        tag=dragon_cfg.get("release_tag"),
+                    )
+                except Exception as exc:
+                    sync_res = {
+                        "status": "offline_fallback",
+                        "feed_dir": feed_st.get("feed_dir") or "",
+                        "error": str(exc),
+                    }
+            st.session_state["sw_last_feed_sync"] = sync_res
+            if str(sync_res.get("status") or "") in ("downloaded", "downloaded_gh", "up_to_date", "local_dir"):
+                st.cache_data.clear()
+                st.rerun()
+
+        last_feed_sync = st.session_state.pop("sw_last_feed_sync", None)
+        if isinstance(last_feed_sync, dict):
+            _render_feed_sync_notice(last_feed_sync)
 
         last_reg = st.session_state.get("sw_last_regime")
         if isinstance(last_reg, dict):
@@ -4118,8 +4205,90 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
         st.divider()
         st.markdown("##### 🧪 T+1 真实摩擦样本外回测成绩单（`strategy_eval_summary`）")
+        bc1, bc2, bc3, bc4 = st.columns([1.2, 1.2, 1.1, 1.25])
+        bt_start_in = bc1.text_input(
+            "起始日期（留空=全量历史）",
+            value="",
+            placeholder="YYYY-MM-DD",
+            key="sw_bt_start",
+        )
+        bt_split_in = bc2.text_input(
+            "样本内外切分日 (split_date)",
+            value="2026-01-01",
+            key="sw_bt_split",
+        )
+        bt_mode_in = bc3.selectbox(
+            "回测模式",
+            options=["price_only", "dragon_ab"],
+            index=0,
+            key="sw_bt_mode",
+        )
+        bc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
+        if bc4.button("🧪 运行样本外回测", type="primary", use_container_width=True, key="sw_bt_run_btn"):
+            start_val = bt_start_in.strip() or None
+            split_val = bt_split_in.strip()
+            valid_dates = True
+            try:
+                datetime.date.fromisoformat(split_val)
+                if start_val is not None:
+                    datetime.date.fromisoformat(start_val)
+            except ValueError:
+                valid_dates = False
+                st.error("日期格式须为 YYYY-MM-DD（起始日期可留空）。")
+
+            if valid_dates:
+                t0 = time.perf_counter()
+                try:
+                    with st.spinner("正在运行 T+1 样本外回测，请稍候..."):
+                        summary_df, trades = _run_db_write(
+                            db_path,
+                            lambda wcon: run_walk_forward_backtest(
+                                wcon,
+                                split_date=split_val,
+                                start_date=start_val,
+                                mode=bt_mode_in,
+                                cfg=bt_cfg,
+                                db_path=db_path,
+                                save_summary=True,
+                            ),
+                        )
+                    elapsed = time.perf_counter() - t0
+                    n_strats = int(summary_df["strategy"].nunique()) if not summary_df.empty else 0
+                    wl = (
+                        select_whitelist_strategies(summary_df, min_oos_r=0.20, min_trades=10, max_per_family=2)
+                        if not summary_df.empty
+                        else []
+                    )
+                    st.session_state["sw_last_bt_result"] = {
+                        "mode": bt_mode_in,
+                        "split_date": split_val,
+                        "start_date": start_val,
+                        "elapsed": elapsed,
+                        "n_strats": n_strats,
+                        "n_signals": len(trades),
+                        "whitelist": wl,
+                    }
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"样本外回测运行失败：{e}")
+
+        last_bt = st.session_state.pop("sw_last_bt_result", None)
+        if isinstance(last_bt, dict):
+            if last_bt["n_strats"] > 0:
+                wl_txt = f" ｜ OOS 推荐白名单：`{', '.join(last_bt['whitelist'])}`" if last_bt.get("whitelist") else ""
+                st.success(
+                    f"样本外回测完成（模式=`{last_bt['mode']}`，切分日=`{last_bt['split_date']}`）："
+                    f"耗时 **{last_bt['elapsed']:.1f}s**，命中 **{last_bt['n_strats']}** 个策略，"
+                    f"共评估 **{last_bt['n_signals']}** 条信号{wl_txt}"
+                )
+            else:
+                st.warning(
+                    f"回测已完成（耗时 **{last_bt['elapsed']:.1f}s**），"
+                    f"但在模式 `{last_bt['mode']}` 下暂无满足条件的信号或行情数据。"
+                )
+
         if eval_df.empty:
-            st.caption("尚未运行离线回测；可在终端运行 `python -m cli.run_backtest --db your.duckdb --split-date 2026-01-01 --save-summary` 生成。")
+            st.caption("尚未运行离线回测；点击上方「🧪 运行样本外回测」即可一键计算并落库。")
         else:
             st.dataframe(eval_df, use_container_width=True, hide_index=True)
 
