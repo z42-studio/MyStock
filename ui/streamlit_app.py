@@ -3559,32 +3559,9 @@ def render_data_mgmt(db_path: str) -> None:
             "未同步时纯量价模式仍可离线正常运行）"
         )
     if st.button("🔄 同步 Dragon Feed", use_container_width=True, key="dm_sync_feed_btn", disabled=running):
-        import yaml
-        from core.dragon_feed import sync_dragon_feed
-
-        cfg_path = Path(repo_root) / "config" / "thresholds.yaml"
-        try:
-            with open(cfg_path, encoding="utf-8") as f:
-                _dm_cfg = (yaml.safe_load(f) or {}).get("dragon_feed") or {}
-        except Exception:
-            _dm_cfg = {}
-        with st.spinner("正在同步 Dragon Feed（支持离线降级）..."):
-            try:
-                dm_sync_res = sync_dragon_feed(
-                    db_path=cur_db,
-                    repo=_dm_cfg.get("repo"),
-                    tag=_dm_cfg.get("release_tag"),
-                )
-            except Exception as exc:
-                dm_sync_res = {
-                    "status": "offline_fallback",
-                    "feed_dir": dm_feed_st.get("feed_dir") or "",
-                    "error": str(exc),
-                }
-        st.session_state["dm_last_feed_sync"] = dm_sync_res
-        if str(dm_sync_res.get("status") or "") in ("downloaded", "downloaded_gh", "up_to_date", "local_dir"):
-            st.cache_data.clear()
-            st.rerun()
+        st.session_state["dm_running"] = True
+        st.session_state["dm_task"] = "sync_dragon_feed"
+        st.rerun()
 
     dm_last_feed_sync = st.session_state.pop("dm_last_feed_sync", None)
     if isinstance(dm_last_feed_sync, dict):
@@ -3595,6 +3572,7 @@ def render_data_mgmt(db_path: str) -> None:
         "init": "tdx2db 全量初始化行情",
         "rps_init": "本项目初始化历史",
         "rps_daily": "日常增量刷新",
+        "sync_dragon_feed": "同步 Dragon Feed",
     }
     task = st.session_state.get("dm_task")
     if running and task:
@@ -3607,34 +3585,59 @@ def render_data_mgmt(db_path: str) -> None:
             st.session_state["dm_started"] = True
             st.rerun()
         try:
-            _release_db_connections(cur_db)
-            if task == "init":
+            if task == "sync_dragon_feed":
+                import yaml
+                from core.dragon_feed import sync_dragon_feed
+
+                cfg_path = Path(repo_root) / "config" / "thresholds.yaml"
                 try:
-                    if os.path.exists(cur_db):
-                        os.remove(cur_db)
-                        st.info(f"已删除旧数据库 {cur_db}")
-                    removed = True
-                except Exception as e:
-                    st.error(f"删除旧数据库失败（可能仍被占用）：{e}")
-                    removed = False
-                if removed:
-                    _run_command([tdx_exe, "init", "--dburi", dburi, "--dayfiledir", vipdoc])
-            elif task in ("rps_init", "rps_daily"):
-                # 先增量更新行情，成功后再重算本项目数据
-                st.markdown("**① tdx2db 增量更新行情**")
-                if _run_command([tdx_exe, "cron", "--dburi", dburi]):
-                    st.markdown("**② 重算本项目数据**")
-                    if task == "rps_init":
-                        _run_command(_cli_cmd(py, repo_root, "--db", cur_db,
-                                              "--init-history", "--drop-tables"),
-                                     cwd=repo_root)
+                    with open(cfg_path, encoding="utf-8") as f:
+                        _dm_cfg = (yaml.safe_load(f) or {}).get("dragon_feed") or {}
+                except Exception:
+                    _dm_cfg = {}
+                with st.spinner("正在同步 Dragon Feed（支持离线降级）..."):
+                    try:
+                        dm_sync_res = sync_dragon_feed(
+                            db_path=cur_db,
+                            repo=_dm_cfg.get("repo"),
+                            tag=_dm_cfg.get("release_tag"),
+                        )
+                    except Exception as exc:
+                        dm_sync_res = {
+                            "status": "offline_fallback",
+                            "feed_dir": dm_feed_st.get("feed_dir") or "",
+                            "error": str(exc),
+                        }
+                _render_feed_sync_notice(dm_sync_res)
+            else:
+                _release_db_connections(cur_db)
+                if task == "init":
+                    try:
+                        if os.path.exists(cur_db):
+                            os.remove(cur_db)
+                            st.info(f"已删除旧数据库 {cur_db}")
+                        removed = True
+                    except Exception as e:
+                        st.error(f"删除旧数据库失败（可能仍被占用）：{e}")
+                        removed = False
+                    if removed:
+                        _run_command([tdx_exe, "init", "--dburi", dburi, "--dayfiledir", vipdoc])
+                elif task in ("rps_init", "rps_daily"):
+                    # 先增量更新行情，成功后再重算本项目数据
+                    st.markdown("**① tdx2db 增量更新行情**")
+                    if _run_command([tdx_exe, "cron", "--dburi", dburi]):
+                        st.markdown("**② 重算本项目数据**")
+                        if task == "rps_init":
+                            _run_command(_cli_cmd(py, repo_root, "--db", cur_db,
+                                                  "--init-history", "--drop-tables"),
+                                         cwd=repo_root)
+                        else:
+                            daily_args = ["--db", cur_db]
+                            if st.session_state.get("dm_sync_dragon_feed", True):
+                                daily_args.append("--sync-dragon-feed")
+                            _run_command(_cli_cmd(py, repo_root, *daily_args), cwd=repo_root)
                     else:
-                        daily_args = ["--db", cur_db]
-                        if st.session_state.get("dm_sync_dragon_feed", True):
-                            daily_args.append("--sync-dragon-feed")
-                        _run_command(_cli_cmd(py, repo_root, *daily_args), cwd=repo_root)
-                else:
-                    st.error("行情更新失败，已中止本项目数据计算。")
+                        st.error("行情更新失败，已中止本项目数据计算。")
         finally:
             st.session_state["dm_running"] = False
             st.session_state.pop("dm_task", None)
@@ -3969,6 +3972,82 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
             "可前往「⚙️ 数据管理」同步，或保持纯量价模式离线使用）"
         )
 
+    sw_running = bool(st.session_state.get("sw_running"))
+    sw_task = st.session_state.get("sw_task")
+    if sw_running and isinstance(sw_task, dict):
+        sw_kind = str(sw_task.get("kind") or "")
+        sw_label = "T+1 样本外回测" if sw_kind == "backtest" else "生成 / 刷新明日指令单"
+        st.warning(f"🔒 正在执行：**{sw_label}**。执行期间已锁定页面切换，请勿关闭或刷新浏览器…")
+        st.session_state["sw_guard_armed"] = True
+        set_page_leave_guard(True)
+        # 先插一次渲染让侧边栏与按钮全部置灰锁定，再执行阻塞计算
+        if not st.session_state.get("sw_started"):
+            st.session_state["sw_started"] = True
+            st.rerun()
+        try:
+            if sw_kind == "gen_orders":
+                with st.spinner("正在生成 / 刷新明日交易指令单，请稍候..."):
+                    _, reg = _run_db_write(
+                        db_path,
+                        lambda wcon: generate_daily_order_sheet(
+                            wcon,
+                            str(sw_task["as_of"]),
+                            account_equity=float(sw_task["equity"]),
+                            live_cfg=live_cfg,
+                            bt_cfg=bt_cfg,
+                            radar_cfg=radar_cfg,
+                            db_path=db_path,
+                            persist=True,
+                        ),
+                    )
+                st.session_state["sw_last_regime"] = reg
+            elif sw_kind == "backtest":
+                t0 = time.perf_counter()
+                with st.spinner("正在运行 T+1 样本外回测，请稍候..."):
+                    summary_df, trades = _run_db_write(
+                        db_path,
+                        lambda wcon: run_walk_forward_backtest(
+                            wcon,
+                            split_date=str(sw_task["split_date"]),
+                            start_date=sw_task.get("start_date"),
+                            mode=str(sw_task["mode"]),
+                            cfg=bt_cfg,
+                            db_path=db_path,
+                            save_summary=True,
+                        ),
+                    )
+                elapsed = time.perf_counter() - t0
+                n_strats = int(summary_df["strategy"].nunique()) if not summary_df.empty else 0
+                wl = (
+                    select_whitelist_strategies(summary_df, min_oos_r=0.20, min_trades=10, max_per_family=2)
+                    if not summary_df.empty
+                    else []
+                )
+                st.session_state["sw_last_bt_result"] = {
+                    "mode": str(sw_task["mode"]),
+                    "split_date": str(sw_task["split_date"]),
+                    "start_date": sw_task.get("start_date"),
+                    "elapsed": elapsed,
+                    "n_strats": n_strats,
+                    "n_signals": len(trades),
+                    "whitelist": wl,
+                }
+        except Exception as e:
+            st.session_state["sw_last_error"] = f"{sw_label}失败：{e}"
+        finally:
+            st.session_state["sw_running"] = False
+            st.session_state.pop("sw_task", None)
+            st.session_state.pop("sw_started", None)
+            st.session_state.pop("sw_guard_armed", None)
+            set_page_leave_guard(False)
+        st.rerun()
+    elif st.session_state.pop("sw_guard_armed", False):
+        set_page_leave_guard(False)
+
+    last_sw_err = st.session_state.pop("sw_last_error", None)
+    if last_sw_err:
+        st.error(last_sw_err)
+
     tab_orders, tab_pos, tab_attr = st.tabs([
         "📋 明日交易指令单",
         "💼 活跃持仓与半自动记账",
@@ -3979,9 +4058,9 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
     with tab_orders:
         tc1, tc2, tc3 = st.columns([1.4, 1.4, 1.2])
         if trade_dates:
-            as_of_in = str(tc1.selectbox("依据收盘日", options=trade_dates, index=0, key="sw_as_of_sel"))
+            as_of_in = str(tc1.selectbox("依据收盘日", options=trade_dates, index=0, key="sw_as_of_sel", disabled=sw_running))
         else:
-            as_of_in = tc1.date_input("依据收盘日", value=default_dt, key="sw_as_of_cal").isoformat()
+            as_of_in = tc1.date_input("依据收盘日", value=default_dt, key="sw_as_of_cal", disabled=sw_running).isoformat()
         equity_in = tc2.number_input(
             "账户总权益（元）",
             min_value=50_000.0,
@@ -3989,27 +4068,18 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
             value=float(live_cfg.get("account_equity_yuan", 500_000.0)),
             step=50_000.0,
             key="sw_equity",
+            disabled=sw_running,
         )
         tc3.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
-        if tc3.button("⚡ 生成 / 刷新明日指令单", type="primary", use_container_width=True, key="sw_gen_btn"):
-            try:
-                _, reg = _run_db_write(
-                    db_path,
-                    lambda wcon: generate_daily_order_sheet(
-                        wcon,
-                        as_of_in.strip(),
-                        account_equity=float(equity_in),
-                        live_cfg=live_cfg,
-                        bt_cfg=bt_cfg,
-                        radar_cfg=radar_cfg,
-                        db_path=db_path,
-                        persist=True,
-                    ),
-                )
-                st.session_state["sw_last_regime"] = reg
-                st.rerun()
-            except Exception as e:
-                st.error(f"生成指令单失败：{e}")
+        if tc3.button("⚡ 生成 / 刷新明日指令单", type="primary", use_container_width=True, key="sw_gen_btn", disabled=sw_running):
+            st.session_state["sw_running"] = True
+            st.session_state["sw_started"] = False
+            st.session_state["sw_task"] = {
+                "kind": "gen_orders",
+                "as_of": as_of_in.strip(),
+                "equity": float(equity_in),
+            }
+            st.rerun()
 
         last_reg = st.session_state.get("sw_last_regime")
         if isinstance(last_reg, dict):
@@ -4294,59 +4364,35 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
             "起始日期（留空=全量历史）",
             value=None,
             key="sw_bt_start_d",
+            disabled=sw_running,
         )
         bt_split_in = bc2.date_input(
             "样本内外切分日 (split_date)",
             value=datetime.date(2026, 1, 1),
             key="sw_bt_split_d",
+            disabled=sw_running,
         )
         bt_mode_in = bc3.selectbox(
             "回测模式",
             options=["price_only", "dragon_ab"],
             index=0,
             key="sw_bt_mode",
+            disabled=sw_running,
         )
         bc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
-        if bc4.button("🧪 运行样本外回测", type="primary", use_container_width=True, key="sw_bt_run_btn"):
+        if bc4.button("🧪 运行样本外回测", type="primary", use_container_width=True, key="sw_bt_run_btn", disabled=sw_running):
             if bt_split_in is None:
                 st.error("请选择样本内外切分日。")
             else:
-                start_val = bt_start_in.isoformat() if bt_start_in is not None else None
-                split_val = bt_split_in.isoformat()
-                t0 = time.perf_counter()
-                try:
-                    with st.spinner("正在运行 T+1 样本外回测，请稍候..."):
-                        summary_df, trades = _run_db_write(
-                            db_path,
-                            lambda wcon: run_walk_forward_backtest(
-                                wcon,
-                                split_date=split_val,
-                                start_date=start_val,
-                                mode=bt_mode_in,
-                                cfg=bt_cfg,
-                                db_path=db_path,
-                                save_summary=True,
-                            ),
-                        )
-                    elapsed = time.perf_counter() - t0
-                    n_strats = int(summary_df["strategy"].nunique()) if not summary_df.empty else 0
-                    wl = (
-                        select_whitelist_strategies(summary_df, min_oos_r=0.20, min_trades=10, max_per_family=2)
-                        if not summary_df.empty
-                        else []
-                    )
-                    st.session_state["sw_last_bt_result"] = {
-                        "mode": bt_mode_in,
-                        "split_date": split_val,
-                        "start_date": start_val,
-                        "elapsed": elapsed,
-                        "n_strats": n_strats,
-                        "n_signals": len(trades),
-                        "whitelist": wl,
-                    }
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"样本外回测运行失败：{e}")
+                st.session_state["sw_running"] = True
+                st.session_state["sw_started"] = False
+                st.session_state["sw_task"] = {
+                    "kind": "backtest",
+                    "start_date": bt_start_in.isoformat() if bt_start_in is not None else None,
+                    "split_date": bt_split_in.isoformat(),
+                    "mode": bt_mode_in,
+                }
+                st.rerun()
 
         last_bt = st.session_state.pop("sw_last_bt_result", None)
         if isinstance(last_bt, dict):
@@ -4387,6 +4433,8 @@ def main() -> None:
 
     db_exists = os.path.exists(db_path)
     dm_running = bool(st.session_state.get("dm_running"))
+    sw_running = bool(st.session_state.get("sw_running"))
+    nav_locked = dm_running or sw_running
 
     # 数据库可能尚未初始化（首次使用），连接失败时仍允许进入数据管理模块；
     # 数据管理任务运行期间不主动建立只读连接，避免与写入子进程争用 DuckDB 文件锁。
@@ -4406,18 +4454,25 @@ def main() -> None:
         # 首次启动若数据库尚未初始化，直接引导到数据管理
         st.session_state.module = "sanxianhong" if db_exists else "data_mgmt"
 
-    # 执行数据任务时强制停留在数据管理页，禁止切出
+    # 执行长耗时 / 写库任务时强制停留在当前任务页，禁止切出
     if dm_running:
         st.session_state.module = "data_mgmt"
+    elif sw_running:
+        st.session_state.module = "swing_workbench"
 
+    lock_reason = (
+        "数据任务执行中，已锁定页面切换"
+        if dm_running
+        else "波段任务执行中，已锁定页面切换"
+    )
     with st.sidebar:
         render_sidebar_brand()
         new_mod = render_sidebar_nav(
             st.session_state.module,
-            locked=dm_running,
-            lock_reason="数据任务执行中，已锁定页面切换",
+            locked=nav_locked,
+            lock_reason=lock_reason,
         )
-        if not dm_running and new_mod != st.session_state.module:
+        if not nav_locked and new_mod != st.session_state.module:
             st.session_state.module = new_mod
             st.rerun()
         render_sidebar_db_card(db_path, db_exists, latest_date=latest_date)
