@@ -603,6 +603,10 @@ def render_sidebar_brand() -> None:
     )
 
 
+def _on_nav_click(mod_key: str) -> None:
+    st.session_state["module"] = mod_key
+
+
 def render_sidebar_nav(
     current_module: str,
     *,
@@ -632,6 +636,8 @@ def render_sidebar_nav(
                 use_container_width=True,
                 type="primary" if active else "secondary",
                 disabled=locked,
+                on_click=None if locked else _on_nav_click,
+                args=() if locked else (key,),
             ):
                 if not locked:
                     selected = key

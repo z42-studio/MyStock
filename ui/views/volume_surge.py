@@ -200,6 +200,27 @@ def load_volume_surge_industry(
         return pd.DataFrame()
 
 
+@st.cache_data(ttl=600)
+def _load_volume_surge_concepts_cached(
+    _con_id: int,
+    db_path: str,
+    selected_date: str,
+    exclude_st: bool,
+    upper_col: str,
+    flag_col: str,
+) -> pd.DataFrame:
+    from core.concept_breadth import load_volume_surge_concepts
+
+    return load_volume_surge_concepts(
+        get_con(db_path),
+        selected_date,
+        exclude_st=exclude_st,
+        upper_col=upper_col,
+        flag_col=flag_col,
+        db_path=db_path,
+    )
+
+
 @st.cache_data(ttl=1800)
 def load_volume_surge_trend(
     _con_id: int, db_path: str, end_date: str, n_days: int = 60,
@@ -371,22 +392,14 @@ def render_volume_surge(con_id: int, db_path: str) -> None:
 
     # ── Tab 2: 概念题材聚集（优先 Dragon Feed 概念，仅无 Feed 且开启旧开关时回退二级行业）──
     with tab_ind:
-        from core.concept_breadth import (
-            has_dragon_feed_data,
-            load_volume_surge_concepts,
-            show_legacy_l2_breadth_enabled,
-        )
+        from core.concept_breadth import show_legacy_l2_breadth_enabled
+        from ui.db_state import _has_dragon_feed_cached
 
-        has_feed = has_dragon_feed_data(get_con(db_path), db_path=db_path)
+        has_feed = _has_dragon_feed_cached(con_id, db_path)
         if has_feed:
             upper_col, flag_col = _vol_surge_cols(method)
-            concept_agg = load_volume_surge_concepts(
-                get_con(db_path),
-                selected_date,
-                exclude_st=exclude_st,
-                upper_col=upper_col,
-                flag_col=flag_col,
-                db_path=db_path,
+            concept_agg = _load_volume_surge_concepts_cached(
+                con_id, db_path, selected_date, bool(exclude_st), upper_col, flag_col
             )
             if concept_agg.empty:
                 st.info(f"{selected_date} 暂无概念题材放量聚集数据")

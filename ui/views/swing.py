@@ -17,6 +17,184 @@ from ui.kline_modal import _extract_stock_list, _kline_dialog
 from ui.stock_table import render_stock_table
 from ui.theme import render_page_header, set_page_leave_guard
 
+@st.cache_data(ttl=300)
+def _load_swing_orders_cached(_con_id: int, db_path: str, as_of_str: str) -> pd.DataFrame:
+    from core.db import open_cursor
+
+    cur = open_cursor(get_con(db_path))
+    try:
+        ord_cols = {
+            str(r[0])
+            for r in cur.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'swing_order_sheet_daily'"
+            ).fetchall()
+        }
+        strat_expr = "COALESCE(strategy, '')" if "strategy" in ord_cols else "''"
+        stg_expr = "COALESCE(theme_stage_group, 'UNMAPPED')" if "theme_stage_group" in ord_cols else "'UNMAPPED'"
+        role_expr = "COALESCE(role_group, 'UNMAPPED')" if "role_group" in ord_cols else "'UNMAPPED'"
+        return cur.execute(
+            f"""
+            SELECT
+                CAST(plan_for_date AS VARCHAR) AS "执行日",
+                order_side                     AS "指令",
+                priority_rank                  AS "顺位",
+                symbol                         AS "代码",
+                name                           AS "名称",
+                primary_theme                  AS "主线题材",
+                shares                         AS "建议股数",
+                ref_close_bfq                  AS "T日收盘",
+                limit_low_bfq                  AS "开盘下界",
+                limit_high_bfq                 AS "开盘上界",
+                stop_price_bfq                 AS "止损保护价",
+                planned_weight_pct             AS "计划仓位%",
+                planned_risk_pct               AS "计划1R%",
+                expected_r                     AS "期望R",
+                action_reason                  AS "触发依据",
+                {strat_expr}                   AS "_strategy",
+                {stg_expr}                     AS "_theme_stage_group",
+                {role_expr}                    AS "_role_group"
+            FROM swing_order_sheet_daily
+            WHERE as_of_date = CAST($1 AS DATE)
+            ORDER BY
+                CASE order_side WHEN 'SELL' THEN 0 WHEN 'UPDATE_STOP' THEN 1 ELSE 2 END,
+                priority_rank
+            """,
+            [as_of_str],
+        ).df()
+    except Exception:
+        return pd.DataFrame()
+    finally:
+        cur.close()
+
+
+@st.cache_data(ttl=300)
+def _load_swing_positions_cached(_con_id: int, db_path: str) -> pd.DataFrame:
+    from core.db import open_cursor
+
+    cur = open_cursor(get_con(db_path))
+    try:
+        return cur.execute(
+            """
+            SELECT
+                symbol            AS "代码",
+                name              AS "名称",
+                primary_theme     AS "主线题材",
+                industry_name     AS "行业",
+                CAST(entry_date AS VARCHAR) AS "买入日",
+                entry_price_bfq   AS "成本价",
+                shares            AS "股数",
+                init_stop_bfq     AS "初始止损",
+                current_stop_bfq  AS "当前止损",
+                risk_1r_yuan      AS "1R风险(元)",
+                is_leader_mode    AS "领头羊锁仓",
+                entry_strategy    AS "入场策略"
+            FROM portfolio_positions
+            ORDER BY entry_date DESC, symbol
+            """
+        ).df()
+    except Exception:
+        return pd.DataFrame()
+    finally:
+        cur.close()
+
+
+@st.cache_data(ttl=300)
+def _load_swing_attr_bundle_cached(
+    _con_id: int, db_path: str, latest_dt: str, account_equity: float, drawdown_threshold: float
+) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
+    from core.db import open_cursor
+    from core.swing_ledger import compute_ledger_attribution
+
+    cur = open_cursor(get_con(db_path))
+    try:
+        attr = compute_ledger_attribution(
+            cur,
+            as_of_date=latest_dt,
+            account_equity=account_equity,
+            drawdown_threshold=drawdown_threshold,
+        )
+        ledger_df = cur.execute(
+            """
+            SELECT
+                CAST(trade_date AS VARCHAR) AS "日期",
+                side                        AS "方向",
+                symbol                      AS "代码",
+                name                        AS "名称",
+                shares                      AS "股数",
+                planned_price               AS "计划价",
+                actual_fill_price           AS "成交价",
+                slippage_bps                AS "滑点(bps)",
+                realized_pnl_yuan           AS "实现盈亏(元)",
+                realized_r                  AS "实现R",
+                exit_reason                 AS "原因"
+            FROM trades_ledger
+            ORDER BY trade_date DESC, created_at DESC
+            LIMIT 100
+            """
+        ).df()
+        eval_df = cur.execute(
+            """
+            SELECT
+                eval_mode            AS "模式",
+                split_tag            AS "区间",
+                pattern_family       AS "形态族",
+                strategy             AS "策略",
+                bucket_filter        AS "桶过滤",
+                signals_cnt          AS "信号数",
+                filled_trades        AS "成交笔数",
+                unfillable_rate_pct  AS "一字不可买%",
+                win_rate_pct         AS "胜率%",
+                payoff_ratio         AS "盈亏比",
+                expectancy_r         AS "期望R",
+                max_consec_losses    AS "最大连亏"
+            FROM strategy_eval_summary
+            ORDER BY eval_mode, split_tag, expectancy_r DESC NULLS LAST
+            """
+        ).df()
+        return attr, ledger_df, eval_df
+    except Exception:
+        return (
+            {
+                "closed_trades": 0, "win_rate_pct": None, "avg_realized_r": None,
+                "total_realized_pnl": 0.0, "avg_slippage_bps": None,
+                "current_drawdown_pct": 0.0, "drawdown_halved": False,
+            },
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+    finally:
+        cur.close()
+
+
+@st.cache_data(ttl=300)
+def _load_swing_attr3d_cached(
+    _con_id: int, db_path: str, attr_src: str, split_filter: str
+) -> pd.DataFrame:
+    from core.db import open_cursor
+    from core.swing_ledger import compute_ledger_attribution_3d
+
+    cur3d = open_cursor(get_con(db_path))
+    try:
+        if attr_src == "实盘交割账本":
+            return compute_ledger_attribution_3d(cur3d)
+        target_mode = "dragon_ab_gated" if attr_src == "回测 dragon_ab_gated" else "dragon_ab"
+        return cur3d.execute(
+            """
+            SELECT
+                strategy, theme_stage_group, role_group,
+                filled_trades, win_rate_pct, payoff_ratio, expectancy_r
+            FROM strategy_eval_attribution_3d
+            WHERE eval_mode = $1 AND split_tag = $2
+            ORDER BY expectancy_r DESC NULLS LAST, filled_trades DESC, strategy ASC
+            """,
+            [target_mode, split_filter],
+        ).df()
+    except Exception:
+        return pd.DataFrame()
+    finally:
+        cur3d.close()
+
+
 def render_swing_workbench(con_id: int, db_path: str) -> None:
     """EOD Systematic Swing 明日作战单、活跃持仓半自动记账、滑点归因与样本外成绩单工作台。"""
     import datetime
@@ -190,50 +368,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                 f" ｜ 单笔 1R **{last_reg.get('unit_risk_pct', 0.0):.2%}**{dd_txt}"
             )
 
-        cur = open_cursor(get_con(db_path))
-        try:
-            ord_cols = {
-                str(r[0])
-                for r in cur.execute(
-                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'swing_order_sheet_daily'"
-                ).fetchall()
-            }
-            strat_expr = "COALESCE(strategy, '')" if "strategy" in ord_cols else "''"
-            stg_expr = "COALESCE(theme_stage_group, 'UNMAPPED')" if "theme_stage_group" in ord_cols else "'UNMAPPED'"
-            role_expr = "COALESCE(role_group, 'UNMAPPED')" if "role_group" in ord_cols else "'UNMAPPED'"
-            orders_df = cur.execute(
-                f"""
-                SELECT
-                    CAST(plan_for_date AS VARCHAR) AS "执行日",
-                    order_side                     AS "指令",
-                    priority_rank                  AS "顺位",
-                    symbol                         AS "代码",
-                    name                           AS "名称",
-                    primary_theme                  AS "主线题材",
-                    shares                         AS "建议股数",
-                    ref_close_bfq                  AS "T日收盘",
-                    limit_low_bfq                  AS "开盘下界",
-                    limit_high_bfq                 AS "开盘上界",
-                    stop_price_bfq                 AS "止损保护价",
-                    planned_weight_pct             AS "计划仓位%",
-                    planned_risk_pct               AS "计划1R%",
-                    expected_r                     AS "期望R",
-                    action_reason                  AS "触发依据",
-                    {strat_expr}                   AS "_strategy",
-                    {stg_expr}                     AS "_theme_stage_group",
-                    {role_expr}                    AS "_role_group"
-                FROM swing_order_sheet_daily
-                WHERE as_of_date = CAST($1 AS DATE)
-                ORDER BY
-                    CASE order_side WHEN 'SELL' THEN 0 WHEN 'UPDATE_STOP' THEN 1 ELSE 2 END,
-                    priority_rank
-                """,
-                [as_of_in.strip()],
-            ).df()
-        except Exception:
-            orders_df = pd.DataFrame()
-        finally:
-            cur.close()
+        orders_df = _load_swing_orders_cached(con_id, db_path, as_of_in.strip())
 
         order_meta_by_sym: dict[str, dict[str, str]] = {}
         if not orders_df.empty:
@@ -318,31 +453,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
     # ── Tab 2：活跃持仓与半自动记账 ──────────────────────────────────────
     with tab_pos:
-        cur = open_cursor(get_con(db_path))
-        try:
-            pos_df = cur.execute(
-                """
-                SELECT
-                    symbol            AS "代码",
-                    name              AS "名称",
-                    primary_theme     AS "主线题材",
-                    industry_name     AS "行业",
-                    CAST(entry_date AS VARCHAR) AS "买入日",
-                    entry_price_bfq   AS "成本价",
-                    shares            AS "股数",
-                    init_stop_bfq     AS "初始止损",
-                    current_stop_bfq  AS "当前止损",
-                    risk_1r_yuan      AS "1R风险(元)",
-                    is_leader_mode    AS "领头羊锁仓",
-                    entry_strategy    AS "入场策略"
-                FROM portfolio_positions
-                ORDER BY entry_date DESC, symbol
-                """
-            ).df()
-        except Exception:
-            pos_df = pd.DataFrame()
-        finally:
-            cur.close()
+        pos_df = _load_swing_positions_cached(con_id, db_path)
 
         st.markdown("##### 💼 当前活跃持仓（实盘状态表）")
         if pos_df.empty:
@@ -494,62 +605,13 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
     # ── Tab 3：实盘归因、滑点监控与回测成绩单 ────────────────────────────
     with tab_attr:
-        cur = open_cursor(get_con(db_path))
-        try:
-            attr = compute_ledger_attribution(
-                cur,
-                as_of_date=latest_dt,
-                account_equity=float(live_cfg.get("account_equity_yuan", 500_000.0)),
-                drawdown_threshold=float(live_cfg.get("drawdown_halve_pct", 0.08)),
-            )
-            ledger_df = cur.execute(
-                """
-                SELECT
-                    CAST(trade_date AS VARCHAR) AS "日期",
-                    side                        AS "方向",
-                    symbol                      AS "代码",
-                    name                        AS "名称",
-                    shares                      AS "股数",
-                    planned_price               AS "计划价",
-                    actual_fill_price           AS "成交价",
-                    slippage_bps                AS "滑点(bps)",
-                    realized_pnl_yuan           AS "实现盈亏(元)",
-                    realized_r                  AS "实现R",
-                    exit_reason                 AS "原因"
-                FROM trades_ledger
-                ORDER BY trade_date DESC, created_at DESC
-                LIMIT 100
-                """
-            ).df()
-            eval_df = cur.execute(
-                """
-                SELECT
-                    eval_mode            AS "模式",
-                    split_tag            AS "区间",
-                    pattern_family       AS "形态族",
-                    strategy             AS "策略",
-                    bucket_filter        AS "桶过滤",
-                    signals_cnt          AS "信号数",
-                    filled_trades        AS "成交笔数",
-                    unfillable_rate_pct  AS "一字不可买%",
-                    win_rate_pct         AS "胜率%",
-                    payoff_ratio         AS "盈亏比",
-                    expectancy_r         AS "期望R",
-                    max_consec_losses    AS "最大连亏"
-                FROM strategy_eval_summary
-                ORDER BY eval_mode, split_tag, expectancy_r DESC NULLS LAST
-                """
-            ).df()
-        except Exception:
-            attr = {
-                "closed_trades": 0, "win_rate_pct": None, "avg_realized_r": None,
-                "total_realized_pnl": 0.0, "avg_slippage_bps": None,
-                "current_drawdown_pct": 0.0, "drawdown_halved": False,
-            }
-            ledger_df = pd.DataFrame()
-            eval_df = pd.DataFrame()
-        finally:
-            cur.close()
+        attr, ledger_df, eval_df = _load_swing_attr_bundle_cached(
+            con_id,
+            db_path,
+            latest_dt,
+            float(live_cfg.get("account_equity_yuan", 500_000.0)),
+            float(live_cfg.get("drawdown_halve_pct", 0.08)),
+        )
 
         a1, a2, a3, a4, a5 = st.columns(5)
         a1.metric("已平仓笔数", f"{attr['closed_trades']}")
@@ -661,27 +723,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
         )
         min_n = d4.slider("最小样本数 N ≥", min_value=1, max_value=30, value=5, key="sw_3d_min_n")
 
-        cur3d = open_cursor(get_con(db_path))
-        try:
-            if attr_src == "实盘交割账本":
-                raw_3d = compute_ledger_attribution_3d(cur3d)
-            else:
-                target_mode = "dragon_ab_gated" if attr_src == "回测 dragon_ab_gated" else "dragon_ab"
-                raw_3d = cur3d.execute(
-                    """
-                    SELECT
-                        strategy, theme_stage_group, role_group,
-                        filled_trades, win_rate_pct, payoff_ratio, expectancy_r
-                    FROM strategy_eval_attribution_3d
-                    WHERE eval_mode = $1 AND split_tag = $2
-                    ORDER BY expectancy_r DESC NULLS LAST, filled_trades DESC, strategy ASC
-                    """,
-                    [target_mode, split_filter],
-                ).df()
-        except Exception:
-            raw_3d = pd.DataFrame()
-        finally:
-            cur3d.close()
+        raw_3d = _load_swing_attr3d_cached(con_id, db_path, attr_src, split_filter)
 
         if raw_3d.empty:
             if attr_src == "实盘交割账本":

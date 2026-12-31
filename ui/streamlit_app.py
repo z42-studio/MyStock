@@ -41,16 +41,6 @@ from ui.db_state import (
     _load_latest_trade_date,
     get_con,
 )
-from ui.views.breadth import render_breadth
-from ui.views.data_mgmt import render_data_mgmt
-from ui.views.patterns import render_patterns
-from ui.views.sanxianhong import render_sanxianhong, render_sanxianhong_short
-from ui.views.screen import render_screen
-from ui.views.sentiment import render_sentiment
-from ui.views.sql_console import render_sql_console
-from ui.views.swing import render_swing_workbench
-from ui.views.turnover import render_turnover
-from ui.views.volume_surge import render_volume_surge
 from ui.theme import (
     inject_theme_css,
     render_page_header,
@@ -119,6 +109,7 @@ def main() -> None:
     render_page_header(module, latest_date=latest_date)
 
     if module == "data_mgmt":
+        from ui.views.data_mgmt import render_data_mgmt
         render_data_mgmt(db_path)
         return
 
@@ -128,24 +119,34 @@ def main() -> None:
         return
 
     if module == "sanxianhong":
+        from ui.views.sanxianhong import render_sanxianhong
         render_sanxianhong(con_id, db_path)
     elif module == "sanxianhong_short":
+        from ui.views.sanxianhong import render_sanxianhong_short
         render_sanxianhong_short(con_id, db_path)
     elif module == "screen":
+        from ui.views.screen import render_screen
         render_screen(con_id, db_path)
     elif module == "breadth":
+        from ui.views.breadth import render_breadth
         render_breadth(con_id, db_path)
     elif module == "turnover":
+        from ui.views.turnover import render_turnover
         render_turnover(con_id, db_path)
     elif module == "volume_surge":
+        from ui.views.volume_surge import render_volume_surge
         render_volume_surge(con_id, db_path)
     elif module == "patterns":
+        from ui.views.patterns import render_patterns
         render_patterns(con_id, db_path)
     elif module == "swing_workbench":
+        from ui.views.swing import render_swing_workbench
         render_swing_workbench(con_id, db_path)
     elif module == "sql_console":
+        from ui.views.sql_console import render_sql_console
         render_sql_console(con_id, db_path)
     elif module == "sentiment":
+        from ui.views.sentiment import render_sentiment
         render_sentiment(con_id, db_path)
 
 

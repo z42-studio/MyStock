@@ -158,6 +158,10 @@ def _run_db_write(db_path: str, fn):
             finally:
                 wcon = None
                 gc.collect()
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
     return res
 
 
@@ -322,6 +326,24 @@ def render_dragon_filter_bar(key_prefix: str) -> tuple[str, bool]:
     return str(bucket_mode), bool(hide_vetoed)
 
 
+@st.cache_data(ttl=600)
+def _has_dragon_feed_cached(_con_id: int, db_path: str) -> bool:
+    """缓存本地 Dragon Feed 可用性检测，避免每次页面切换重复打开 Parquet 视图。"""
+    from core.concept_breadth import has_dragon_feed_data
+
+    return bool(has_dragon_feed_data(get_con(db_path), db_path=db_path))
+
+
+@st.cache_data(ttl=600)
+def _load_dragon_tag_lookup_cached(
+    _con_id: int, db_path: str, trade_date: str
+) -> dict[str, tuple[str, str, str, str, str, bool]]:
+    """按交易日缓存全市场 Dragon 题材/阶段/角色/排雷映射表，跨页面零重复查 Parquet。"""
+    from core.dragon_feed import load_dragon_tag_lookup
+
+    return load_dragon_tag_lookup(get_con(db_path), trade_date, db_path=db_path)
+
+
 def filter_dragon_tags(
     con_id: int,
     db_path: str,
@@ -335,19 +357,20 @@ def filter_dragon_tags(
     """挂接 dragon-engine 题材标签并按主线档位与排雷开关过滤，返回隐藏内部辅助列后的展示表。"""
     from core.dragon_feed import enrich_df_with_dragon_tags
 
-    _ = con_id  # 保持与各页面 loader 签名一致
     eff_code_col = code_col
     if df is not None and not df.empty and eff_code_col not in df.columns:
         for alt in ("代码", "symbol"):
             if alt in df.columns:
                 eff_code_col = alt
                 break
+    tag_lookup = _load_dragon_tag_lookup_cached(con_id, db_path, str(trade_date or ""))
     enriched = enrich_df_with_dragon_tags(
         get_con(db_path),
         df,
         trade_date,
         db_path=db_path,
         code_col=eff_code_col,
+        tag_lookup=tag_lookup,
     )
     if not enriched.empty:
         if bucket_mode == "仅主线(OFFENSE+PROBE)":

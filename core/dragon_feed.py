@@ -523,35 +523,17 @@ def _normalize_code6(raw: object) -> str:
     return ""
 
 
-def enrich_df_with_dragon_tags(
+def load_dragon_tag_lookup(
     con: duckdb.DuckDBPyConnection,
-    df: pd.DataFrame,
     trade_date: str,
     *,
     db_path: str | Path | None = None,
     feed_dir: str | Path | None = None,
-    code_col: str = "symbol",
-) -> pd.DataFrame:
-    """为任意含股票代码列的 DataFrame 按 trade_date 挂接 dragon-engine 题材/阶段/角色/排雷标签。
-
-    使用独立游标 open_dragon_cursor()，绝不污染主连接会话；缺失 Feed 或无匹配时优雅降级为空串。
-    同时保留内部辅助列 `_action_bucket` 与 `_is_vetoed` 供前端过滤后隐藏。
-    """
-    if df is None:
-        return pd.DataFrame(
-            columns=["主线题材", "题材阶段", "题材角色", "排雷标记", "_action_bucket", "_is_vetoed"]
-        )
-    out = df.copy()
-    if out.empty or code_col not in out.columns or not str(trade_date or "").strip():
-        out["主线题材"] = ""
-        out["题材阶段"] = ""
-        out["题材角色"] = ""
-        out["排雷标记"] = ""
-        out["_action_bucket"] = ""
-        out["_is_vetoed"] = False
-        return out
-
-    td_str = str(trade_date).strip()[:10]
+) -> dict[str, tuple[str, str, str, str, str, bool]]:
+    """按 trade_date 一次性加载当日全市场 Dragon 题材/阶段/角色/排雷映射表（供前端按日缓存复用）。"""
+    td_str = str(trade_date or "").strip()[:10]
+    if not td_str:
+        return {}
     lookup: dict[str, tuple[str, str, str, str, str, bool]] = {}
     try:
         with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
@@ -625,6 +607,43 @@ def enrich_df_with_dragon_tags(
             lookup[c6_s] = (p_th, stage_disp, role_disp, veto_s, bk_s, vetoed_b)
     except Exception:
         lookup = {}
+    return lookup
+
+
+def enrich_df_with_dragon_tags(
+    con: duckdb.DuckDBPyConnection,
+    df: pd.DataFrame,
+    trade_date: str,
+    *,
+    db_path: str | Path | None = None,
+    feed_dir: str | Path | None = None,
+    code_col: str = "symbol",
+    tag_lookup: dict[str, tuple[str, str, str, str, str, bool]] | None = None,
+) -> pd.DataFrame:
+    """为任意含股票代码列的 DataFrame 按 trade_date 挂接 dragon-engine 题材/阶段/角色/排雷标签。
+
+    使用独立游标 open_dragon_cursor()，绝不污染主连接会话；缺失 Feed 或无匹配时优雅降级为空串。
+    同时保留内部辅助列 `_action_bucket` 与 `_is_vetoed` 供前端过滤后隐藏。
+    """
+    if df is None:
+        return pd.DataFrame(
+            columns=["主线题材", "题材阶段", "题材角色", "排雷标记", "_action_bucket", "_is_vetoed"]
+        )
+    out = df.copy()
+    if out.empty or code_col not in out.columns or not str(trade_date or "").strip():
+        out["主线题材"] = ""
+        out["题材阶段"] = ""
+        out["题材角色"] = ""
+        out["排雷标记"] = ""
+        out["_action_bucket"] = ""
+        out["_is_vetoed"] = False
+        return out
+
+    lookup = (
+        tag_lookup
+        if tag_lookup is not None
+        else load_dragon_tag_lookup(con, trade_date, db_path=db_path, feed_dir=feed_dir)
+    )
 
     themes: list[str] = []
     stages: list[str] = []

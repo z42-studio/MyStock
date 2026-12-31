@@ -907,9 +907,9 @@ def _load_concept_series(_con_id: int, db_path: str, theme: str, end_date: str, 
 
 def _render_concept_breadth_tab(con_id: int, db_path: str) -> None:
     import plotly.graph_objects as go
-    from core.concept_breadth import has_dragon_feed_data
+    from ui.db_state import _has_dragon_feed_cached
 
-    if not has_dragon_feed_data(get_con(db_path), db_path=db_path):
+    if not _has_dragon_feed_cached(con_id, db_path):
         st.info(
             "本地尚未同步 `dragon_feed` 概念主线数据。"
             "请前往左侧 **⚙️ 数据管理 → 同步 Dragon Feed** 拉取最新 Feed 后即可查看概念趋势宽度与资金走势。"
