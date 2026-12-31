@@ -60,8 +60,65 @@ _L2_FILTER = "i.block_type = 'tdx_research' AND i.block_level = 2"
 # ---------------------------------------------------------------------------
 
 @st.cache_resource
+def _get_db_state() -> dict:
+    """进程级 DuckDB 连接互斥锁与只读连接注册表（跨 Streamlit 热重载保持单例）。"""
+    import threading
+    return {"lock": threading.RLock(), "ro_conns": {}}
+
+
+def _norm_db_key(db_path: str) -> str:
+    return os.path.normcase(os.path.abspath(str(db_path)))
+
+
+def _close_ro_conns(db_path: str | None = None) -> None:
+    """在互斥锁内显式关闭已注册的只读连接并触发 GC，确保 DuckDB 释放配置与文件锁。"""
+    import gc
+
+    state = _get_db_state()
+    with state["lock"]:
+        conns: dict = state["ro_conns"]
+        keys = [_norm_db_key(db_path)] if db_path else list(conns.keys())
+        for k in keys:
+            c = conns.pop(k, None)
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        if not db_path:
+            conns.clear()
+        gc.collect()
+
+
 def get_con(db_path: str) -> duckdb.DuckDBPyConnection:
-    return duckdb.connect(db_path, read_only=True)
+    """获取进程级复用的只读连接（受互斥锁保护，与写操作严格串行）。"""
+    import gc
+    import time
+
+    abs_path = os.path.abspath(str(db_path))
+    key = os.path.normcase(abs_path)
+    state = _get_db_state()
+    with state["lock"]:
+        con = state["ro_conns"].get(key)
+        if con is not None:
+            return con
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                con = duckdb.connect(abs_path, read_only=True)
+                state["ro_conns"][key] = con
+                return con
+            except duckdb.ConnectionException as e:
+                last_err = e
+                if "different configuration" not in str(e) or attempt == 3:
+                    raise
+                gc.collect()
+                time.sleep(0.1 * (attempt + 1))
+        assert last_err is not None
+        raise last_err
+
+
+get_con.clear = _close_ro_conns  # type: ignore[attr-defined]
 
 
 def _db_path_from_args() -> str | None:
@@ -3279,21 +3336,9 @@ def _run_command(cmd: list[str], cwd: str | None = None) -> bool:
 
 
 def _release_db_connections(db_path: str | None = None) -> None:
-    """释放 streamlit 持有的只读连接，避免 DuckDB 写锁冲突。
-
-    仅 clear() 不够——缓存对象仍持有文件锁，必须显式 close() 后再清缓存，
-    并触发 GC 让 DuckDB 真正释放 OS 层文件锁。
-    """
-    import gc
+    """释放 streamlit 持有的只读连接，避免 DuckDB 写锁冲突。"""
     try:
-        if db_path:
-            try:
-                con = get_con(db_path)  # 取回缓存的连接对象
-                con.close()
-            except Exception:
-                pass
-        get_con.clear()
-        gc.collect()
+        _close_ro_conns(db_path)
     except Exception:
         pass
 
@@ -3800,26 +3845,39 @@ def render_sql_console(con_id: int, db_path: str) -> None:
 
 
 def _run_db_write(db_path: str, fn):
-    """安全释放只读缓存连接 -> 打开短生命周期写连接执行 fn(con) -> 清理缓存。"""
+    """在进程级互斥锁内释放只读连接 -> 打开短生命周期写连接执行 fn(con) -> 关闭并 GC -> 清理缓存。"""
     import gc
+    import time
     from core.db import get_connection, init_tables
 
-    try:
+    abs_path = os.path.abspath(str(db_path))
+    state = _get_db_state()
+    with state["lock"]:
+        _close_ro_conns(abs_path)
+        wcon = None
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                wcon = get_connection(abs_path)
+                break
+            except duckdb.ConnectionException as e:
+                last_err = e
+                if "different configuration" not in str(e) or attempt == 3:
+                    raise
+                _close_ro_conns(None)
+                time.sleep(0.1 * (attempt + 1))
+        if wcon is None:
+            assert last_err is not None
+            raise last_err
         try:
-            get_con(db_path).close()
-        except Exception:
-            pass
-        get_con.clear()
-        gc.collect()
-    except Exception:
-        pass
-
-    wcon = get_connection(db_path)
-    try:
-        init_tables(wcon)
-        res = fn(wcon)
-    finally:
-        wcon.close()
+            init_tables(wcon)
+            res = fn(wcon)
+        finally:
+            try:
+                wcon.close()
+            finally:
+                wcon = None
+                gc.collect()
     st.cache_data.clear()
     return res
 
