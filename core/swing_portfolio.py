@@ -18,7 +18,13 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from core.dragon_feed import get_pattern_family, register_dragon_views, resolve_feed_dir
+from core.dragon_feed import (
+    get_pattern_family,
+    normalize_role_group,
+    normalize_theme_stage_group,
+    register_dragon_views,
+    resolve_feed_dir,
+)
 from core.market_radar import DEFAULT_RADAR_CFG, classify_radar_regime
 from core.swing_backtest import DEFAULT_BACKTEST_CFG, calc_limit_prices
 
@@ -47,7 +53,7 @@ def compute_regime_exposure_cap(
     dt_count: int | None = None,
     dragon_mood_stage: str | None = None,
 ) -> dict[str, Any]:
-    """根据择时雷达状态与微观情绪核按钮守卫，输出当日总仓位上限、单笔 1R 预算及允许策略族。"""
+    """根据择时雷达状态与微观短线情绪（dragon_market_mood）分级刹车，输出当日总仓位上限、单笔 1R 预算及允许策略族。"""
     lvl = str(radar_level or "neutral").strip().lower()
     b_cnt = int(break_count) if break_count is not None and not pd.isna(break_count) else 0
     b_ratio = float(break_risk_ratio) if break_risk_ratio is not None and not pd.isna(break_risk_ratio) else None
@@ -57,13 +63,11 @@ def compute_regime_exposure_cap(
     # 小样本噪声保护：仅当 break_count >= 5 时才采用 break_risk_ratio 判定
     nuclear_break = (b_cnt >= 5) and (b_ratio is not None) and (b_ratio > 0.70)
     elevated_break = (b_cnt >= 5) and (b_ratio is not None) and (b_ratio >= 0.60)
-    nuclear_ebb = (mood == "EBB") and (dt_c >= 40)
 
-    if lvl == "extreme_hot" or nuclear_break or nuclear_ebb:
-        reason = "极度过热锁仓" if lvl == "extreme_hot" else (
-            f"断板核按钮潮 (ratio={b_ratio:.0%}, n={b_cnt})" if nuclear_break else f"全市场退潮跌停潮 (dt={dt_c})"
-        )
-        return {
+    # 1. 中线择时雷达 + 断板核按钮基础档位
+    if lvl == "extreme_hot" or nuclear_break:
+        reason = "极度过热锁仓" if lvl == "extreme_hot" else f"断板核按钮潮 (ratio={b_ratio:.0%}, n={b_cnt})"
+        base = {
             "regime_level": lvl,
             "max_total_exposure": 0.0,
             "unit_risk_pct": 0.0,
@@ -71,9 +75,8 @@ def compute_regime_exposure_cap(
             "allow_buckets": set(),
             "note": f"🔒 {reason}：锁死新开仓，仅执行存量持仓止损/止盈",
         }
-
-    if lvl == "reversal":
-        return {
+    elif lvl == "reversal":
+        base = {
             "regime_level": lvl,
             "max_total_exposure": 0.90,
             "unit_risk_pct": 0.010,
@@ -81,9 +84,8 @@ def compute_regime_exposure_cap(
             "allow_buckets": {"OFFENSE", "PROBE", "UNMAPPED"},
             "note": "🚀 双破暴力反转确认：90% 上限 / 1.0% 风险预算，全白名单策略放行",
         }
-
-    if lvl == "overheat":
-        return {
+    elif lvl == "overheat":
+        base = {
             "regime_level": lvl,
             "max_total_exposure": 0.40,
             "unit_risk_pct": 0.006,
@@ -91,9 +93,8 @@ def compute_regime_exposure_cap(
             "allow_buckets": {"OFFENSE", "UNMAPPED"},
             "note": "🟠 偏热警戒区：40% 上限 / 0.6% 风险，禁追 BREAKOUT，仅允许主线 PULLBACK",
         }
-
-    if lvl in ("low", "extreme_low"):
-        return {
+    elif lvl in ("low", "extreme_low"):
+        base = {
             "regime_level": lvl,
             "max_total_exposure": 0.35,
             "unit_risk_pct": 0.005,
@@ -101,10 +102,8 @@ def compute_regime_exposure_cap(
             "allow_buckets": {"OFFENSE", "PROBE", "UNMAPPED"},
             "note": "🔵 左侧低位/双破区：35% 上限 / 0.5% 半仓风险试错",
         }
-
-    # neutral
-    if elevated_break:
-        return {
+    elif elevated_break:
+        base = {
             "regime_level": lvl,
             "max_total_exposure": 0.45,
             "unit_risk_pct": 0.006,
@@ -112,15 +111,41 @@ def compute_regime_exposure_cap(
             "allow_buckets": {"OFFENSE", "UNMAPPED"},
             "note": f"🟡 常态区但断板亏钱效应偏高 (ratio={b_ratio:.0%})：降档至 45% / 0.6%",
         }
+    else:
+        base = {
+            "regime_level": lvl,
+            "max_total_exposure": 0.80,
+            "unit_risk_pct": 0.010,
+            "allow_families": {"BREAKOUT", "PULLBACK", "TREND_REVERSAL"},
+            "allow_buckets": {"OFFENSE", "PROBE", "UNMAPPED"},
+            "note": "🟢 常态健康区：80% 上限 / 1.0% 风险预算，OFFENSE 全放行 + PROBE 中军回踩",
+        }
 
-    return {
-        "regime_level": lvl,
-        "max_total_exposure": 0.80,
-        "unit_risk_pct": 0.010,
-        "allow_families": {"BREAKOUT", "PULLBACK", "TREND_REVERSAL"},
-        "allow_buckets": {"OFFENSE", "PROBE", "UNMAPPED"},
-        "note": "🟢 常态健康区：80% 上限 / 1.0% 风险预算，OFFENSE 全放行 + PROBE 中军回踩",
-    }
+    # 2. 叠加短线情绪（dragon_market_mood）分级刹车（仓位与单笔风险均取较严者 min()）
+    base["dragon_mood_stage"] = mood
+    base["freeze_only_ma_vol_or_offense_core"] = False
+
+    if mood == "EBB":
+        dt_hint = f" (dt={dt_c})" if dt_c > 0 else ""
+        base["max_total_exposure"] = 0.0
+        base["unit_risk_pct"] = 0.0
+        base["allow_families"] = set()
+        base["allow_buckets"] = set()
+        base["note"] = f"🔒 短线情绪退潮 EBB{dt_hint}：锁死新开仓，仅执行存量持仓止损/止盈"
+    elif mood == "FREEZE" and base["max_total_exposure"] > 0:
+        base["max_total_exposure"] = min(float(base["max_total_exposure"]), 0.30)
+        base["unit_risk_pct"] = min(float(base["unit_risk_pct"]), 0.005)
+        base["freeze_only_ma_vol_or_offense_core"] = True
+        base["note"] += " ｜ ❄️ 短线冰点 FREEZE 刹车：仓位 ≤30% / 1R ≤0.5%，仅放行 ma_volume 或 OFFENSE 核心"
+    elif mood == "CLIMAX" and base["max_total_exposure"] > 0:
+        base["max_total_exposure"] = min(float(base["max_total_exposure"]), 0.50)
+        base["allow_families"] = set(base["allow_families"]) - {"BREAKOUT"}
+        base["note"] += " ｜ 🔥 短线高潮 CLIMAX 刹车：仓位 ≤50%，禁追 BREAKOUT 防次日一致转分歧"
+    elif mood == "DIVERGENCE" and base["max_total_exposure"] > 0:
+        base["allow_buckets"] = set(base["allow_buckets"]) & {"OFFENSE"}
+        base["note"] += " ｜ ⚡ 短线分歧 DIVERGENCE 刹车：仅放行 OFFENSE 桶"
+
+    return base
 
 
 def is_drawdown_halved(
@@ -328,6 +353,9 @@ def size_new_candidates(
                 "planned_weight_pct": round(planned_weight_pct, 2),
                 "planned_risk_pct": round(planned_risk_pct, 3),
                 "expected_r": round(float(cand.get("expected_r") or 0.25), 3),
+                "strategy": strat,
+                "theme_stage_group": str(cand.get("theme_stage_group") or "UNMAPPED"),
+                "role_group": str(cand.get("role_group") or normalize_role_group(role)),
             }
         )
 
@@ -593,21 +621,41 @@ def generate_daily_order_sheet(
     except Exception:
         pass
 
-    # 推断上游全市场退潮标志：当 dragon_theme_cycle 当日非空且全部题材均被折叠为 VETO 时视为 EBB
+    # 优先直读 dragon_market_mood 当日短线情绪与跌停家数；仅当无当日记录时回退旧的全题材 VETO 倒推 EBB 逻辑
     dragon_mood_stage: str | None = None
+    mood_found = False
     try:
-        cyc_stat = con.execute(
+        m_row = con.execute(
             """
-            SELECT COUNT(*), COUNT(*) FILTER (WHERE action_bucket = 'VETO')
-            FROM dragon_theme_cycle
+            SELECT stage, dt_count
+            FROM dragon_market_mood
             WHERE trade_date = CAST($1 AS DATE)
+            LIMIT 1
             """,
             [t_str],
         ).fetchone()
-        if cyc_stat and int(cyc_stat[0] or 0) > 0 and int(cyc_stat[0]) == int(cyc_stat[1] or 0):
-            dragon_mood_stage = "EBB"
+        if m_row and str(m_row[0] or "").strip():
+            dragon_mood_stage = str(m_row[0]).strip().upper()
+            mood_found = True
+            if m_row[1] is not None and (dt_cnt is None or int(dt_cnt) == 0):
+                dt_cnt = int(m_row[1])
     except Exception:
         pass
+
+    if not mood_found:
+        try:
+            cyc_stat = con.execute(
+                """
+                SELECT COUNT(*), COUNT(*) FILTER (WHERE action_bucket = 'VETO')
+                FROM dragon_theme_cycle
+                WHERE trade_date = CAST($1 AS DATE)
+                """,
+                [t_str],
+            ).fetchone()
+            if cyc_stat and int(cyc_stat[0] or 0) > 0 and int(cyc_stat[0]) == int(cyc_stat[1] or 0):
+                dragon_mood_stage = "EBB"
+        except Exception:
+            pass
 
     regime = compute_regime_exposure_cap(
         radar_level,
@@ -638,7 +686,8 @@ def generate_daily_order_sheet(
             WITH sigs AS (
                 SELECT
                     e.symbol, e.name, e.strategy, e.pattern_family,
-                    e.primary_theme, e.action_bucket, e.dragon_role,
+                    e.primary_theme, COALESCE(e.theme_stage, '') AS theme_stage,
+                    e.action_bucket, e.dragon_role,
                     e.dragon_action_score, e.dragon_buyability,
                     e.dragon_is_vetoed, e.dragon_veto_code,
                     e.close_bfq
@@ -726,7 +775,7 @@ def generate_daily_order_sheet(
                 SELECT strategy, expectancy_r
                 FROM strategy_eval_summary
                 WHERE split_tag = 'OOS' AND bucket_filter = 'ALL' AND expectancy_r IS NOT NULL
-                ORDER BY CASE eval_mode WHEN 'price_only' THEN 0 ELSE 1 END, updated_at DESC
+                ORDER BY CASE eval_mode WHEN 'price_only' THEN 0 ELSE 1 END, updated_at DESC, eval_mode ASC, strategy ASC
                 """
             ).fetchall()
             for st_name, er_val in er_rows:
@@ -736,12 +785,20 @@ def generate_daily_order_sheet(
 
         allow_fam = regime["allow_families"]
         allow_bkt = regime["allow_buckets"]
+        freeze_gate = bool(regime.get("freeze_only_ma_vol_or_offense_core", False))
         filtered_cands: list[dict[str, Any]] = []
         for _, r in cand_df.iterrows():
             fam = str(r["pattern_family"])
             bkt = str(r["action_bucket"] or "UNMAPPED")
             role = str(r["dragon_role"] or "")
+            strat_k = str(r["strategy"])
             if fam not in allow_fam or bkt not in allow_bkt:
+                continue
+            # 短线冰点 FREEZE 刹车：仅放行 ma_volume 或 OFFENSE 桶的核心股
+            if freeze_gate and not (
+                strat_k == "ma_volume"
+                or (bkt == "OFFENSE" and role in ("SPACE_DRAGON", "CAPACITY_CORE", "TREND_CORE"))
+            ):
                 continue
             # 常态区 PROBE 桶仅放行核心/中军回踩
             if (
@@ -755,9 +812,11 @@ def generate_daily_order_sheet(
                 {
                     "symbol": sym,
                     "name": str(r["name"] or ""),
-                    "strategy": str(r["strategy"]),
+                    "strategy": strat_k,
                     "pattern_family": fam,
                     "primary_theme": "" if pd.isna(r["primary_theme"]) else str(r["primary_theme"]),
+                    "theme_stage_group": normalize_theme_stage_group(r["theme_stage"]),
+                    "role_group": normalize_role_group(role),
                     "industry_name": ind_map.get(sym, ""),
                     "action_bucket": bkt,
                     "dragon_role": role,
@@ -765,7 +824,7 @@ def generate_daily_order_sheet(
                     "dragon_veto_code": str(r["dragon_veto_code"] or ""),
                     "close_bfq": float(r["eff_close_bfq"]) if pd.notna(r["eff_close_bfq"]) else 0.0,
                     "atr14_bfq": float(r["atr14_bfq"]) if pd.notna(r["atr14_bfq"]) else 0.0,
-                    "expected_r": exp_r_map.get(str(r["strategy"]), 0.25),
+                    "expected_r": exp_r_map.get(strat_k, 0.25),
                 }
             )
 
@@ -791,13 +850,17 @@ def generate_daily_order_sheet(
         "symbol", "name", "primary_theme", "action_reason", "shares",
         "ref_close_bfq", "limit_low_bfq", "limit_high_bfq", "stop_price_bfq",
         "planned_weight_pct", "planned_risk_pct", "expected_r",
+        "strategy", "theme_stage_group", "role_group",
     ]
     rows_out = []
     for o in all_orders:
         rows_out.append({
             "plan_for_date": plan_for,
             "as_of_date": t_str,
-            **{k: o.get(k) for k in cols if k not in ("plan_for_date", "as_of_date")},
+            "strategy": str(o.get("strategy") or ""),
+            "theme_stage_group": str(o.get("theme_stage_group") or "UNMAPPED"),
+            "role_group": str(o.get("role_group") or "UNMAPPED"),
+            **{k: o.get(k) for k in cols if k not in ("plan_for_date", "as_of_date", "strategy", "theme_stage_group", "role_group")},
         })
     orders_df = pd.DataFrame(rows_out, columns=cols)
 
@@ -811,13 +874,15 @@ def generate_daily_order_sheet(
                         plan_for_date, as_of_date, order_side, priority_rank,
                         symbol, name, primary_theme, action_reason, shares,
                         ref_close_bfq, limit_low_bfq, limit_high_bfq, stop_price_bfq,
-                        planned_weight_pct, planned_risk_pct, expected_r
+                        planned_weight_pct, planned_risk_pct, expected_r,
+                        strategy, theme_stage_group, role_group
                     )
                     SELECT
                         CAST(plan_for_date AS DATE), CAST(as_of_date AS DATE), order_side, priority_rank,
                         symbol, name, primary_theme, action_reason, shares,
                         ref_close_bfq, limit_low_bfq, limit_high_bfq, stop_price_bfq,
-                        planned_weight_pct, planned_risk_pct, expected_r
+                        planned_weight_pct, planned_risk_pct, expected_r,
+                        strategy, theme_stage_group, role_group
                     FROM _order_sheet_df
                 """)
             finally:

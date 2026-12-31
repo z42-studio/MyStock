@@ -71,6 +71,34 @@ def get_pattern_family(strategy: str) -> str:
     return PATTERN_FAMILY_MAP.get(str(strategy or "").strip(), "EXTREME_SHAKEOUT")
 
 
+def normalize_theme_stage_group(stage: str | None) -> str:
+    """将 10 态单题材周期折叠为 5 档归因场景组（缺失/未知归为 UNMAPPED）。"""
+    s = str(stage or "").strip().upper()
+    if s in ("BREAKOUT", "FERMENT"):
+        return "STARTUP_FERMENT"
+    if s == "REPAIR":
+        return "REPAIR"
+    if s in ("DIVERGENCE", "CONSOLIDATION", "CHAOS"):
+        return "DIVERGENCE"
+    if s in ("CLIMAX", "CATCHUP"):
+        return "CLIMAX_CATCHUP"
+    if s in ("EBB", "AFTERSHOCK"):
+        return "EBB"
+    return "UNMAPPED"
+
+
+def normalize_role_group(role: str | None) -> str:
+    """将个股题材角色折叠为 CORE / PIONEER / FOLLOW / UNMAPPED 四档。"""
+    r = str(role or "").strip().upper()
+    if not r:
+        return "UNMAPPED"
+    if r in ("SPACE_DRAGON", "CAPACITY_CORE", "TREND_CORE"):
+        return "CORE"
+    if r == "PIONEER":
+        return "PIONEER"
+    return "FOLLOW"
+
+
 def _sql_quote(path: Path) -> str:
     return str(path.resolve()).replace("'", "''")
 

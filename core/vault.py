@@ -36,7 +36,15 @@ _SQL_VAULT = (Path(__file__).parent.parent / "sql" / "02_create_vault_tables.sql
 
 _VAULT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("portfolio_positions", "ADD COLUMN IF NOT EXISTS entry_hfq_factor DOUBLE DEFAULT 1.0"),
+    ("portfolio_positions", "ADD COLUMN IF NOT EXISTS strategy VARCHAR DEFAULT ''"),
+    ("portfolio_positions", "ADD COLUMN IF NOT EXISTS primary_theme VARCHAR DEFAULT ''"),
+    ("portfolio_positions", "ADD COLUMN IF NOT EXISTS theme_stage_group VARCHAR DEFAULT 'UNMAPPED'"),
+    ("portfolio_positions", "ADD COLUMN IF NOT EXISTS role_group VARCHAR DEFAULT 'UNMAPPED'"),
     ("portfolio_positions", "ADD COLUMN IF NOT EXISTS extra_json VARCHAR DEFAULT '{}'"),
+    ("trades_ledger", "ADD COLUMN IF NOT EXISTS strategy VARCHAR DEFAULT ''"),
+    ("trades_ledger", "ADD COLUMN IF NOT EXISTS primary_theme VARCHAR DEFAULT ''"),
+    ("trades_ledger", "ADD COLUMN IF NOT EXISTS theme_stage_group VARCHAR DEFAULT 'UNMAPPED'"),
+    ("trades_ledger", "ADD COLUMN IF NOT EXISTS role_group VARCHAR DEFAULT 'UNMAPPED'"),
     ("trades_ledger", "ADD COLUMN IF NOT EXISTS extra_json VARCHAR DEFAULT '{}'"),
     ("account_nav_daily", "ADD COLUMN IF NOT EXISTS extra_json VARCHAR DEFAULT '{}'"),
 )

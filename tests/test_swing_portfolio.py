@@ -118,7 +118,11 @@ def test_ex_dividend_factor_adjustment_prevents_false_stop_out():
         INSERT INTO raw_kline_daily VALUES
             ('sh600001', 20.0, 20.5, 19.8, 20.2, 1e8, 100000, '2026-06-01'),
             ('sh600001', 10.2, 10.6, 10.1, 10.5, 1e8, 200000, '2026-06-02');
-        INSERT INTO portfolio_positions VALUES (
+        INSERT INTO portfolio_positions (
+            symbol, name, primary_theme, industry_name, entry_date, entry_price_bfq, entry_hfq_factor, shares,
+            init_stop_bfq, current_stop_bfq, risk_1r_yuan, highest_close_bfq, holding_days, is_leader_mode,
+            entry_strategy, updated_date, extra_json
+        ) VALUES (
             'sh600001', '除权股', '光通信', '通信', '2026-06-01', 20.0, 1.0, 1000,
             18.6, 18.6, 1400.0, 20.2, 0, FALSE, 'pocket_pivot', '2026-06-01', '{}'
         );
@@ -147,7 +151,11 @@ def test_stateless_hold_days_time_stop_and_20cm_sell_limit_down():
         con.execute("INSERT INTO raw_kline_daily VALUES ('sh600001', ?, ?, ?, ?, 5e8, 50000, ?)", [cl, cl + 1, cl - 1, cl, d_s])
 
     con.execute("""
-        INSERT INTO portfolio_positions VALUES
+        INSERT INTO portfolio_positions (
+            symbol, name, primary_theme, industry_name, entry_date, entry_price_bfq, entry_hfq_factor, shares,
+            init_stop_bfq, current_stop_bfq, risk_1r_yuan, highest_close_bfq, holding_days, is_leader_mode,
+            entry_strategy, updated_date, extra_json
+        ) VALUES
             ('sz300308', '创业板滞涨', '光通信', '通信', '2026-06-01', 100.0, 1.0, 500, 93.0, 93.0, 3500.0, 100.0, 0, FALSE, 'pocket_pivot', '2026-06-01', '{}'),
             ('sh600001', '中段冲高股', '核聚变', '电力', '2026-06-01', 100.0, 1.0, 500, 93.0, 93.0, 3500.0, 100.0, 0, FALSE, 'pocket_pivot', '2026-06-01', '{}')
     """)
@@ -225,5 +233,106 @@ def test_size_new_candidates_deterministic_and_theme_priority():
         )
         assert [o["symbol"] for o in orders] == expected_order
         assert [o["priority_rank"] for o in orders] == [1, 2, 3, 4]
+
+
+def test_dragon_market_mood_tiered_brakes_and_direct_read(tmp_path: Path):
+    """验证 compute_regime_exposure_cap 与 generate_daily_order_sheet 直读 dragon_market_mood 的 EBB/FREEZE/CLIMAX/DIVERGENCE 刹车档位。"""
+    from core.swing_portfolio import generate_daily_order_sheet
+
+    # 1. 纯函数档位校验（neutral 基础 80% / 1.0%）
+    r_ebb = compute_regime_exposure_cap("neutral", dragon_mood_stage="EBB")
+    assert r_ebb["max_total_exposure"] == 0.0 and r_ebb["unit_risk_pct"] == 0.0
+
+    r_frz = compute_regime_exposure_cap("neutral", dragon_mood_stage="FREEZE")
+    assert r_frz["max_total_exposure"] == pytest.approx(0.30)
+    assert r_frz["unit_risk_pct"] == pytest.approx(0.005)
+    assert r_frz["freeze_only_ma_vol_or_offense_core"] is True
+
+    r_clx = compute_regime_exposure_cap("neutral", dragon_mood_stage="CLIMAX")
+    assert r_clx["max_total_exposure"] == pytest.approx(0.50)
+    assert "BREAKOUT" not in r_clx["allow_families"]
+    assert "PULLBACK" in r_clx["allow_families"]
+
+    r_div = compute_regime_exposure_cap("neutral", dragon_mood_stage="DIVERGENCE")
+    assert r_div["allow_buckets"] == {"OFFENSE"}
+
+    r_ferm = compute_regime_exposure_cap("neutral", dragon_mood_stage="FERMENT")
+    assert r_ferm["max_total_exposure"] == pytest.approx(0.80)
+    assert "BREAKOUT" in r_ferm["allow_families"]
+
+    # 2. 端到端直读 dragon_market_mood.parquet（CLIMAX 拦截 BREAKOUT 策略，放行 PULLBACK 策略）
+    feed_dir = tmp_path / "dragon_feed"
+    feed_dir.mkdir(parents=True, exist_ok=True)
+    mem = duckdb.connect(":memory:")
+    try:
+        mem.execute("""
+            CREATE TABLE c (
+                trade_date DATE, theme VARCHAR, stage VARCHAR, stage_cn VARCHAR,
+                action_bucket VARCHAR, wave_num INTEGER, streak_in_wave INTEGER,
+                sub_tag VARCHAR, confidence DOUBLE,
+                space_anchor_code VARCHAR, space_anchor_name VARCHAR,
+                capacity_anchor_code VARCHAR, capacity_anchor_name VARCHAR
+            );
+            INSERT INTO c VALUES ('2026-06-10', '商业航天', 'FERMENT', '发酵', 'OFFENSE', 1, 2, '', 0.9, '600001', '核心A', '', '');
+        """)
+        mem.execute(f"COPY c TO '{(feed_dir / 'dragon_theme_cycle.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        mem.execute("""
+            CREATE TABLE m (
+                trade_date DATE, theme VARCHAR, symbol VARCHAR, name VARCHAR,
+                role VARCHAR, theme_stage VARCHAR, action_bucket VARCHAR,
+                action_score DOUBLE, buyability VARCHAR, is_vetoed BOOLEAN, veto_code VARCHAR
+            );
+            INSERT INTO m VALUES
+                ('2026-06-10', '商业航天', '600001', '突破股', 'SPACE_DRAGON', 'FERMENT', 'OFFENSE', 0.9, 'BUYABLE', FALSE, ''),
+                ('2026-06-10', '商业航天', '600002', '回踩股', 'CAPACITY_CORE','FERMENT', 'OFFENSE', 0.85,'BUYABLE', FALSE, '');
+        """)
+        mem.execute(f"COPY m TO '{(feed_dir / 'dragon_theme_members.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        mem.execute("""
+            CREATE TABLE h (
+                trade_date DATE, symbol VARCHAR, home_theme VARCHAR, home_share DOUBLE,
+                all_themes VARCHAR, latest_reason_date DATE, latest_reason_type VARCHAR
+            );
+            INSERT INTO h VALUES ('2026-06-10', '600001', '商业航天', 1.0, '商业航天(100%)', '2026-06-10', '商业航天');
+        """)
+        mem.execute(f"COPY h TO '{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        mem.execute("""
+            CREATE TABLE mood (
+                trade_date DATE, stage VARCHAR, stage_cn VARCHAR, stage_score INTEGER,
+                zt_count INTEGER, dt_count INTEGER, zb_count INTEGER, zb_rate DOUBLE,
+                promotion_rate DOUBLE, yesterday_zt_ret DOUBLE, max_boards INTEGER, market_amount_yi DOUBLE
+            );
+            INSERT INTO mood VALUES ('2026-06-10', 'CLIMAX', '高潮', 3, 90, 2, 10, 10.0, 50.0, 3.5, 6, 15000.0);
+        """)
+        mem.execute(f"COPY mood TO '{(feed_dir / 'dragon_market_mood.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    finally:
+        mem.close()
+
+    con = duckdb.connect(":memory:")
+    init_tables(con)
+    con.execute("""
+        CREATE TABLE raw_kline_daily (symbol VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, amount DOUBLE, volume BIGINT, date DATE);
+        CREATE VIEW v_stock_qfq AS SELECT symbol, date, open, high, low, close, 1.0 AS hfq_factor FROM raw_kline_daily;
+        INSERT INTO raw_kline_daily VALUES
+            ('sh600001', 10.0, 10.5, 9.8, 10.2, 5e8, 100000, '2026-06-10'),
+            ('sh600002', 20.0, 20.5, 19.6, 20.0, 5e8, 100000, '2026-06-10');
+        INSERT INTO strategy_signals_daily VALUES
+            ('2026-06-10', 'ma_volume',       'sh600001', '突破股', 10.2, 5.0, 4.0, 5e8, 8e9, 92, 94, 95, 'breakout'),
+            ('2026-06-10', 'vcp_contraction', 'sh600002', '回踩股', 20.0, 1.5, 3.0, 5e8, 8e9, 91, 93, 95, 'pullback');
+    """)
+    orders_df, reg = generate_daily_order_sheet(
+        con,
+        "2026-06-10",
+        live_cfg={"enabled_strategies": ["ma_volume", "vcp_contraction"]},
+        feed_dir=feed_dir,
+        persist=True,
+    )
+    assert reg["dragon_mood_stage"] == "CLIMAX"
+    assert reg["max_total_exposure"] == pytest.approx(0.50)
+    # CLIMAX 禁追 BREAKOUT（ma_volume），仅放行 PULLBACK（vcp_contraction）
+    assert list(orders_df["symbol"]) == ["sh600002"]
+    assert orders_df.iloc[0]["theme_stage_group"] == "STARTUP_FERMENT"
+    assert orders_df.iloc[0]["role_group"] == "CORE"
+    con.close()
+
 
 

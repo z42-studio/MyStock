@@ -137,3 +137,83 @@ def test_ledger_idempotent_trade_id_and_ex_div_sell_pnl():
     )
     assert s1_dup.get("skipped_duplicate") is True
     con.close()
+
+
+def test_ledger_3d_attribution_passthrough_buy_to_sell():
+    """验证 BUY -> portfolio_positions -> SELL 全链路透传 strategy/primary_theme/theme_stage_group/role_group 及三维归因聚合。"""
+    from core.swing_ledger import compute_ledger_attribution_3d
+
+    con = duckdb.connect(":memory:")
+    init_tables(con)
+
+    # 第 1 笔：盈利 +2R（ma_volume / STARTUP_FERMENT / CORE）
+    record_buy_fill(
+        con,
+        trade_date="2026-06-01",
+        symbol="sh600001",
+        name="龙头A",
+        shares=1000,
+        actual_fill_price=10.0,
+        init_stop_bfq=9.0,
+        primary_theme="商业航天",
+        entry_strategy="ma_volume",
+        theme_stage_group="STARTUP_FERMENT",
+        role_group="CORE",
+    )
+    pos_row = con.execute(
+        "SELECT strategy, primary_theme, theme_stage_group, role_group FROM portfolio_positions WHERE symbol = 'sh600001'"
+    ).fetchone()
+    assert pos_row == ("ma_volume", "商业航天", "STARTUP_FERMENT", "CORE")
+
+    record_sell_fill(
+        con,
+        trade_date="2026-06-05",
+        symbol="sh600001",
+        shares=1000,
+        actual_fill_price=12.0,
+        exit_reason="TRAILING_MA10",
+    )
+    sell_row = con.execute(
+        "SELECT strategy, primary_theme, theme_stage_group, role_group FROM trades_ledger WHERE side = 'SELL' AND symbol = 'sh600001'"
+    ).fetchone()
+    assert sell_row == ("ma_volume", "商业航天", "STARTUP_FERMENT", "CORE")
+
+    # 第 2 笔：亏损 -1R（vcp_contraction / DIVERGENCE / PIONEER）
+    record_buy_fill(
+        con,
+        trade_date="2026-06-02",
+        symbol="sz000002",
+        name="先锋B",
+        shares=1000,
+        actual_fill_price=20.0,
+        init_stop_bfq=19.0,
+        primary_theme="可控核聚变",
+        entry_strategy="vcp_contraction",
+        theme_stage_group="DIVERGENCE",
+        role_group="PIONEER",
+    )
+    record_sell_fill(
+        con,
+        trade_date="2026-06-06",
+        symbol="sz000002",
+        shares=1000,
+        actual_fill_price=19.0,
+        exit_reason="STOP_LOSS",
+    )
+
+    attr_3d = compute_ledger_attribution_3d(con)
+    assert len(attr_3d) == 2
+    assert list(attr_3d["strategy"]) == ["ma_volume", "vcp_contraction"]
+    top = attr_3d.iloc[0]
+    assert top["theme_stage_group"] == "STARTUP_FERMENT"
+    assert top["role_group"] == "CORE"
+    assert int(top["filled_trades"]) == 1
+    assert top["win_rate_pct"] == pytest.approx(100.0)
+    assert top["expectancy_r"] > 1.5
+
+    bot = attr_3d.iloc[1]
+    assert bot["theme_stage_group"] == "DIVERGENCE"
+    assert bot["role_group"] == "PIONEER"
+    assert bot["expectancy_r"] < -0.9
+    con.close()
+

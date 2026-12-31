@@ -204,3 +204,127 @@ def test_walk_forward_summary_and_whitelist_persistence():
     tail_res = simulate_single_trade(short_bars, 0, symbol="sh600001", strategy="pocket_pivot")
     assert tail_res.status == "NO_DATA"
 
+
+def test_walk_forward_regime_gate_and_3d_attribution_zero_accumulation(tmp_path: Path):
+    """验证 use_regime_gate=True 使用独立 eval_mode、过滤 extreme_hot/low 信号，且 strategy_eval_attribution_3d 重跑零累积。"""
+    from datetime import date, timedelta
+
+    con = duckdb.connect(":memory:")
+    init_tables(con)
+    con.execute("""
+        CREATE TABLE raw_kline_daily (symbol VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, amount DOUBLE, volume BIGINT, date DATE);
+        CREATE TABLE raw_basic_daily (date DATE, symbol VARCHAR, close DOUBLE, preclose DOUBLE, change_pct DOUBLE, amplitude DOUBLE, turnover DOUBLE, floatmv DOUBLE, totalmv DOUBLE);
+        CREATE TABLE raw_adjust_factor (symbol VARCHAR, date DATE, hfq_factor DOUBLE);
+        CREATE VIEW v_stock_qfq AS
+        SELECT k.symbol, k.date, k.open, k.high, k.low, k.close, 1.0 AS hfq_factor FROM raw_kline_daily k;
+    """)
+
+    start = date(2025, 11, 1)
+    p = 10.0
+    for i in range(95):
+        dt = start + timedelta(days=i)
+        pre = p
+        p = round(p * 1.006, 4)
+        con.execute("INSERT INTO raw_kline_daily VALUES ('sh600001', ?, ?, ?, ?, 1e8, 100000, ?)", [p * 0.999, p * 1.01, p * 0.99, p, dt])
+        con.execute("INSERT INTO raw_basic_daily VALUES (?, 'sh600001', ?, ?, 0.6, 2.0, 3.0, 5e9, 8e9)", [dt, p, pre])
+        con.execute("INSERT INTO raw_adjust_factor VALUES ('sh600001', ?, 1.0)", [dt])
+
+    # 3 个信号日：
+    # - 2025-12-01: extreme_hot (MA50=95%) -> 应被拦截
+    # - 2025-12-05: low (MA50=8%, nh_nl=-10%) -> 仅放行 weak_market_strategies=('ma_volume',)，拦截 pocket_pivot
+    # - 2026-01-10: neutral (MA50=55%) -> 正常放行
+    con.execute("""
+        INSERT INTO market_breadth_daily (trade_date, eligible_total, eligible_250_total, pct_above_ma50, nh_nl_250_pct, nh_nl_250_delta1d, is_double_break_same, is_double_break_3d)
+        VALUES
+            ('2025-12-01', 4000, 4000, 95.0,  20.0,  1.0, 0, 0),
+            ('2025-12-05', 4000, 4000,  8.0, -10.0, -2.0, 0, 0),
+            ('2026-01-10', 4000, 4000, 55.0,   5.0,  1.0, 0, 0)
+    """)
+    con.execute("""
+        INSERT INTO strategy_signals_daily VALUES
+            ('2025-12-01', 'ma_volume',    'sh600001', '测试股', 12.0, 2.0, 3.0, 1e8, 5e9, 92, 94, 95, 'hot_blocked'),
+            ('2025-12-05', 'pocket_pivot', 'sh600001', '测试股', 12.3, 2.0, 3.0, 1e8, 5e9, 92, 94, 95, 'low_blocked'),
+            ('2025-12-05', 'ma_volume',    'sh600001', '测试股', 12.3, 2.0, 3.0, 1e8, 5e9, 92, 94, 95, 'low_allowed'),
+            ('2026-01-10', 'pocket_pivot', 'sh600001', '测试股', 15.0, 2.0, 3.0, 1e8, 5e9, 93, 95, 96, 'neutral_ok')
+    """)
+
+    # 写临时 dragon_feed 覆盖 2025-12-01 ~ 2026-01-15，以测 dragon_ab & dragon_ab_gated 三维归因
+    feed_dir = tmp_path / "dragon_feed"
+    feed_dir.mkdir(parents=True, exist_ok=True)
+    mem = duckdb.connect(":memory:")
+    try:
+        mem.execute("""
+            CREATE TABLE c (
+                trade_date DATE, theme VARCHAR, stage VARCHAR, stage_cn VARCHAR,
+                action_bucket VARCHAR, wave_num INTEGER, streak_in_wave INTEGER,
+                sub_tag VARCHAR, confidence DOUBLE,
+                space_anchor_code VARCHAR, space_anchor_name VARCHAR,
+                capacity_anchor_code VARCHAR, capacity_anchor_name VARCHAR
+            );
+            INSERT INTO c VALUES
+                ('2025-12-01', '商业航天', 'FERMENT', '发酵', 'OFFENSE', 1, 1, '', 0.9, '600001', '测试股', '', ''),
+                ('2025-12-05', '商业航天', 'REPAIR',  '修复', 'OFFENSE', 1, 2, '', 0.8, '600001', '测试股', '', ''),
+                ('2026-01-10', '商业航天', 'BREAKOUT','启动', 'OFFENSE', 2, 1, '', 0.9, '600001', '测试股', '', '');
+        """)
+        mem.execute(f"COPY c TO '{(feed_dir / 'dragon_theme_cycle.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        mem.execute("""
+            CREATE TABLE m (
+                trade_date DATE, theme VARCHAR, symbol VARCHAR, name VARCHAR,
+                role VARCHAR, theme_stage VARCHAR, action_bucket VARCHAR,
+                action_score DOUBLE, buyability VARCHAR, is_vetoed BOOLEAN, veto_code VARCHAR
+            );
+            INSERT INTO m VALUES
+                ('2025-12-01', '商业航天', '600001', '测试股', 'SPACE_DRAGON', 'FERMENT', 'OFFENSE', 0.9, 'BUYABLE', FALSE, ''),
+                ('2025-12-05', '商业航天', '600001', '测试股', 'SPACE_DRAGON', 'REPAIR',  'OFFENSE', 0.9, 'BUYABLE', FALSE, ''),
+                ('2026-01-10', '商业航天', '600001', '测试股', 'PIONEER',      'BREAKOUT','OFFENSE', 0.8, 'BUYABLE', FALSE, '');
+        """)
+        mem.execute(f"COPY m TO '{(feed_dir / 'dragon_theme_members.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        mem.execute("""
+            CREATE TABLE h (
+                trade_date DATE, symbol VARCHAR, home_theme VARCHAR, home_share DOUBLE,
+                all_themes VARCHAR, latest_reason_date DATE, latest_reason_type VARCHAR
+            );
+            INSERT INTO h VALUES ('2025-12-05', '600001', '商业航天', 1.0, '商业航天(100%)', '2025-12-05', '商业航天');
+        """)
+        mem.execute(f"COPY h TO '{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    finally:
+        mem.close()
+
+    # 1. 裸跑 dragon_ab（不启用开关）
+    sum_raw, trades_raw = run_walk_forward_backtest(
+        con, split_date="2026-01-01", mode="dragon_ab", feed_dir=feed_dir,
+        dedup_holding_overlap=False, save_summary=True, use_regime_gate=False,
+    )
+    assert set(sum_raw["eval_mode"]) == {"dragon_ab"}
+    assert len(trades_raw) == 4
+
+    # 2. 启用牛熊开关 -> 独立落库至 dragon_ab_gated（不覆盖 dragon_ab）
+    sum_gated, trades_gated = run_walk_forward_backtest(
+        con, split_date="2026-01-01", mode="dragon_ab", feed_dir=feed_dir,
+        dedup_holding_overlap=False, save_summary=True, use_regime_gate=True,
+    )
+    assert set(sum_gated["eval_mode"]) == {"dragon_ab_gated"}
+    # extreme_hot(2025-12-01) 与 low+pocket_pivot(2025-12-05) 均被过滤，仅剩 2 笔！
+    assert [(t.signal_date, t.strategy) for t in trades_gated] == [
+        ("2025-12-05", "ma_volume"),
+        ("2026-01-10", "pocket_pivot"),
+    ]
+    assert trades_gated[0].theme_stage == "REPAIR"
+    assert trades_gated[1].theme_stage == "BREAKOUT"
+
+    # 裸跑 dragon_ab 成绩单保持未被覆盖
+    assert con.execute("SELECT COUNT(*) FROM strategy_eval_summary WHERE eval_mode = 'dragon_ab'").fetchone()[0] > 0
+    assert con.execute("SELECT COUNT(*) FROM strategy_eval_summary WHERE eval_mode = 'dragon_ab_gated'").fetchone()[0] > 0
+
+    # 3. 校验 strategy_eval_attribution_3d 多次重跑零累积
+    cnt_before = con.execute("SELECT COUNT(*) FROM strategy_eval_attribution_3d WHERE eval_mode = 'dragon_ab_gated'").fetchone()[0]
+    assert cnt_before > 0
+    run_walk_forward_backtest(
+        con, split_date="2026-01-01", mode="dragon_ab", feed_dir=feed_dir,
+        dedup_holding_overlap=False, save_summary=True, use_regime_gate=True,
+    )
+    cnt_after = con.execute("SELECT COUNT(*) FROM strategy_eval_attribution_3d WHERE eval_mode = 'dragon_ab_gated'").fetchone()[0]
+    assert cnt_after == cnt_before
+    con.close()
+
+

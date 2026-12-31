@@ -26,6 +26,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
     from core.swing_backtest import run_walk_forward_backtest, select_whitelist_strategies
     from core.swing_ledger import (
         compute_ledger_attribution,
+        compute_ledger_attribution_3d,
         record_buy_fill,
         record_sell_fill,
         snapshot_daily_nav,
@@ -92,6 +93,9 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                 st.session_state["sw_last_regime"] = reg
             elif sw_kind == "backtest":
                 t0 = time.perf_counter()
+                use_gate = bool(sw_task.get("use_regime_gate", False))
+                raw_mode = str(sw_task["mode"])
+                eff_mode = f"{raw_mode}_gated" if use_gate else raw_mode
                 prog_bar = st.progress(0.0, text="正在准备 T+1 样本外回测...")
                 summary_df, trades = _run_db_write(
                     db_path,
@@ -99,10 +103,12 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                         wcon,
                         split_date=str(sw_task["split_date"]),
                         start_date=sw_task.get("start_date"),
-                        mode=str(sw_task["mode"]),
+                        mode=raw_mode,
                         cfg=bt_cfg,
                         db_path=db_path,
                         save_summary=True,
+                        use_regime_gate=use_gate,
+                        radar_cfg=radar_cfg,
                         progress_cb=lambda frac, msg: prog_bar.progress(frac, text=msg),
                     ),
                 )
@@ -114,7 +120,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                     else []
                 )
                 st.session_state["sw_last_bt_result"] = {
-                    "mode": str(sw_task["mode"]),
+                    "mode": eff_mode,
                     "split_date": str(sw_task["split_date"]),
                     "start_date": sw_task.get("start_date"),
                     "elapsed": elapsed,
@@ -186,8 +192,17 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
 
         cur = open_cursor(get_con(db_path))
         try:
+            ord_cols = {
+                str(r[0])
+                for r in cur.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'swing_order_sheet_daily'"
+                ).fetchall()
+            }
+            strat_expr = "COALESCE(strategy, '')" if "strategy" in ord_cols else "''"
+            stg_expr = "COALESCE(theme_stage_group, 'UNMAPPED')" if "theme_stage_group" in ord_cols else "'UNMAPPED'"
+            role_expr = "COALESCE(role_group, 'UNMAPPED')" if "role_group" in ord_cols else "'UNMAPPED'"
             orders_df = cur.execute(
-                """
+                f"""
                 SELECT
                     CAST(plan_for_date AS VARCHAR) AS "执行日",
                     order_side                     AS "指令",
@@ -203,7 +218,10 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                     planned_weight_pct             AS "计划仓位%",
                     planned_risk_pct               AS "计划1R%",
                     expected_r                     AS "期望R",
-                    action_reason                  AS "触发依据"
+                    action_reason                  AS "触发依据",
+                    {strat_expr}                   AS "_strategy",
+                    {stg_expr}                     AS "_theme_stage_group",
+                    {role_expr}                    AS "_role_group"
                 FROM swing_order_sheet_daily
                 WHERE as_of_date = CAST($1 AS DATE)
                 ORDER BY
@@ -217,17 +235,80 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
         finally:
             cur.close()
 
+        order_meta_by_sym: dict[str, dict[str, str]] = {}
+        if not orders_df.empty:
+            for _, _or in orders_df[orders_df["指令"] == "BUY"].iterrows():
+                _sym_s = str(_or["代码"] or "").strip()
+                _meta = {
+                    "strategy": str(_or.get("_strategy") or ""),
+                    "primary_theme": str(_or.get("主线题材") or ""),
+                    "theme_stage_group": str(_or.get("_theme_stage_group") or "UNMAPPED"),
+                    "role_group": str(_or.get("_role_group") or "UNMAPPED"),
+                }
+                if _sym_s:
+                    order_meta_by_sym[_sym_s.lower()] = _meta
+                    if len(_sym_s) >= 6:
+                        order_meta_by_sym.setdefault(_sym_s[-6:], _meta)
+
         if orders_df.empty:
             st.info(f"{as_of_in} 暂无已落库的指令单。点击上方「⚡ 生成 / 刷新明日指令单」即可按当日行情与持仓生成。")
         else:
-            ord_tbl = orders_df.reset_index(drop=True)
-            c_ord = render_stock_table(ord_tbl, key="sw_orders_tbl", height=420, searchable=False)
+            ord_disp = orders_df.drop(
+                columns=["_strategy", "_theme_stage_group", "_role_group"], errors="ignore"
+            ).reset_index(drop=True)
+            c_ord = render_stock_table(ord_disp, key="sw_orders_tbl", height=420, searchable=False)
             if c_ord and not sw_clicked:
-                sw_clicked, sw_clicked_list, sw_clicked_dt = c_ord, _extract_stock_list(ord_tbl), as_of_in.strip()
+                sw_clicked, sw_clicked_list, sw_clicked_dt = c_ord, _extract_stock_list(ord_disp), as_of_in.strip()
             st.caption(
                 "次日 09:25 集合竞价对照「开盘下界 ~ 开盘上界」挂单（超出上界不追高、跌破下界不接破位）；"
                 "单票市值 ≤ 25%，同主线/二级行业 ≤ 35%，总持仓 ≤ 5 只。"
             )
+
+            buy_rows = orders_df[orders_df["指令"] == "BUY"].reset_index(drop=True)
+            if not buy_rows.empty:
+                with st.expander("📥 一键按指令单记入买入成交（自动透传三维归因标签）", expanded=False):
+                    q_opts = [
+                        f"{r['代码']} {r['名称'] or ''} "
+                        f"({int(r['建议股数']) if pd.notna(r['建议股数']) else 0}股 @ "
+                        f"{float(r['T日收盘']) if pd.notna(r['T日收盘']) else 0.0:.2f})"
+                        for _, r in buy_rows.iterrows()
+                    ]
+                    q_idx = st.selectbox("选择指令单 BUY 标的", range(len(q_opts)), format_func=lambda i: q_opts[i], key="sw_qbuy_sel")
+                    q_row = buy_rows.iloc[int(q_idx)]
+                    def_px = float(q_row["T日收盘"]) if pd.notna(q_row["T日收盘"]) and float(q_row["T日收盘"]) > 0 else 10.0
+                    def_sh = max(100, int(q_row["建议股数"])) if pd.notna(q_row["建议股数"]) and int(q_row["建议股数"]) >= 100 else 100
+                    def_stop = float(q_row["止损保护价"]) if pd.notna(q_row["止损保护价"]) and float(q_row["止损保护价"]) > 0 else None
+                    qc1, qc2, qc3, qc4 = st.columns([1.2, 1.0, 1.0, 1.2])
+                    q_date = qc1.date_input("实际成交日", value=default_dt, key="sw_qbuy_date")
+                    q_px = qc2.number_input("实际成交价", min_value=0.01, value=def_px, step=0.05, format="%.2f", key="sw_qbuy_px")
+                    q_sh = qc3.number_input("实际股数", min_value=100, value=def_sh, step=100, key="sw_qbuy_sh")
+                    qc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
+                    if qc4.button("✅ 一键记入买入", use_container_width=True, key="sw_qbuy_btn", disabled=sw_running):
+                        try:
+                            _run_db_write(
+                                db_path,
+                                lambda wcon: record_buy_fill(
+                                    wcon,
+                                    trade_date=q_date.isoformat(),
+                                    symbol=str(q_row["代码"]),
+                                    name=str(q_row["名称"] or ""),
+                                    shares=int(q_sh),
+                                    actual_fill_price=float(q_px),
+                                    planned_price=def_px,
+                                    init_stop_bfq=def_stop,
+                                    primary_theme=str(q_row["主线题材"] or ""),
+                                    entry_strategy=str(q_row["_strategy"] or ""),
+                                    theme_stage_group=str(q_row["_theme_stage_group"] or "UNMAPPED"),
+                                    role_group=str(q_row["_role_group"] or "UNMAPPED"),
+                                ),
+                            )
+                            st.success(
+                                f"已记入买入 {q_row['代码']} {int(q_sh)} 股 @ {q_px:.2f}"
+                                f"（阶段=`{q_row['_theme_stage_group']}` / 角色=`{q_row['_role_group']}`）"
+                            )
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"一键记账失败：{e}")
 
     # ── Tab 2：活跃持仓与半自动记账 ──────────────────────────────────────
     with tab_pos:
@@ -284,21 +365,34 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                     if not b_sym.strip():
                         st.warning("请填写股票代码")
                     else:
+                        sym_clean = b_sym.strip()
+                        matched_meta = (
+                            order_meta_by_sym.get(sym_clean.lower())
+                            or (order_meta_by_sym.get(sym_clean[-6:]) if len(sym_clean) >= 6 else None)
+                            or {}
+                        )
+                        eff_theme = b_theme.strip() or matched_meta.get("primary_theme", "")
+                        eff_strat = matched_meta.get("strategy", "")
+                        eff_stg = matched_meta.get("theme_stage_group", "UNMAPPED")
+                        eff_role = matched_meta.get("role_group", "UNMAPPED")
                         try:
                             _run_db_write(
                                 db_path,
                                 lambda wcon: record_buy_fill(
                                     wcon,
                                     trade_date=b_date.isoformat(),
-                                    symbol=b_sym.strip(),
+                                    symbol=sym_clean,
                                     name=b_name.strip(),
                                     shares=int(b_shares),
                                     actual_fill_price=float(b_px),
                                     init_stop_bfq=float(b_stop),
-                                    primary_theme=b_theme.strip(),
+                                    primary_theme=eff_theme,
+                                    entry_strategy=eff_strat,
+                                    theme_stage_group=eff_stg,
+                                    role_group=eff_role,
                                 ),
                             )
-                            st.success(f"已记入买入 {b_sym.strip()} {int(b_shares)} 股 @ {b_px:.2f}")
+                            st.success(f"已记入买入 {sym_clean} {int(b_shares)} 股 @ {b_px:.2f}")
                             st.rerun()
                         except Exception as e:
                             st.error(f"记账失败：{e}")
@@ -482,6 +576,12 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
             key="sw_bt_mode",
             disabled=sw_running,
         )
+        bt_regime_gate = st.checkbox(
+            "启用中线牛熊开关（`classify_radar_regime`，独立落库至 `*_gated`，不覆盖基准成绩单）",
+            value=False,
+            key="sw_bt_regime_gate",
+            disabled=sw_running,
+        )
         bc4.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
         if bc4.button("🧪 运行样本外回测", type="primary", use_container_width=True, key="sw_bt_run_btn", disabled=sw_running):
             if bt_split_in is None:
@@ -494,6 +594,7 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
                     "start_date": bt_start_in.isoformat() if bt_start_in is not None else None,
                     "split_date": bt_split_in.isoformat(),
                     "mode": bt_mode_in,
+                    "use_regime_gate": bool(bt_regime_gate),
                 }
                 st.rerun()
 
@@ -516,6 +617,128 @@ def render_swing_workbench(con_id: int, db_path: str) -> None:
             st.caption("尚未运行离线回测；点击上方「🧪 运行样本外回测」即可一键计算并落库。")
         else:
             st.dataframe(eval_df, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.markdown("##### 🧭 三维场景归因（形态 × 题材阶段 × 角色）")
+        from core.pattern_strategies import STRATEGY_META as _SW_STRAT_META
+
+        d1, d2, d3 = st.columns([1.4, 1.3, 1.3])
+        attr_src = d1.selectbox(
+            "数据源",
+            ["回测 dragon_ab", "回测 dragon_ab_gated", "实盘交割账本"],
+            index=0,
+            key="sw_3d_src",
+        )
+        role_filter = d2.selectbox(
+            "角色筛选",
+            ["全部", "CORE", "PIONEER", "FOLLOW", "UNMAPPED"],
+            index=0,
+            key="sw_3d_role",
+        )
+        min_n = d3.slider("最小样本数 N ≥", min_value=1, max_value=30, value=5, key="sw_3d_min_n")
+
+        cur3d = open_cursor(get_con(db_path))
+        try:
+            if attr_src == "实盘交割账本":
+                raw_3d = compute_ledger_attribution_3d(cur3d)
+            else:
+                target_mode = "dragon_ab_gated" if attr_src == "回测 dragon_ab_gated" else "dragon_ab"
+                raw_3d = cur3d.execute(
+                    """
+                    SELECT
+                        strategy, theme_stage_group, role_group,
+                        filled_trades, win_rate_pct, payoff_ratio, expectancy_r
+                    FROM strategy_eval_attribution_3d
+                    WHERE eval_mode = $1 AND split_tag = 'ALL'
+                    ORDER BY expectancy_r DESC NULLS LAST, filled_trades DESC, strategy ASC
+                    """,
+                    [target_mode],
+                ).df()
+        except Exception:
+            raw_3d = pd.DataFrame()
+        finally:
+            cur3d.close()
+
+        if raw_3d.empty:
+            if attr_src == "实盘交割账本":
+                st.info("实盘交割账本暂无已平仓归因记录（录入买入并卖出平仓后自动生成）。")
+            else:
+                st.info(f"暂无 `{attr_src}` 的三维归因数据；请在上方选择 `dragon_ab` 并运行回测即可自动落库。")
+        else:
+            df_3d = raw_3d.copy()
+            if role_filter != "全部":
+                df_3d = df_3d[df_3d["role_group"] == role_filter].copy()
+
+            # 构造「策略中文名 × 题材阶段」透视表（当角色=全部时按笔数加权合并各角色）
+            stage_order = ["STARTUP_FERMENT", "REPAIR", "DIVERGENCE", "CLIMAX_CATCHUP", "EBB", "UNMAPPED"]
+            stage_cn_map = {
+                "STARTUP_FERMENT": "启动/发酵",
+                "REPAIR": "修复",
+                "DIVERGENCE": "分歧/蓄势",
+                "CLIMAX_CATCHUP": "高潮/补涨",
+                "EBB": "退潮",
+                "UNMAPPED": "无归属",
+            }
+            df_3d["策略名"] = df_3d["strategy"].map(
+                lambda k: _SW_STRAT_META.get(str(k), {}).get("label", str(k) or "未标注")
+            )
+
+            piv_rows: list[dict[str, str]] = []
+            for strat_label, s_grp in df_3d.groupby("策略名", sort=True):
+                row_dict: dict[str, str] = {"策略": str(strat_label)}
+                has_any = False
+                for stg_k in stage_order:
+                    sub = s_grp[s_grp["theme_stage_group"] == stg_k]
+                    tot_n = int(sub["filled_trades"].sum()) if not sub.empty else 0
+                    if tot_n >= int(min_n):
+                        w_r = float((sub["expectancy_r"].fillna(0.0) * sub["filled_trades"]).sum() / tot_n)
+                        w_win = float((sub["win_rate_pct"].fillna(0.0) * sub["filled_trades"]).sum() / tot_n)
+                        row_dict[stage_cn_map[stg_k]] = f"{w_r:+.2f}R ({w_win:.0f}%, N={tot_n})"
+                        has_any = True
+                    else:
+                        row_dict[stage_cn_map[stg_k]] = "—"
+                if has_any:
+                    piv_rows.append(row_dict)
+
+            if piv_rows:
+                st.dataframe(pd.DataFrame(piv_rows), use_container_width=True, hide_index=True)
+            else:
+                st.info(f"当前筛选条件下无满足 N ≥ {int(min_n)} 的三维场景（可调低最小样本数滑块）。")
+
+            # 黄金场景 Top 5 / 避坑场景 Bottom 5
+            scene_df = df_3d[df_3d["filled_trades"] >= int(min_n)].copy()
+            if not scene_df.empty:
+                scene_df["题材阶段"] = scene_df["theme_stage_group"].map(lambda k: stage_cn_map.get(str(k), str(k)))
+                disp_cols = ["策略名", "题材阶段", "role_group", "filled_trades", "win_rate_pct", "expectancy_r"]
+                rename_map = {
+                    "role_group": "角色",
+                    "filled_trades": "笔数",
+                    "win_rate_pct": "胜率%",
+                    "expectancy_r": "期望R",
+                }
+                g_col, b_col = st.columns(2)
+                with g_col:
+                    st.markdown("###### 🏆 黄金场景 Top 5")
+                    top5 = (
+                        scene_df.sort_values(
+                            ["expectancy_r", "filled_trades", "strategy", "theme_stage_group", "role_group"],
+                            ascending=[False, False, True, True, True],
+                        )
+                        .head(5)[disp_cols]
+                        .rename(columns=rename_map)
+                    )
+                    st.dataframe(top5, use_container_width=True, hide_index=True)
+                with b_col:
+                    st.markdown("###### ⚠️ 避坑场景 Bottom 5")
+                    bot5 = (
+                        scene_df.sort_values(
+                            ["expectancy_r", "filled_trades", "strategy", "theme_stage_group", "role_group"],
+                            ascending=[True, False, True, True, True],
+                        )
+                        .head(5)[disp_cols]
+                        .rename(columns=rename_map)
+                    )
+                    st.dataframe(bot5, use_container_width=True, hide_index=True)
 
     if sw_clicked:
         _kline_dialog(

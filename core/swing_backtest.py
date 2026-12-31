@@ -15,13 +15,20 @@ from dataclasses import dataclass
 from datetime import datetime
 import math
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import duckdb
 import numpy as np
 import pandas as pd
 
-from core.dragon_feed import get_pattern_family, register_dragon_views, resolve_feed_dir
+from core.dragon_feed import (
+    get_pattern_family,
+    normalize_role_group,
+    normalize_theme_stage_group,
+    register_dragon_views,
+    resolve_feed_dir,
+)
+from core.market_radar import DEFAULT_RADAR_CFG, classify_radar_regime
 from core.pit_patch import normalize_code6, register_pit_views, resolve_pit_dir
 
 DEFAULT_BACKTEST_CFG: dict[str, float | int] = {
@@ -104,6 +111,7 @@ class TradeResult:
     hold_days: int = 0
     pnl_pct: float | None = None
     r_multiple: float | None = None
+    theme_stage: str = ""
 
 
 @dataclass(slots=True)
@@ -546,6 +554,71 @@ def select_whitelist_strategies(
     return picked
 
 
+def summarize_attribution_3d(
+    trades: list[TradeResult],
+    *,
+    eval_mode: str,
+    split_tag: str,
+    split_date: str,
+) -> pd.DataFrame:
+    """按 (strategy, theme_stage_group, role_group) 三维场景聚合已成交样本的胜率/盈亏比/期望 R。"""
+    cols = [
+        "eval_mode", "split_tag", "strategy", "theme_stage_group", "role_group",
+        "filled_trades", "win_rate_pct", "payoff_ratio", "expectancy_r",
+        "avg_hold_days", "split_date",
+    ]
+    if not trades:
+        return pd.DataFrame(columns=cols)
+
+    recs = []
+    for t in trades:
+        if t.status != "FILLED" or t.r_multiple is None or not math.isfinite(float(t.r_multiple)):
+            continue
+        recs.append(
+            {
+                "strategy": str(t.strategy),
+                "theme_stage_group": normalize_theme_stage_group(t.theme_stage),
+                "role_group": normalize_role_group(t.dragon_role),
+                "r_multiple": float(t.r_multiple),
+                "hold_days": int(t.hold_days),
+            }
+        )
+    if not recs:
+        return pd.DataFrame(columns=cols)
+
+    df = pd.DataFrame(recs)
+    rows: list[dict[str, Any]] = []
+    for (strat, stg_grp, role_grp), grp in df.groupby(
+        ["strategy", "theme_stage_group", "role_group"], sort=True
+    ):
+        rs = grp["r_multiple"].to_numpy(dtype=float)
+        n_fill = len(rs)
+        wins = rs[rs > 0]
+        losses = rs[rs <= 0]
+        win_rate = round(float(len(wins) * 100.0 / n_fill), 1)
+        avg_win = float(np.mean(wins)) if len(wins) else 0.0
+        avg_loss = float(np.mean(np.abs(losses))) if len(losses) else 0.0
+        payoff = round(avg_win / avg_loss, 2) if avg_loss > 1e-9 else (round(avg_win, 2) if avg_win > 0 else 0.0)
+        exp_r = round(float(np.mean(rs)), 3)
+        avg_hold = round(float(grp["hold_days"].mean()), 1)
+        rows.append(
+            {
+                "eval_mode": eval_mode,
+                "split_tag": split_tag,
+                "strategy": str(strat),
+                "theme_stage_group": str(stg_grp),
+                "role_group": str(role_grp),
+                "filled_trades": int(n_fill),
+                "win_rate_pct": win_rate,
+                "payoff_ratio": payoff,
+                "expectancy_r": exp_r,
+                "avg_hold_days": avg_hold,
+                "split_date": split_date,
+            }
+        )
+    return pd.DataFrame(rows, columns=cols)
+
+
 def run_walk_forward_backtest(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -561,6 +634,9 @@ def run_walk_forward_backtest(
     dedup_holding_overlap: bool = True,
     save_summary: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
+    use_regime_gate: bool = False,
+    weak_market_strategies: Sequence[str] = ("ma_volume",),
+    radar_cfg: dict | None = None,
 ) -> tuple[pd.DataFrame, list[TradeResult]]:
     """从 DuckDB 加载信号与日线，执行双模式（price_only / dragon_ab）Walk-Forward 真实摩擦回测。"""
     def _report(frac: float, msg: str) -> None:
@@ -569,6 +645,9 @@ def run_walk_forward_backtest(
                 progress_cb(max(0.0, min(1.0, float(frac))), msg)
             except Exception:
                 pass
+
+    effective_mode = f"{mode}_gated" if use_regime_gate else mode
+    weak_set = {str(s).strip() for s in (weak_market_strategies or ()) if str(s).strip()}
 
     _report(0.03, "正在初始化视图并加载历史策略信号...")
     register_dragon_views(con, resolve_feed_dir(db_path=db_path, feed_dir=feed_dir))
@@ -610,6 +689,7 @@ def run_walk_forward_backtest(
             symbol,
             strategy,
             primary_theme,
+            COALESCE(theme_stage, '')           AS theme_stage,
             COALESCE(action_bucket, 'UNMAPPED') AS action_bucket,
             COALESCE(dragon_role, '')           AS dragon_role,
             COALESCE(dragon_buyability, '')     AS dragon_buyability
@@ -622,6 +702,38 @@ def run_walk_forward_backtest(
     if sig_df.empty:
         _report(1.0, "无满足条件的信号")
         return pd.DataFrame(), []
+
+    # 可选：中线牛熊开关（classify_radar_regime）按 trade_date 过滤信号
+    if use_regime_gate:
+        rcfg = {**DEFAULT_RADAR_CFG, **(radar_cfg or {})}
+        radar_level_by_date: dict[str, str] = {}
+        try:
+            mb_df = con.execute("SELECT * FROM market_breadth_daily ORDER BY trade_date").df()
+            if not mb_df.empty:
+                for _, mb_row in mb_df.iterrows():
+                    d_key = str(mb_row["trade_date"])[:10]
+                    _, r_lvl, _ = classify_radar_regime(mb_row, rcfg)
+                    radar_level_by_date[d_key] = str(r_lvl)
+        except Exception:
+            radar_level_by_date = {}
+
+        if radar_level_by_date:
+            keep_mask: list[bool] = []
+            for r in sig_df.itertuples(index=False):
+                td_k = str(r.trade_date)[:10]
+                lvl = radar_level_by_date.get(td_k, "neutral")
+                if lvl == "extreme_hot":
+                    keep_mask.append(False)
+                elif lvl == "overheat":
+                    keep_mask.append(get_pattern_family(str(r.strategy)) == "PULLBACK")
+                elif lvl in ("low", "extreme_low"):
+                    keep_mask.append(str(r.strategy) in weak_set)
+                else:
+                    keep_mask.append(True)
+            sig_df = sig_df.loc[keep_mask].reset_index(drop=True)
+            if sig_df.empty:
+                _report(1.0, "启用中线牛熊开关后无放行信号")
+                return pd.DataFrame(), []
 
     uniq_syms = sorted(sig_df["symbol"].unique().tolist())
     n_syms = len(uniq_syms)
@@ -795,6 +907,7 @@ def run_walk_forward_backtest(
                 st_dates_for_symbol=st_dates or None,
                 cfg=merged_cfg,
             )
+            tr.theme_stage = str(r.theme_stage or "")
             if dedup_holding_overlap and tr.status == "FILLED" and tr.exit_date:
                 busy_until[st_key] = tr.exit_date
             all_trades.append(tr)
@@ -809,16 +922,16 @@ def run_walk_forward_backtest(
     oos_trades = [t for t in all_trades if t.signal_date >= split_s]
 
     frames = [
-        summarize_trade_results(is_trades, eval_mode=mode, split_tag="IS", split_date=split_date),
-        summarize_trade_results(oos_trades, eval_mode=mode, split_tag="OOS", split_date=split_date),
-        summarize_trade_results(all_trades, eval_mode=mode, split_tag="ALL", split_date=split_date),
+        summarize_trade_results(is_trades, eval_mode=effective_mode, split_tag="IS", split_date=split_date),
+        summarize_trade_results(oos_trades, eval_mode=effective_mode, split_tag="OOS", split_date=split_date),
+        summarize_trade_results(all_trades, eval_mode=effective_mode, split_tag="ALL", split_date=split_date),
     ]
     non_empty = [f for f in frames if not f.empty]
     summary_df = pd.concat(non_empty, ignore_index=True) if non_empty else pd.DataFrame()
 
     if save_summary and not summary_df.empty:
         _report(0.97, "正在写入 strategy_eval_summary 成绩单...")
-        con.execute("DELETE FROM strategy_eval_summary WHERE eval_mode = $1", [mode])
+        con.execute("DELETE FROM strategy_eval_summary WHERE eval_mode = $1", [effective_mode])
         out = summary_df.copy()
         out["updated_at"] = datetime.now()
         con.register("_eval_sum_df", out)
@@ -842,6 +955,55 @@ def run_walk_forward_backtest(
                 con.unregister("_eval_sum_df")
             except Exception:
                 pass
+
+        # dragon_ab / dragon_ab_gated 额外落库三维场景归因表（先删后插，保证多次重跑零累积）
+        if mode == "dragon_ab":
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS strategy_eval_attribution_3d (
+                    eval_mode           VARCHAR NOT NULL,
+                    split_tag           VARCHAR NOT NULL,
+                    strategy            VARCHAR NOT NULL,
+                    theme_stage_group   VARCHAR NOT NULL,
+                    role_group          VARCHAR NOT NULL,
+                    filled_trades       INTEGER,
+                    win_rate_pct        DOUBLE,
+                    payoff_ratio        DOUBLE,
+                    expectancy_r        DOUBLE,
+                    avg_hold_days       DOUBLE,
+                    split_date          DATE,
+                    updated_at          TIMESTAMP,
+                    PRIMARY KEY (eval_mode, split_tag, strategy, theme_stage_group, role_group)
+                )
+            """)
+            attr_frames = [
+                summarize_attribution_3d(is_trades, eval_mode=effective_mode, split_tag="IS", split_date=split_date),
+                summarize_attribution_3d(oos_trades, eval_mode=effective_mode, split_tag="OOS", split_date=split_date),
+                summarize_attribution_3d(all_trades, eval_mode=effective_mode, split_tag="ALL", split_date=split_date),
+            ]
+            attr_non_empty = [f for f in attr_frames if not f.empty]
+            con.execute("DELETE FROM strategy_eval_attribution_3d WHERE eval_mode = $1", [effective_mode])
+            if attr_non_empty:
+                attr_df = pd.concat(attr_non_empty, ignore_index=True)
+                attr_df["updated_at"] = datetime.now()
+                con.register("_eval_attr3d_df", attr_df)
+                try:
+                    con.execute("""
+                        INSERT INTO strategy_eval_attribution_3d (
+                            eval_mode, split_tag, strategy, theme_stage_group, role_group,
+                            filled_trades, win_rate_pct, payoff_ratio, expectancy_r,
+                            avg_hold_days, split_date, updated_at
+                        )
+                        SELECT
+                            eval_mode, split_tag, strategy, theme_stage_group, role_group,
+                            filled_trades, win_rate_pct, payoff_ratio, expectancy_r,
+                            avg_hold_days, CAST(split_date AS DATE), updated_at
+                        FROM _eval_attr3d_df
+                    """)
+                finally:
+                    try:
+                        con.unregister("_eval_attr3d_df")
+                    except Exception:
+                        pass
 
     _report(1.0, f"样本外回测完成（共评估 {len(all_trades):,} 笔信号）")
     return summary_df, all_trades

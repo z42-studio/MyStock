@@ -55,6 +55,8 @@ def record_buy_fill(
     min_commission: float = 5.0,
     entry_hfq_factor: float | None = None,
     trade_id: str | None = None,
+    theme_stage_group: str = "UNMAPPED",
+    role_group: str = "UNMAPPED",
 ) -> dict[str, Any]:
     """记录买入成交并更新 portfolio_positions（支持新开仓与加仓摊薄成本，支持按 trade_id 幂等去重）。"""
     d_str = str(trade_date)[:10]
@@ -75,6 +77,10 @@ def record_buy_fill(
     risk_1r = round(qty * stop_dist, 2)
     hfq_fac = float(entry_hfq_factor) if (entry_hfq_factor is not None and entry_hfq_factor > 0) else _lookup_hfq_factor(con, symbol, d_str)
 
+    strat_s = str(entry_strategy or "").strip()
+    stg_grp = str(theme_stage_group or "UNMAPPED").strip() or "UNMAPPED"
+    r_grp = str(role_group or "UNMAPPED").strip() or "UNMAPPED"
+
     trade_id = trade_id or f"B-{d_str.replace('-', '')}-{symbol}-{uuid.uuid4().hex[:6]}"
     now_ts = datetime.now()
 
@@ -84,10 +90,20 @@ def record_buy_fill(
             trade_id, trade_date, symbol, name, side,
             planned_price, actual_fill_price, shares, commission_tax,
             slippage_bps, realized_pnl_yuan, realized_r, exit_reason,
-            primary_theme, entry_strategy, created_at
-        ) VALUES ($1, CAST($2 AS DATE), $3, $4, 'BUY', $5, $6, $7, $8, $9, NULL, NULL, '', $10, $11, $12)
+            primary_theme, entry_strategy, strategy,
+            theme_stage_group, role_group, created_at
+        ) VALUES (
+            $1, CAST($2 AS DATE), $3, $4, 'BUY',
+            $5, $6, $7, $8,
+            $9, NULL, NULL, '',
+            $10, $11, $11,
+            $12, $13, $14
+        )
         """,
-        [trade_id, d_str, symbol, name, plan_px, fill_px, qty, comm, slip_bps, primary_theme, entry_strategy, now_ts],
+        [
+            trade_id, d_str, symbol, name, plan_px, fill_px, qty, comm,
+            slip_bps, primary_theme, strat_s, stg_grp, r_grp, now_ts,
+        ],
     )
 
     existing = con.execute(
@@ -104,16 +120,16 @@ def record_buy_fill(
                 entry_date, entry_price_bfq, entry_hfq_factor, shares,
                 init_stop_bfq, current_stop_bfq, risk_1r_yuan,
                 highest_close_bfq, holding_days, is_leader_mode,
-                entry_strategy, updated_date
+                entry_strategy, strategy, theme_stage_group, role_group, updated_date
             ) VALUES (
                 $1, $2, $3, $4,
                 CAST($5 AS DATE), $6, $7, $8,
                 $9, $9, $10,
                 $6, 0, FALSE,
-                $11, CAST($5 AS DATE)
+                $11, $11, $12, $13, CAST($5 AS DATE)
             )
             """,
-            [symbol, name, primary_theme, industry_name, d_str, fill_px, hfq_fac, qty, stop_px, risk_1r, entry_strategy],
+            [symbol, name, primary_theme, industry_name, d_str, fill_px, hfq_fac, qty, stop_px, risk_1r, strat_s, stg_grp, r_grp],
         )
     else:
         old_px, old_sh, old_init, old_cur, old_r, old_hi = existing
@@ -126,10 +142,14 @@ def record_buy_fill(
             """
             UPDATE portfolio_positions
             SET entry_price_bfq = $2, shares = $3, current_stop_bfq = $4,
-                risk_1r_yuan = $5, highest_close_bfq = $6, updated_date = CAST($7 AS DATE)
+                risk_1r_yuan = $5, highest_close_bfq = $6, updated_date = CAST($7 AS DATE),
+                entry_strategy = CASE WHEN COALESCE(entry_strategy, '') = '' THEN $8 ELSE entry_strategy END,
+                strategy = CASE WHEN COALESCE(strategy, '') = '' THEN $8 ELSE strategy END,
+                theme_stage_group = CASE WHEN COALESCE(theme_stage_group, 'UNMAPPED') = 'UNMAPPED' THEN $9 ELSE theme_stage_group END,
+                role_group = CASE WHEN COALESCE(role_group, 'UNMAPPED') = 'UNMAPPED' THEN $10 ELSE role_group END
             WHERE symbol = $1
             """,
-            [symbol, avg_px, new_sh, new_cur, new_r, new_hi, d_str],
+            [symbol, avg_px, new_sh, new_cur, new_r, new_hi, d_str, strat_s, stg_grp, r_grp],
         )
 
     return {
@@ -141,6 +161,8 @@ def record_buy_fill(
         "commission_tax": comm,
         "slippage_bps": slip_bps,
         "risk_1r_yuan": risk_1r,
+        "theme_stage_group": stg_grp,
+        "role_group": r_grp,
     }
 
 
@@ -171,14 +193,22 @@ def record_sell_fill(
             return {"trade_id": trade_id, "side": "SELL", "symbol": symbol, "shares": qty, "skipped_duplicate": True}
 
     pos = con.execute(
-        "SELECT name, primary_theme, entry_price_bfq, shares, risk_1r_yuan, entry_strategy, COALESCE(entry_hfq_factor, 1.0) "
-        "FROM portfolio_positions WHERE symbol = $1",
+        """
+        SELECT
+            name, primary_theme, entry_price_bfq, shares, risk_1r_yuan,
+            COALESCE(NULLIF(strategy, ''), entry_strategy, '') AS eff_strategy,
+            COALESCE(entry_hfq_factor, 1.0)                    AS entry_hfq_factor,
+            COALESCE(theme_stage_group, 'UNMAPPED')            AS theme_stage_group,
+            COALESCE(role_group, 'UNMAPPED')                   AS role_group
+        FROM portfolio_positions
+        WHERE symbol = $1
+        """,
         [symbol],
     ).fetchone()
     if pos is None:
         raise ValueError(f"portfolio_positions 中未找到活跃持仓: {symbol}")
 
-    nm, th, entry_px, held_sh, risk_1r, strat, entry_fac = pos
+    nm, th, entry_px, held_sh, risk_1r, strat, entry_fac, stg_grp, r_grp = pos
     held_sh = int(held_sh)
     sell_qty = min(qty, held_sh)
     plan_px = float(planned_price) if planned_price is not None and planned_price > 0 else fill_px
@@ -203,18 +233,29 @@ def record_sell_fill(
 
     trade_id = trade_id or f"S-{d_str.replace('-', '')}-{symbol}-{uuid.uuid4().hex[:6]}"
     now_ts = datetime.now()
+    strat_s = str(strat or "")
+    stg_s = str(stg_grp or "UNMAPPED")
+    role_s = str(r_grp or "UNMAPPED")
     con.execute(
         """
         INSERT INTO trades_ledger (
             trade_id, trade_date, symbol, name, side,
             planned_price, actual_fill_price, shares, commission_tax,
             slippage_bps, realized_pnl_yuan, realized_r, exit_reason,
-            primary_theme, entry_strategy, created_at
-        ) VALUES ($1, CAST($2 AS DATE), $3, $4, 'SELL', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            primary_theme, entry_strategy, strategy,
+            theme_stage_group, role_group, created_at
+        ) VALUES (
+            $1, CAST($2 AS DATE), $3, $4, 'SELL',
+            $5, $6, $7, $8,
+            $9, $10, $11, $12,
+            $13, $14, $14,
+            $15, $16, $17
+        )
         """,
         [
             trade_id, d_str, symbol, str(nm or ""), plan_px, fill_px, sell_qty, comm_tax,
-            slip_bps, realized_pnl, realized_r, exit_reason, str(th or ""), str(strat or ""), now_ts,
+            slip_bps, realized_pnl, realized_r, exit_reason, str(th or ""), strat_s,
+            stg_s, role_s, now_ts,
         ],
     )
 
@@ -384,3 +425,94 @@ def compute_ledger_attribution(
         "current_drawdown_pct": round(cur_dd * 100.0, 2),
         "drawdown_halved": dd_halved,
     }
+
+
+def compute_ledger_attribution_3d(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """从实盘已平仓交割账本（side='SELL'）按 (strategy, theme_stage_group, role_group) 聚合三维归因表。"""
+    cols = [
+        "strategy",
+        "theme_stage_group",
+        "role_group",
+        "filled_trades",
+        "win_rate_pct",
+        "payoff_ratio",
+        "expectancy_r",
+        "total_pnl_yuan",
+    ]
+    try:
+        t_cols = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'trades_ledger'"
+            ).fetchall()
+        }
+        strat_expr = (
+            "COALESCE(NULLIF(strategy, ''), entry_strategy, '')"
+            if "strategy" in t_cols
+            else "COALESCE(entry_strategy, '')"
+        )
+        stg_expr = (
+            "COALESCE(theme_stage_group, 'UNMAPPED')"
+            if "theme_stage_group" in t_cols
+            else "'UNMAPPED'"
+        )
+        role_expr = (
+            "COALESCE(role_group, 'UNMAPPED')"
+            if "role_group" in t_cols
+            else "'UNMAPPED'"
+        )
+        sells = con.execute(
+            f"""
+            SELECT
+                {strat_expr} AS strategy,
+                {stg_expr}   AS theme_stage_group,
+                {role_expr}  AS role_group,
+                realized_r,
+                realized_pnl_yuan
+            FROM trades_ledger
+            WHERE side = 'SELL'
+              AND realized_r IS NOT NULL
+            """
+        ).df()
+    except Exception:
+        return pd.DataFrame(columns=cols)
+
+    if sells.empty:
+        return pd.DataFrame(columns=cols)
+
+    rows: list[dict[str, Any]] = []
+    for (strat, stg_grp, role_grp), grp in sells.groupby(
+        ["strategy", "theme_stage_group", "role_group"], sort=True
+    ):
+        rs = grp["realized_r"].dropna().to_numpy(dtype=float)
+        if len(rs) == 0:
+            continue
+        n_fill = len(rs)
+        wins = rs[rs > 0]
+        losses = rs[rs <= 0]
+        win_rate = round(float(len(wins) * 100.0 / n_fill), 1)
+        avg_win = float(wins.mean()) if len(wins) else 0.0
+        avg_loss = float(abs(losses).mean()) if len(losses) else 0.0
+        payoff = round(avg_win / avg_loss, 2) if avg_loss > 1e-9 else (round(avg_win, 2) if avg_win > 0 else 0.0)
+        exp_r = round(float(rs.mean()), 3)
+        tot_pnl = round(float(grp["realized_pnl_yuan"].dropna().sum()), 2)
+        rows.append(
+            {
+                "strategy": str(strat),
+                "theme_stage_group": str(stg_grp),
+                "role_group": str(role_grp),
+                "filled_trades": int(n_fill),
+                "win_rate_pct": win_rate,
+                "payoff_ratio": payoff,
+                "expectancy_r": exp_r,
+                "total_pnl_yuan": tot_pnl,
+            }
+        )
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(rows, columns=cols)
+    return out.sort_values(
+        ["expectancy_r", "filled_trades", "strategy", "theme_stage_group", "role_group"],
+        ascending=[False, False, True, True, True],
+    ).reset_index(drop=True)
+

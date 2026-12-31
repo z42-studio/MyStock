@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS portfolio_positions (
     holding_days        INTEGER DEFAULT 0,
     is_leader_mode      BOOLEAN DEFAULT FALSE,-- 15日涨超20%激活领头羊MA20宽幅持仓
     entry_strategy      VARCHAR,
+    strategy            VARCHAR DEFAULT '',
+    theme_stage_group   VARCHAR DEFAULT 'UNMAPPED',
+    role_group          VARCHAR DEFAULT 'UNMAPPED',
     updated_date        DATE,
     extra_json          VARCHAR DEFAULT '{}'  -- 向前兼容扩展字段（JSON）
 );
@@ -105,8 +108,11 @@ CREATE TABLE IF NOT EXISTS trades_ledger (
     realized_pnl_yuan   DOUBLE,               -- 仅 SELL 填写净盈亏（元）
     realized_r          DOUBLE,               -- 仅 SELL 填写实现 R 倍数
     exit_reason         VARCHAR,
-    primary_theme       VARCHAR,
+    primary_theme       VARCHAR DEFAULT '',
     entry_strategy      VARCHAR,
+    strategy            VARCHAR DEFAULT '',
+    theme_stage_group   VARCHAR DEFAULT 'UNMAPPED',
+    role_group          VARCHAR DEFAULT 'UNMAPPED',
     created_at          TIMESTAMP,
     extra_json          VARCHAR DEFAULT '{}'  -- 向前兼容扩展字段（JSON）
 );

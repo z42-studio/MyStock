@@ -246,7 +246,27 @@ CREATE TABLE IF NOT EXISTS swing_order_sheet_daily (
     planned_weight_pct  DOUBLE,               -- 占总权益比例 %
     planned_risk_pct    DOUBLE,               -- 单笔净值风险比例 %
     expected_r          DOUBLE,               -- 历史同类条件样本外期望 R
+    strategy            VARCHAR DEFAULT '',
+    theme_stage_group   VARCHAR DEFAULT 'UNMAPPED',
+    role_group          VARCHAR DEFAULT 'UNMAPPED',
     PRIMARY KEY (as_of_date, order_side, symbol)
+);
+
+-- 三维场景回测归因表（形态 × 题材阶段 × 角色，可随时重算）
+CREATE TABLE IF NOT EXISTS strategy_eval_attribution_3d (
+    eval_mode           VARCHAR NOT NULL,
+    split_tag           VARCHAR NOT NULL,
+    strategy            VARCHAR NOT NULL,
+    theme_stage_group   VARCHAR NOT NULL,
+    role_group          VARCHAR NOT NULL,
+    filled_trades       INTEGER,
+    win_rate_pct        DOUBLE,
+    payoff_ratio        DOUBLE,
+    expectancy_r        DOUBLE,
+    avg_hold_days       DOUBLE,
+    split_date          DATE,
+    updated_at          TIMESTAMP,
+    PRIMARY KEY (eval_mode, split_tag, strategy, theme_stage_group, role_group)
 );
 
 -- 注：portfolio_positions / trades_ledger / account_nav_daily 属于实盘客观沉淀事实，
