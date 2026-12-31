@@ -266,16 +266,27 @@ def test_bse_and_st_isolation():
     refresh_stock_pool(c)
 
     d_last = dates[-1].isoformat()
+    # Phase M1: rps_stock_daily defaults to exclude_bse=True (HS-only RPS parity with breadth & TDX)
     calc_stock_rps(c, d_last)
-    rps_syms = {
+    rps_syms_hs = {
         r[0] for r in c.execute(
             "SELECT symbol FROM rps_stock_daily WHERE trade_date = ?", [d_last]
         ).fetchall()
     }
-    # rps_stock_daily keeps BSE stocks for fair cross-market RPS ranking
-    assert "bj920001" in rps_syms
-    assert "bj830001" in rps_syms
-    assert "sh600001" in rps_syms
+    assert "sh600001" in rps_syms_hs
+    assert "bj920001" not in rps_syms_hs
+    assert "bj830001" not in rps_syms_hs
+
+    # Opt-in exclude_bse=False still supports cross-market RPS including BSE
+    calc_stock_rps(c, d_last, exclude_bse=False)
+    rps_syms_all = {
+        r[0] for r in c.execute(
+            "SELECT symbol FROM rps_stock_daily WHERE trade_date = ?", [d_last]
+        ).fetchall()
+    }
+    assert "bj920001" in rps_syms_all
+    assert "bj830001" in rps_syms_all
+    assert "sh600001" in rps_syms_all
 
     # market_breadth_daily strictly excludes BSE and ST -> eligible_total == 1 (only sh600001)
     calc_market_breadth(c, d_last)

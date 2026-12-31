@@ -23,6 +23,7 @@ _MIGRATIONS = (
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps5 DOUBLE",
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps10 DOUBLE",
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps20 DOUBLE",
+    "ALTER TABLE portfolio_positions ADD COLUMN IF NOT EXISTS entry_hfq_factor DOUBLE DEFAULT 1.0",
 )
 
 

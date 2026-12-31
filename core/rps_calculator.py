@@ -251,6 +251,7 @@ WITH returns AS (
             ROWS BETWEEN 249 PRECEDING AND CURRENT ROW)                      AS hhv250_qfq
     FROM v_stock_qfq q
     JOIN stock_pool sp ON sp.symbol = q.symbol
+    {bse_filter}
     WINDOW w AS (PARTITION BY q.symbol ORDER BY q.date)
 ),
 ranked AS (
@@ -352,12 +353,16 @@ LEFT JOIN amt_iqr     a ON a.symbol = r.symbol AND a.date = r.date
 _DEFAULT_MAX_MEMBER = 100
 _DEFAULT_VOL_SURGE_WINDOW = 20
 _DEFAULT_VOL_SURGE_K = 1.5
+_HS_ONLY_WHERE = (
+    "WHERE (RIGHT(sp.symbol, 6) LIKE '6%' OR RIGHT(sp.symbol, 6) LIKE '0%' OR RIGHT(sp.symbol, 6) LIKE '3%')"
+)
 
 
 def _build_stock_rps_sql(
     *,
     single_date: bool,
     vol_surge_window: int = _DEFAULT_VOL_SURGE_WINDOW,
+    exclude_bse: bool = True,
 ) -> str:
     win = int(vol_surge_window)
     if win < 2:
@@ -376,6 +381,7 @@ def _build_stock_rps_sql(
         amt_upper_bound = "k.date <= $end_date"
         amt_date_filter = "k.date BETWEEN $start_date AND $end_date"
     return _STOCK_RPS_CTE.format(
+        bse_filter=_HS_ONLY_WHERE if exclude_bse else "",
         date_filter=date_filter,
         amt_upper_bound=amt_upper_bound,
         amt_date_filter=amt_date_filter,
@@ -421,9 +427,14 @@ def calc_stock_rps(
     target_date: str,
     vol_surge_window: int = _DEFAULT_VOL_SURGE_WINDOW,
     vol_surge_k: float = _DEFAULT_VOL_SURGE_K,
+    exclude_bse: bool = True,
 ) -> int:
     con.execute("DELETE FROM rps_stock_daily WHERE trade_date = $1", [target_date])
-    sql = _build_stock_rps_sql(single_date=True, vol_surge_window=vol_surge_window)
+    sql = _build_stock_rps_sql(
+        single_date=True,
+        vol_surge_window=vol_surge_window,
+        exclude_bse=exclude_bse,
+    )
     con.execute(sql, {"target_date": target_date, "vol_surge_k": float(vol_surge_k)})
     row = con.execute(
         "SELECT COUNT(*) FROM rps_stock_daily WHERE trade_date = $1", [target_date]
@@ -437,9 +448,14 @@ def calc_stock_rps_history(
     end_date: str,
     vol_surge_window: int = _DEFAULT_VOL_SURGE_WINDOW,
     vol_surge_k: float = _DEFAULT_VOL_SURGE_K,
+    exclude_bse: bool = True,
 ) -> int:
     con.execute("DELETE FROM rps_stock_daily WHERE trade_date BETWEEN $1 AND $2", [start_date, end_date])
-    sql = _build_stock_rps_sql(single_date=False, vol_surge_window=vol_surge_window)
+    sql = _build_stock_rps_sql(
+        single_date=False,
+        vol_surge_window=vol_surge_window,
+        exclude_bse=exclude_bse,
+    )
     con.execute(sql, {
         "start_date": start_date,
         "end_date": end_date,

@@ -38,6 +38,13 @@ from core.rps_calculator import (
 from core.sanxianhong import calc_sanxianhong, calc_sanxianhong_history
 from core.active_pool import calc_active, calc_active_history
 from core.pattern_strategies import calc_pattern_strategies, calc_pattern_strategies_history
+from core.dragon_feed import (
+    calc_theme_rps,
+    calc_theme_rps_history,
+    register_dragon_views,
+    resolve_feed_dir,
+    sync_dragon_feed,
+)
 
 _DEFAULT_CFG = Path(__file__).parent.parent / "config" / "thresholds.yaml"
 
@@ -57,6 +64,8 @@ def _load_cfg(path: Path) -> dict:
 @click.option("--cfg", "cfg_path", default=str(_DEFAULT_CFG), help="Path to thresholds.yaml")
 @click.option("--skip-sanxianhong", is_flag=True, help="Skip 三线红 step")
 @click.option("--skip-patterns", is_flag=True, help="Skip 形态选股 step")
+@click.option("--sync-dragon-feed", "sync_dragon_feed_flag", is_flag=True, help="Sync dragon-engine Parquet feed before computing theme RPS")
+@click.option("--gen-order-sheet", "gen_order_sheet_flag", is_flag=True, help="Generate next-day swing_order_sheet_daily on single-date runs")
 @click.option("--refresh-blocks", is_flag=True, help="Refresh stock_pool then exit")
 @click.option("--drop-tables", is_flag=True, help="Drop computed tables before --init-history (forces clean rebuild)")
 @click.option("--only-active", is_flag=True, help="Recompute only active_pool over history, then exit")
@@ -71,6 +80,8 @@ def main(
     cfg_path: str,
     skip_sanxianhong: bool,
     skip_patterns: bool,
+    sync_dragon_feed_flag: bool,
+    gen_order_sheet_flag: bool,
     refresh_blocks: bool,
     drop_tables: bool,
     only_active: bool,
@@ -87,8 +98,18 @@ def main(
     vol_surge_cfg = cfg.get("volume_surge", {})
     vol_surge_window = int(vol_surge_cfg.get("window", 20))
     vol_surge_k = float(vol_surge_cfg.get("iqr_multiplier", 1.5))
+    exclude_bse = bool(cfg.get("rps", {}).get("exclude_bse", True))
+    dragon_cfg = cfg.get("dragon_feed", {})
     patterns_cfg = cfg.get("patterns", {})
     radar_cfg = cfg.get("market_radar", {})
+
+    if sync_dragon_feed_flag and dragon_cfg.get("enabled", True):
+        sync_res = sync_dragon_feed(
+            db,
+            repo=dragon_cfg.get("repo"),
+            tag=dragon_cfg.get("release_tag"),
+        )
+        click.echo(f"[dragon_feed] sync={sync_res.get('status')} dir={sync_res.get('feed_dir')}")
 
     con = get_connection(db)
 
@@ -97,6 +118,7 @@ def main(
             "block_daily_pct",
             "rps_stock_daily",
             "rps_block_daily",
+            "rps_theme_daily",
             "block_breadth_daily",
             "market_trin_daily",
             "market_breadth_daily",
@@ -109,6 +131,8 @@ def main(
             click.echo(f"[drop] {tbl}")
 
     init_tables(con)
+    feed_dir = resolve_feed_dir(db)
+    register_dragon_views(con, feed_dir)
 
     if refresh_blocks:
         click.echo(f"[stock_pool] {refresh_stock_pool(con)} symbols")
@@ -205,16 +229,24 @@ def main(
         n = calc_block_daily_pct_history(con, start_date, end_date)
         click.echo(f"  {n} rows")
 
-        click.echo(f"[stock RPS] history {start_date} → {end_date}")
+        click.echo(f"[stock RPS] history {start_date} → {end_date} (exclude_bse={exclude_bse})")
         n = calc_stock_rps_history(
             con, start_date, end_date,
             vol_surge_window=vol_surge_window, vol_surge_k=vol_surge_k,
+            exclude_bse=exclude_bse,
         )
         click.echo(f"  {n} rows into rps_stock_daily")
 
         click.echo(f"[block RPS] history {start_date} → {end_date} (max_member={max_member})")
         n = calc_block_rps_history(con, start_date, end_date, max_member_count=max_member)
         click.echo(f"  {n} rows into rps_block_daily")
+
+        try:
+            n_th = calc_theme_rps_history(con, start_date, end_date, feed_dir=feed_dir)
+            if n_th > 0:
+                click.echo(f"[theme RPS] {n_th} rows into rps_theme_daily")
+        except Exception as e:
+            click.echo(f"  [theme RPS] 跳过（失败）：{e}", err=True)
 
         click.echo(f"[block breadth] history {start_date} → {end_date}")
         n = calc_block_breadth_history(con, start_date, end_date)
@@ -272,16 +304,24 @@ def main(
         n = calc_block_daily_pct(con, target_date)
         click.echo(f"  {n} blocks")
 
-        click.echo(f"[stock RPS] {target_date}")
+        click.echo(f"[stock RPS] {target_date} (exclude_bse={exclude_bse})")
         n = calc_stock_rps(
             con, target_date,
             vol_surge_window=vol_surge_window, vol_surge_k=vol_surge_k,
+            exclude_bse=exclude_bse,
         )
         click.echo(f"  {n} rows")
 
         click.echo(f"[block RPS] {target_date} (max_member={max_member})")
         n = calc_block_rps(con, target_date, max_member_count=max_member)
         click.echo(f"  {n} rows")
+
+        try:
+            n_th = calc_theme_rps(con, target_date, feed_dir=feed_dir)
+            if n_th > 0:
+                click.echo(f"[theme RPS] {n_th} rows into rps_theme_daily")
+        except Exception as e:
+            click.echo(f"  [theme RPS] 跳过（失败）：{e}", err=True)
 
         click.echo(f"[block breadth] {target_date}")
         n = calc_block_breadth(con, target_date)
@@ -316,6 +356,26 @@ def main(
             import traceback
             click.echo(f"  [活跃度] 跳过（失败）：{e}", err=True)
             traceback.print_exc()
+
+        if gen_order_sheet_flag:
+            try:
+                from core.swing_portfolio import generate_daily_order_sheet
+                orders_df, reg = generate_daily_order_sheet(
+                    con,
+                    target_date,
+                    live_cfg=cfg.get("swing_live"),
+                    bt_cfg=cfg.get("swing_backtest"),
+                    radar_cfg=radar_cfg,
+                    db_path=db,
+                    feed_dir=feed_dir,
+                    persist=True,
+                )
+                click.echo(
+                    f"[明日作战单] {target_date} -> {len(orders_df)} orders "
+                    f"(max_exp={reg['max_total_exposure']:.0%}, 1R={reg['unit_risk_pct']:.2%})"
+                )
+            except Exception as e:
+                click.echo(f"  [明日作战单] 跳过（失败）：{e}", err=True)
 
     con.close()
     click.echo("done.")

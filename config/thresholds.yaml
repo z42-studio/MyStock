@@ -71,3 +71,42 @@ market_radar:
   nh_nl_extreme_low: -50.0         # 双破极值阈值 2：250日净新高占比 < -50%
   nh_nl_reversal_jump: 15.0        # 极值区右侧反转确认：净新高占比单日修复百分点 >= +15%
   gap_scenarios_pct: [-1.5, -2.5, -3.5]  # 盘后次日低开缓冲压力测试档位（%）
+
+rps:
+  exclude_bse: true                # 沪深 RPS 排名剔除北交所 30cm 稀释（与市场宽度、形态选股、通达信口径一致）
+
+dragon_feed:
+  enabled: true                    # 启用上游 dragon-engine PIT 叙事主线与 3 档周期动作桶（离线时自动降级为空视图）
+  repo: "z42-studio/dragon-engine"
+  release_tag: "mystock-feed-latest"
+
+swing_backtest:
+  max_gap_up_pct: 3.5              # T+1 开盘高开上限 %（超限弃单，防追高赔率恶化）
+  max_gap_down_pct: -3.0           # T+1 开盘低开下限 %（超限弃单，防形态破位）
+  slippage_bps: 10.0               # 单边冲击滑点 (bps)
+  buy_fee_bps: 2.5                 # 买入佣金 (bps)
+  sell_fee_bps: 7.5                # 卖出佣金 2.5bps + 印花税 5.0bps
+  stop_atr_mult: 2.0               # 硬止损 ATR 倍数
+  max_stop_pct: 0.07               # 硬止损最大跌幅上限（与 2×ATR 取较紧者）
+  time_stop_days: 5                # 时间止损检查持有日数（T+6 收盘检查）
+  time_stop_min_peak_pct: 0.05     # 5 日内最高浮盈门槛（+5%）
+  time_stop_close_cap_pct: 0.015   # 第 5 日收盘未达 +1.5% 触发动量证伪出场
+  breakeven_trigger_pct: 0.12      # 最高收盘涨超 +12% 上移止损至保本 (+0.5%)
+  leader_trigger_pct: 0.20         # 15 日内涨超 +20% 激活领头羊宽幅锁仓 (MA20 & 0.9*HHV250)
+  max_hold_days: 40                # 普通持仓最长持有交易日数
+
+swing_live:
+  account_equity_yuan: 500000.0    # 默认账户总权益（元，可在 UI 覆盖）
+  max_positions: 5                 # 最大同时持仓只数
+  single_stock_cap_pct: 0.25       # 单票最大市值占比
+  single_theme_cap_pct: 0.35       # 同主线/同二级行业累计市值上限
+  drawdown_halve_pct: 0.08         # 近 30 日净值/近 20 笔回撤超 -8% 自动风险减半
+  enabled_strategies:              # 经样本外证伪后允许进入实盘指令单的白名单（按 4 大族裁剪）
+    - pocket_pivot
+    - strong_new_entry
+    - rps_pullback
+    - vcp_contraction
+    - monthly_reversal
+    - stage2_trend
+
+

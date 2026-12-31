@@ -59,8 +59,14 @@ NAV_GROUPS: tuple[dict, ...] = (
     },
     {
         "id": "anomaly",
-        "label": "异动与自选",
+        "label": "异动与执行",
         "modules": (
+            {
+                "key": "swing_workbench",
+                "icon": "📋",
+                "label": "明日作战单与账本",
+                "subtitle": "宏观仓位状态机、ATR 等风险明日交易指令单、活跃持仓半自动记账、滑点归因与样本外回测成绩单",
+            },
             {
                 "key": "volume_surge",
                 "icon": "📊",

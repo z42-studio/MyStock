@@ -251,3 +251,118 @@ CREATE TABLE IF NOT EXISTS market_breadth_daily (
     is_double_break_same    INTEGER,   -- 同日双破标志（当日 pct_above_ma50 < 5 且 nh_nl_250_pct < -50）
     is_double_break_3d      INTEGER    -- 3日滚动窗口双破共振标志（近3交易日内曾破 MA50<5% 且曾破 NH-NL<-50%）
 );
+
+-- 高纯度因果主线题材 RPS 日度表（来自 dragon-engine Feed + 本地 rps_stock_daily）
+CREATE TABLE IF NOT EXISTS rps_theme_daily (
+    trade_date    DATE    NOT NULL,
+    theme         VARCHAR NOT NULL,
+    member_count  INTEGER,             -- 当日可匹配到本地行情的成员数
+    core_count    INTEGER,             -- 前排核心梯队数（SPACE_DRAGON / CAPACITY_CORE / TREND_CORE）
+    pct_10d       DOUBLE,              -- 全成员等权 10 日涨幅 %
+    pct_20d       DOUBLE,              -- 全成员等权 20 日涨幅 %
+    core_pct_10d  DOUBLE,              -- 前排核心等权 10 日涨幅 %
+    core_pct_20d  DOUBLE,              -- 前排核心等权 20 日涨幅 %
+    theme_rps10   DOUBLE,              -- 题材 10 日全成员 RPS
+    theme_rps20   DOUBLE,              -- 题材 20 日全成员 RPS
+    core_rps10    DOUBLE,              -- 题材 10 日前排核心 RPS
+    stage         VARCHAR,             -- 当日题材周期阶段
+    action_bucket VARCHAR,             -- 当日题材 3 档动作桶（OFFENSE / PROBE / VETO）
+    wave_num      INTEGER,             -- 当日波次编号
+    PRIMARY KEY (trade_date, theme)
+);
+
+-- T+1 真实摩擦样本内/样本外策略证伪汇总表（供 Phase M4 排序与白名单参考）
+CREATE TABLE IF NOT EXISTS strategy_eval_summary (
+    eval_mode           VARCHAR NOT NULL, -- 'price_only' | 'dragon_ab'
+    split_tag           VARCHAR NOT NULL, -- 'IS' | 'OOS' | 'ALL'
+    strategy            VARCHAR NOT NULL,
+    pattern_family      VARCHAR NOT NULL,
+    bucket_filter       VARCHAR NOT NULL, -- 'ALL' | 'OFFENSE' | 'OFFENSE_CORE' | 'PROBE' | 'VETO'
+    signals_cnt         INTEGER,
+    filled_trades       INTEGER,
+    unfillable_cnt      INTEGER,
+    unfillable_rate_pct DOUBLE,
+    skipped_gap_cnt     INTEGER,
+    win_rate_pct        DOUBLE,
+    payoff_ratio        DOUBLE,
+    expectancy_r        DOUBLE,
+    max_consec_losses   INTEGER,
+    avg_hold_days       DOUBLE,
+    split_date          DATE,
+    updated_at          TIMESTAMP,
+    PRIMARY KEY (eval_mode, split_tag, strategy, bucket_filter)
+);
+
+-- 当前活跃持仓表（实盘用户状态表，严禁被 --drop-tables 清空）
+CREATE TABLE IF NOT EXISTS portfolio_positions (
+    symbol              VARCHAR PRIMARY KEY,
+    name                VARCHAR,
+    primary_theme       VARCHAR,
+    industry_name       VARCHAR,
+    entry_date          DATE    NOT NULL,
+    entry_price_bfq     DOUBLE  NOT NULL,
+    entry_hfq_factor    DOUBLE  DEFAULT 1.0,  -- 入场日复权因子，用于持仓期除权除息自动折算防误止损
+    shares              INTEGER NOT NULL,     -- 持仓股数（100整数倍）
+    init_stop_bfq       DOUBLE  NOT NULL,     -- 初始硬止损价（不复权）
+    current_stop_bfq    DOUBLE  NOT NULL,     -- 当前动态上移后的止损价（不复权）
+    risk_1r_yuan        DOUBLE  NOT NULL,     -- 初始单笔最大计划亏损额（元）
+    highest_close_bfq   DOUBLE,               -- 入场以来最高收盘价
+    holding_days        INTEGER DEFAULT 0,
+    is_leader_mode      BOOLEAN DEFAULT FALSE,-- 15日涨超20%激活领头羊MA20宽幅持仓
+    entry_strategy      VARCHAR,
+    updated_date        DATE
+);
+
+-- 每日盘后产出的《次日交易执行指令单》
+CREATE TABLE IF NOT EXISTS swing_order_sheet_daily (
+    plan_for_date       DATE    NOT NULL,     -- 计划执行日（次一交易日或基准日 T）
+    as_of_date          DATE    NOT NULL,     -- 所依据的收盘数据日期 T
+    order_side          VARCHAR NOT NULL,     -- 'SELL' | 'UPDATE_STOP' | 'BUY'
+    priority_rank       INTEGER NOT NULL,
+    symbol              VARCHAR NOT NULL,
+    name                VARCHAR,
+    primary_theme       VARCHAR,
+    action_reason       VARCHAR,
+    shares              INTEGER,              -- 建议买卖股数（100股整数倍）
+    ref_close_bfq       DOUBLE,               -- T日不复权收盘价
+    limit_low_bfq       DOUBLE,               -- 次日开盘允许成交下界
+    limit_high_bfq      DOUBLE,               -- 次日开盘允许追价上界
+    stop_price_bfq      DOUBLE,               -- 对应止损保护价
+    planned_weight_pct  DOUBLE,               -- 占总权益比例 %
+    planned_risk_pct    DOUBLE,               -- 单笔净值风险比例 %
+    expected_r          DOUBLE,               -- 历史同类条件样本外期望 R
+    PRIMARY KEY (as_of_date, order_side, symbol)
+);
+
+-- 实盘交割账本（实盘用户状态表，严禁被 --drop-tables 清空）
+CREATE TABLE IF NOT EXISTS trades_ledger (
+    trade_id            VARCHAR PRIMARY KEY,
+    trade_date          DATE    NOT NULL,
+    symbol              VARCHAR NOT NULL,
+    name                VARCHAR,
+    side                VARCHAR NOT NULL,     -- 'BUY' | 'SELL'
+    planned_price       DOUBLE,
+    actual_fill_price   DOUBLE  NOT NULL,
+    shares              INTEGER NOT NULL,
+    commission_tax      DOUBLE  DEFAULT 0.0,
+    slippage_bps        DOUBLE,               -- 相对计划价滑点（买正为不利、卖负为不利，统一按不利方向为正 bps）
+    realized_pnl_yuan   DOUBLE,               -- 仅 SELL 填写净盈亏（元）
+    realized_r          DOUBLE,               -- 仅 SELL 填写实现 R 倍数
+    exit_reason         VARCHAR,
+    primary_theme       VARCHAR,
+    entry_strategy      VARCHAR,
+    created_at          TIMESTAMP
+);
+
+-- 账户每日净值与回撤归因表（实盘用户状态表）
+CREATE TABLE IF NOT EXISTS account_nav_daily (
+    trade_date          DATE    PRIMARY KEY,
+    equity_yuan         DOUBLE  NOT NULL,
+    cash_yuan           DOUBLE  NOT NULL,
+    market_value_yuan   DOUBLE  NOT NULL,
+    exposure_pct        DOUBLE,
+    daily_return_pct    DOUBLE,
+    peak_equity_yuan    DOUBLE,
+    drawdown_pct        DOUBLE,               -- 负数表示回撤（如 -0.085 = -8.5%）
+    open_positions      INTEGER
+);

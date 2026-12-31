@@ -806,3 +806,116 @@ def find_similar_history_days(
             "后60日%": top["ret_60d"].round(2).values,
         }
     )
+
+
+def load_dual_pioneer_pools(
+    con: duckdb.DuckDBPyConnection,
+    target_date: str,
+    *,
+    db_path: str | None = None,
+    feed_dir: str | None = None,
+    lookback_days: int = 20,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """加载择时雷达「新老双先手池」（依赖 dragon-engine Feed，缺失时返回空 DataFrame）：
+
+    - 池 A（老主线休眠二波池）：近 lookback_days 个交易日内曾进入 BREAKOUT/FERMENT/CLIMAX、
+      当日未处于 VETO/EBB/AFTERSHOCK，且核心/归属股触发 PULLBACK 族信号的标的；
+    - 池 B（冰点逆势新破局池）：wave_num = 1 且 stage IN ('CHAOS', 'BREAKOUT') 且非 VETO，
+      并触发 pocket_pivot / strong_new_entry / monthly_reversal 的新周期先锋。
+    """
+    from core.dragon_feed import open_dragon_cursor
+
+    t_str = str(target_date)[:10]
+    empty_cols = [
+        "代码", "名称", "主线题材", "题材阶段", "动作桶",
+        "角色", "触发形态", "RPS120", "涨幅%", "可买性", "说明",
+    ]
+    with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
+        try:
+            has_feed = cur.execute("SELECT COUNT(*) FROM dragon_theme_cycle").fetchone()[0]
+        except Exception:
+            has_feed = 0
+        if not has_feed:
+            return pd.DataFrame(columns=empty_cols), pd.DataFrame(columns=empty_cols)
+
+        try:
+            pool_a = cur.execute(
+                """
+                WITH recent_dates AS (
+                    SELECT DISTINCT trade_date
+                    FROM dragon_theme_cycle
+                    WHERE trade_date <= CAST($1 AS DATE)
+                    ORDER BY trade_date DESC
+                    LIMIT $2
+                ),
+                old_leaders AS (
+                    SELECT DISTINCT c.theme
+                    FROM dragon_theme_cycle c
+                    JOIN recent_dates rd ON rd.trade_date = c.trade_date
+                    WHERE c.trade_date < CAST($1 AS DATE)
+                      AND c.stage IN ('BREAKOUT', 'FERMENT', 'CLIMAX')
+                )
+                SELECT
+                    e.symbol                                   AS "代码",
+                    e.name                                     AS "名称",
+                    e.primary_theme                            AS "主线题材",
+                    COALESCE(e.theme_stage_cn, e.theme_stage)  AS "题材阶段",
+                    e.action_bucket                            AS "动作桶",
+                    COALESCE(e.dragon_role, '')                AS "角色",
+                    e.strategy                                 AS "触发形态",
+                    ROUND(e.rps120, 1)                         AS "RPS120",
+                    ROUND(e.change_pct, 2)                     AS "涨幅%",
+                    COALESCE(e.dragon_buyability, '')          AS "可买性",
+                    COALESCE(e.signal_note, '')                AS "说明"
+                FROM v_strategy_signals_enriched e
+                JOIN old_leaders ol ON ol.theme = e.primary_theme
+                WHERE e.trade_date = CAST($1 AS DATE)
+                  AND e.pattern_family = 'PULLBACK'
+                  AND COALESCE(e.theme_stage, '') NOT IN ('EBB', 'AFTERSHOCK')
+                  AND e.action_bucket != 'VETO'
+                  AND COALESCE(e.dragon_is_vetoed, FALSE) = FALSE
+                ORDER BY
+                    CASE WHEN e.dragon_role IN ('SPACE_DRAGON', 'CAPACITY_CORE', 'TREND_CORE') THEN 0 ELSE 1 END,
+                    COALESCE(e.dragon_action_score, 0.0) DESC,
+                    COALESCE(e.rps120, 0.0) DESC
+                LIMIT 30
+                """,
+                [t_str, int(lookback_days) + 1],
+            ).df()
+        except Exception:
+            pool_a = pd.DataFrame(columns=empty_cols)
+
+        try:
+            pool_b = cur.execute(
+                """
+                SELECT
+                    e.symbol                                   AS "代码",
+                    e.name                                     AS "名称",
+                    e.primary_theme                            AS "主线题材",
+                    COALESCE(e.theme_stage_cn, e.theme_stage)  AS "题材阶段",
+                    e.action_bucket                            AS "动作桶",
+                    COALESCE(e.dragon_role, '')                AS "角色",
+                    e.strategy                                 AS "触发形态",
+                    ROUND(e.rps120, 1)                         AS "RPS120",
+                    ROUND(e.change_pct, 2)                     AS "涨幅%",
+                    COALESCE(e.dragon_buyability, '')          AS "可买性",
+                    COALESCE(e.signal_note, '')                AS "说明"
+                FROM v_strategy_signals_enriched e
+                WHERE e.trade_date = CAST($1 AS DATE)
+                  AND COALESCE(e.theme_wave_num, 0) = 1
+                  AND e.theme_stage IN ('CHAOS', 'BREAKOUT')
+                  AND e.action_bucket != 'VETO'
+                  AND e.strategy IN ('pocket_pivot', 'strong_new_entry', 'monthly_reversal')
+                  AND COALESCE(e.dragon_is_vetoed, FALSE) = FALSE
+                ORDER BY
+                    COALESCE(e.dragon_action_score, 0.0) DESC,
+                    COALESCE(e.rps120, 0.0) DESC
+                LIMIT 30
+                """,
+                [t_str],
+            ).df()
+        except Exception:
+            pool_b = pd.DataFrame(columns=empty_cols)
+
+    return pool_a, pool_b
+
