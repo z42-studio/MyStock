@@ -41,9 +41,10 @@ powershell -ExecutionPolicy Bypass -File windows\build_bundle.ps1
 6. 运行导入冒烟自检，并优先调用 7-Zip Ultra 压缩为 `dist\MyStock-<日期>.7z`（未装 7-Zip 时回退 `.zip`）
 
 **常用参数：**
-- **日常只更新代码（几秒出包）**：`windows\一键打包.bat -SkipPython`
+- **日常更新代码**：直接双击 `windows\一键打包.bat` 即可（会自动检测 `dist\MyStock\python\` 是否已就绪并复用，几秒出包）
+- **强制重建 Python 运行时（升级依赖/切换版本时）**：`windows\一键打包.bat -RebuildPython`
 - **指定 `tdx2db.exe` 路径**：`powershell -ExecutionPolicy Bypass -File windows\build_bundle.ps1 -Tdx2dbPath D:\tools\tdx2db.exe`
-- **保留 pip（后续还想在绿色包里装包）**：`windows\一键打包.bat -KeepPip`
+- **保留 pip（后续还想在绿色包里装包）**：`windows\一键打包.bat -RebuildPython -KeepPip`
 - **只生成文件夹不压缩**：`windows\一键打包.bat -NoArchive`
 
 ---

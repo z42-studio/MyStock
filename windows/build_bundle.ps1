@@ -9,7 +9,7 @@
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File windows\build_bundle.ps1
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File windows\build_bundle.ps1 -SkipPython
+    powershell -ExecutionPolicy Bypass -File windows\build_bundle.ps1 -RebuildPython
 #>
 [CmdletBinding()]
 param(
@@ -18,6 +18,7 @@ param(
     [string]$CacheDir = "",
     [string]$PipIndex = "https://pypi.tuna.tsinghua.edu.cn/simple",
     [string]$Tdx2dbPath = "",
+    [switch]$RebuildPython,
     [switch]$SkipPython,
     [switch]$KeepPip,
     [switch]$NoArchive
@@ -45,6 +46,21 @@ function Assert-LastExit {
     param([string]$Step)
     if ($LASTEXITCODE -ne 0) {
         throw "Step failed ($Step) with exit code $LASTEXITCODE"
+    }
+}
+
+function Test-EmbeddedPythonReady {
+    param([string]$PythonExe)
+    if (-not (Test-Path $PythonExe)) { return $false }
+    $prevPref = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $PythonExe -c "import duckdb, pandas, yaml, click, streamlit, plotly" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevPref
     }
 }
 
@@ -90,10 +106,19 @@ if (-not (Test-Path $OutDir)) {
 }
 
 # ------------------------------------------------------------------
-# Step 1: Prepare & slim embedded Python runtime
+# Step 1: Prepare & slim embedded Python runtime (auto-reuse if healthy)
 # ------------------------------------------------------------------
-if ($SkipPython -and (Test-Path $PyExe)) {
-    Write-Host "[SKIP]  Reusing existing embedded Python at $PyDir"
+$canReusePython = $false
+if (-not $RebuildPython) {
+    if ($SkipPython -and (Test-Path $PyExe)) {
+        $canReusePython = $true
+    } elseif (Test-EmbeddedPythonReady -PythonExe $PyExe) {
+        $canReusePython = $true
+    }
+}
+
+if ($canReusePython) {
+    Write-Host "[AUTO]  Found ready embedded Python at $PyDir -> reusing (pass -RebuildPython to force rebuild)"
 } else {
     $embedZipName = "python-$PythonVersion-embed-amd64.zip"
     $embedZipPath = Join-Path $CacheDir $embedZipName
