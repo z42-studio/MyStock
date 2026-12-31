@@ -3466,30 +3466,19 @@ def render_data_mgmt(db_path: str) -> None:
 
     st.divider()
     st.markdown("#### 2. 本项目数据（RPS / 三线红 / 市场宽度 / 形态选股）")
-    st.caption(
-        "「初始化历史 / 日常刷新」会先用 tdx2db 增量更新行情，再重算本项目数据；"
-        "「仅补算形态选股 / 仅补算全市场择时宽度」仅增量重算对应表，秒级完成。"
-    )
+    st.caption("「初始化历史 / 日常刷新」会先用 tdx2db 增量更新行情，再完整重算本项目全部指标表（RPS / 三线红 / 市场宽度 / 形态选股）。")
     st.checkbox(
         "日常刷新时同时同步 Dragon Feed（--sync-dragon-feed）",
         value=True,
         key="dm_sync_dragon_feed",
         disabled=running,
     )
-    d1, d2, d3, d4 = st.columns(4)
+    d1, d2 = st.columns(2)
     if d1.button("🆕 初始化历史", use_container_width=True, key="dm_rps_init", disabled=running):
         st.session_state["dm_confirm_rps_init"] = True
-    if d2.button("🔄 日常刷新", use_container_width=True, key="dm_rps_daily", disabled=running):
+    if d2.button("🔄 日常刷新", type="primary", use_container_width=True, key="dm_rps_daily", disabled=running):
         st.session_state["dm_running"] = True
         st.session_state["dm_task"] = "rps_daily"
-        st.rerun()
-    if d3.button("🎯 仅补算形态选股", use_container_width=True, key="dm_only_patterns", disabled=running):
-        st.session_state["dm_running"] = True
-        st.session_state["dm_task"] = "only_patterns"
-        st.rerun()
-    if d4.button("📡 仅补算全市场择时宽度", use_container_width=True, key="dm_only_breadth", disabled=running):
-        st.session_state["dm_running"] = True
-        st.session_state["dm_task"] = "only_breadth"
         st.rerun()
 
     # 初始化历史内联二次确认
@@ -3555,8 +3544,6 @@ def render_data_mgmt(db_path: str) -> None:
         "init": "tdx2db 全量初始化行情",
         "rps_init": "本项目初始化历史",
         "rps_daily": "日常增量刷新",
-        "only_patterns": "仅补算形态选股",
-        "only_breadth": "仅补算全市场择时宽度",
     }
     task = st.session_state.get("dm_task")
     if running and task:
@@ -3581,14 +3568,6 @@ def render_data_mgmt(db_path: str) -> None:
                     removed = False
                 if removed:
                     _run_command([tdx_exe, "init", "--dburi", dburi, "--dayfiledir", vipdoc])
-            elif task == "only_patterns":
-                st.markdown("**补算形态选股（strategy_signals_daily）**")
-                _run_command(_cli_cmd(py, repo_root, "--db", cur_db, "--only-patterns"),
-                             cwd=repo_root)
-            elif task == "only_breadth":
-                st.markdown("**补算全市场择时宽度（market_breadth_daily）**")
-                _run_command(_cli_cmd(py, repo_root, "--db", cur_db, "--only-breadth"),
-                             cwd=repo_root)
             elif task in ("rps_init", "rps_daily"):
                 # 先增量更新行情，成功后再重算本项目数据
                 st.markdown("**① tdx2db 增量更新行情**")
