@@ -1572,11 +1572,30 @@ def _render_market_radar_tab(con_id: int, db_path: str) -> None:
             st.dataframe(pool_b, use_container_width=True, hide_index=True)
 
 
+def _coolwarm_hex(val: float, *, reverse: bool = False) -> str:
+    """纯 Python 近似 Moreland coolwarm 色阶（替代 ~110MB matplotlib 依赖）。"""
+    if val is None or np.isnan(val):
+        return "#f7f7f7"
+    t = max(0.0, min(1.0, float(val)))
+    if reverse:
+        t = 1.0 - t
+    # 蓝 (#3b4cc0) -> 浅灰 (#f7f7f7) -> 红 (#b40426)
+    if t <= 0.5:
+        u = t * 2.0
+        r = round(0x3B + (0xF7 - 0x3B) * u)
+        g = round(0x4C + (0xF7 - 0x4C) * u)
+        b = round(0xC0 + (0xF7 - 0xC0) * u)
+    else:
+        u = (t - 0.5) * 2.0
+        r = round(0xF7 + (0xB4 - 0xF7) * u)
+        g = round(0xF7 + (0x04 - 0xF7) * u)
+        b = round(0xF7 + (0x26 - 0xF7) * u)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
 def _render_industry_breadth_tab(con_id: int, db_path: str) -> None:
     import datetime
     import streamlit.components.v1 as components
-    import matplotlib as mpl
-    import matplotlib.colors as mcolors
 
     dates = load_breadth_dates(con_id, db_path)
     if not dates:
@@ -1633,7 +1652,7 @@ def _render_industry_breadth_tab(con_id: int, db_path: str) -> None:
     if not pivot.empty:
         t = pivot.T
         t.columns = [d[5:] for d in t.columns]
-        cmap_fn = mpl.colormaps["coolwarm_r" if hm_metric == "新低" else "coolwarm"]
+        rev_cmap = (hm_metric == "新低")
         vals = t.values.astype(float)
         colors = []
         for ci in range(vals.shape[1]):
@@ -1641,7 +1660,7 @@ def _render_industry_breadth_tab(con_id: int, db_path: str) -> None:
             vmin, vmax = np.nanmin(col), np.nanmax(col)
             denom = vmax - vmin if vmax > vmin else 1.0
             normed = (col - vmin) / denom
-            colors.append([mcolors.to_hex(cmap_fn(float(v))) for v in normed])
+            colors.append([_coolwarm_hex(float(v), reverse=rev_cmap) for v in normed])
         colors_t = [[colors[ci][ri] for ci in range(len(colors))] for ri in range(len(t))]
 
         rows_json   = json.dumps(t.index.tolist())

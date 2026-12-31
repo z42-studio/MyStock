@@ -37,8 +37,14 @@ MyStock\
    ```
 4. 安装依赖（在仓库根目录有 pyproject.toml）：
    ```
-   python\python.exe -m pip install duckdb pandas pyyaml click streamlit plotly matplotlib akshare
+   python\python.exe -m pip install --no-cache-dir duckdb pandas pyyaml click streamlit plotly
    ```
+   > 已移除 `matplotlib`（~110MB）与 `akshare`（~200MB 传递依赖），东财股池/行业同步改为标准库直连。
+5. 体积瘦身（推荐最终打包前执行，可再省 ~80~120MB）：
+   ```
+   python\python.exe windows\slim_bundle.py --python-dir python --strip-pip
+   ```
+   分发压缩建议使用 7-Zip Ultra（LZMA2）。
 
 ### 2. 拷贝项目代码
 
