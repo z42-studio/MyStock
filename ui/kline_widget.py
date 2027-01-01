@@ -106,12 +106,11 @@ def build_kline_html(
     default_theme_json = json.dumps(default_theme)
     kc_js = _load_klinecharts_js().replace("</script>", "<\\/script>")
 
-    chart_h = max(360, height - 96)
-
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   :root {{
@@ -150,6 +149,7 @@ def build_kline_html(
   .wrap {{
     display: flex;
     flex-direction: column;
+    width: 100%;
     height: 100%;
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -165,6 +165,7 @@ def build_kline_html(
     background: var(--bar-bg);
     border-bottom: 1px solid var(--border);
     user-select: none;
+    flex-shrink: 0;
   }}
   .grp {{
     display: inline-flex;
@@ -210,6 +211,7 @@ def build_kline_html(
     border-bottom: 1px solid var(--border);
     background: var(--bg);
     min-height: 28px;
+    flex-shrink: 0;
   }}
   .hud-title {{ font-weight: 700; font-size: 13px; }}
   .hud-item {{ color: var(--muted); white-space: nowrap; }}
@@ -218,8 +220,43 @@ def build_kline_html(
   .hud-down b, .hud-down {{ color: var(--down) !important; }}
   #kline-chart {{
     width: 100%;
-    height: {chart_h}px;
     flex: 1 1 auto;
+    min-height: 0;
+  }}
+  @media (max-width: 640px) {{
+    .wrap {{ border-radius: 6px; }}
+    .toolbar {{
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      gap: 4px;
+      padding: 5px 6px;
+    }}
+    .toolbar::-webkit-scrollbar {{ display: none; }}
+    .grp {{
+      flex: 0 0 auto;
+      gap: 3px;
+      padding-right: 5px;
+    }}
+    .grp-label {{ display: none; }}
+    .btn {{
+      padding: 4px 8px;
+      font-size: 11.5px;
+      border-radius: 6px;
+    }}
+    .hud {{
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      gap: 8px;
+      padding: 4px 8px;
+      font-size: 11px;
+      min-height: 24px;
+    }}
+    .hud::-webkit-scrollbar {{ display: none; }}
+    .hud-title {{ display: none; }}
   }}
 </style>
 </head>
@@ -599,22 +636,28 @@ def build_kline_html(
     }}
   }}
 
+  function isMobile() {{
+    return window.innerWidth <= 640;
+  }}
+
   function applyVolInd() {{
     chart.removeIndicator({{ paneId: 'vol_pane' }});
+    const volH = isMobile() ? 72 : 105;
     if (state.volInd === 'AMT_IQR') {{
       chart.createIndicator({{ name: 'AMT_IQR', paneId: 'vol_pane' }}, false);
-      chart.setPaneOptions({{ id: 'vol_pane', height: 105 }});
+      chart.setPaneOptions({{ id: 'vol_pane', height: volH }});
     }} else if (state.volInd === 'VOL') {{
       chart.createIndicator({{ name: 'VOL', paneId: 'vol_pane', calcParams: [5, 10] }}, false);
-      chart.setPaneOptions({{ id: 'vol_pane', height: 105 }});
+      chart.setPaneOptions({{ id: 'vol_pane', height: volH }});
     }}
   }}
 
   function applySubInd() {{
     chart.removeIndicator({{ paneId: 'sub_pane' }});
+    const subH = isMobile() ? 80 : 110;
     if (state.subInd && state.subInd !== 'NONE') {{
       chart.createIndicator({{ name: state.subInd, paneId: 'sub_pane' }}, false);
-      chart.setPaneOptions({{ id: 'sub_pane', height: 110 }});
+      chart.setPaneOptions({{ id: 'sub_pane', height: subH }});
     }}
   }}
 
@@ -648,6 +691,9 @@ def build_kline_html(
   applyMainInd();
   applyVolInd();
   applySubInd();
+  if (isMobile()) {{
+    chart.setBarSpace(6);
+  }}
   syncButtons();
 
   // 十字光标联动 HUD（v10 onCrosshairChange 传回坐标，经 convertFromPixel 映射到 K 线索引）
@@ -720,13 +766,31 @@ def build_kline_html(
     syncButtons();
   }});
   document.getElementById('btn-reset').addEventListener('click', function() {{
-    chart.setBarSpace(8);
+    chart.setBarSpace(isMobile() ? 6 : 8);
     chart.scrollToRealTime(200);
   }});
 
-  window.addEventListener('resize', function() {{
+  let _lastMobile = isMobile();
+  function handleResize() {{
+    const nowMobile = isMobile();
+    if (nowMobile !== _lastMobile) {{
+      _lastMobile = nowMobile;
+      if (state.volInd !== 'NONE') {{
+        chart.setPaneOptions({{ id: 'vol_pane', height: nowMobile ? 72 : 105 }});
+      }}
+      if (state.subInd && state.subInd !== 'NONE') {{
+        chart.setPaneOptions({{ id: 'sub_pane', height: nowMobile ? 80 : 110 }});
+      }}
+    }}
     chart.resize();
-  }});
+  }}
+  window.addEventListener('resize', handleResize);
+  if (typeof ResizeObserver !== 'undefined') {{
+    const chartEl = document.getElementById('kline-chart');
+    if (chartEl) {{
+      new ResizeObserver(handleResize).observe(chartEl);
+    }}
+  }}
 }})();
 </script>
 </body>

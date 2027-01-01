@@ -491,6 +491,111 @@ _GLOBAL_CSS = """
 .ag-theme-quartz .ag-cell {
   font-variant-numeric: tabular-nums;
 }
+
+/* K 线弹窗响应式（桌面居中浮层，移动端全屏沉浸式面板） */
+.ms-kline-card {
+  width: 92vw;
+  max-width: 1160px;
+  padding: 14px;
+  gap: 10px;
+  display: flex;
+  flex-direction: column;
+}
+.ms-kline-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ms-kline-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.ms-kline-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ms-kline-sel {
+  width: 240px;
+}
+.ms-kline-close-mobile {
+  display: none;
+}
+.ms-kline-iframe-wrap {
+  width: 100%;
+  height: 540px;
+  min-height: 0;
+}
+.ms-kline-iframe-wrap > div,
+.ms-kline-iframe {
+  width: 100%;
+  height: 100%;
+  display: block;
+  border: none;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+@layer theme {
+  @media (max-width: 640px) {
+    .ms-kline-dialog .q-dialog__inner {
+      padding: 0 !important;
+      align-items: stretch !important;
+    }
+    .ms-kline-card {
+      width: 100vw !important;
+      max-width: 100vw !important;
+      height: 100dvh !important;
+      max-height: 100dvh !important;
+      border-radius: 0 !important;
+      border: none !important;
+      padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px)) !important;
+      gap: 6px !important;
+      box-shadow: none !important;
+    }
+    .ms-kline-header {
+      flex-direction: column !important;
+      align-items: stretch !important;
+      gap: 6px !important;
+    }
+    .ms-kline-title-row {
+      width: 100% !important;
+    }
+    .ms-kline-close-desktop {
+      display: none !important;
+    }
+    .ms-kline-close-mobile {
+      display: inline-flex !important;
+    }
+    .ms-kline-nav-row {
+      width: 100% !important;
+      gap: 6px !important;
+    }
+    .ms-kline-sel {
+      width: auto !important;
+      flex: 1 1 auto !important;
+      min-width: 0 !important;
+    }
+    .ms-kline-step-txt {
+      display: none !important;
+    }
+    .ms-kline-iframe-wrap {
+      flex: 1 1 auto !important;
+      height: auto !important;
+      min-height: 0 !important;
+    }
+    .ms-kline-iframe {
+      border-radius: 6px !important;
+    }
+  }
+}
 </style>
 """
 

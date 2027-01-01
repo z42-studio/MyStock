@@ -123,28 +123,40 @@ class KlineModal:
         self.end_date: str = ""
         self.default_sub: str = "RPS_LONG"
 
-        self.dialog = ui.dialog().props("maximized=false")
+        self.dialog = ui.dialog().classes("ms-kline-dialog").props("maximized=false")
         with self.dialog:
-            with ui.card().classes("ms-card w-[92vw] max-w-[1160px] p-3.5 gap-2.5"):
-                with ui.row().classes("w-full items-center justify-between gap-2"):
-                    self.title_lbl = ui.label("K 线（前复权 · KLineChart）").classes(
-                        "text-sm font-bold text-slate-800"
-                    )
-                    with ui.row().classes("items-center gap-2"):
+            with ui.card().classes("ms-card ms-kline-card"):
+                with ui.element("div").classes("ms-kline-header"):
+                    with ui.element("div").classes("ms-kline-title-row"):
+                        self.title_lbl = ui.label("K 线（前复权 · KLineChart）").classes(
+                            "text-sm font-bold text-slate-800 truncate min-w-0"
+                        )
+                        ui.button(icon="close", on_click=self.dialog.close).props(
+                            "flat round dense size=sm"
+                        ).classes("ms-kline-close-mobile shrink-0")
+                    with ui.element("div").classes("ms-kline-nav-row"):
                         self.prev_btn = ui.button(
-                            "⬅️ 上一只", on_click=lambda: self.step(-1)
-                        ).props("outline dense size=sm")
+                            on_click=lambda: self.step(-1)
+                        ).props("outline dense size=sm no-caps").classes("shrink-0 px-2")
+                        with self.prev_btn:
+                            ui.icon("chevron_left", size="18px")
+                            ui.label("上一只").classes("ms-kline-step-txt text-xs ml-0.5")
                         self.sel = ui.select(
                             options={},
                             value=None,
                             on_change=lambda e: self._jump(e.value),
-                        ).props("dense outlined options-dense").classes("w-64")
+                        ).props("dense outlined options-dense").classes("ms-kline-sel")
                         self.next_btn = ui.button(
-                            "下一只 ➡️", on_click=lambda: self.step(1)
-                        ).props("outline dense size=sm")
-                        ui.button(icon="close", on_click=self.dialog.close).props("flat round dense size=sm")
+                            on_click=lambda: self.step(1)
+                        ).props("outline dense size=sm no-caps").classes("shrink-0 px-2")
+                        with self.next_btn:
+                            ui.label("下一只").classes("ms-kline-step-txt text-xs mr-0.5")
+                            ui.icon("chevron_right", size="18px")
+                        ui.button(icon="close", on_click=self.dialog.close).props(
+                            "flat round dense size=sm"
+                        ).classes("ms-kline-close-desktop shrink-0")
 
-                self.iframe_container = ui.element("div").classes("w-full")
+                self.iframe_container = ui.element("div").classes("ms-kline-iframe-wrap")
 
         ui.keyboard(on_key=self._on_key)
 
@@ -225,7 +237,6 @@ class KlineModal:
         self.iframe_container.clear()
         with self.iframe_container:
             ui.html(
-                f'<iframe src="/api/kline?{qs}" '
-                f'style="width:100%;height:520px;border:none;border-radius:8px;background:#fff;"></iframe>',
+                f'<iframe src="/api/kline?{qs}" class="ms-kline-iframe"></iframe>',
                 sanitize=False,
-            ).classes("w-full")
+            ).classes("w-full h-full")
