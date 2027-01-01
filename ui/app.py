@@ -21,7 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
 from nicegui import ui
 
 from ui.components import MODULE_META, NAV_GROUPS, inject_global_css
-from ui.db_state import REPO_ROOT, _load_latest_trade_date, get_con
+from ui.db_state import REPO_ROOT, _load_latest_trade_date, _release_db_connections, get_con
 from ui.kline_modal import KlineModal, ensure_kline_route, set_kline_db_path
 
 _DEFAULT_DB_PATH: str = str(REPO_ROOT / "data" / "tdx.db")
@@ -215,14 +215,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     build_app(args.db)
-    ui.run(
-        host=args.host,
-        port=args.port,
-        title="MyStock · A股动量与择时工作台",
-        favicon="📈",
-        show=not args.no_browser,
-        reload=False,
-    )
+    try:
+        ui.run(
+            host=args.host,
+            port=args.port,
+            title="MyStock · A股动量与择时工作台",
+            favicon="📈",
+            show=not args.no_browser,
+            reload=False,
+        )
+    except KeyboardInterrupt:
+        print("\n[MyStock] 服务已停止。")
+    finally:
+        _release_db_connections()
 
 
 if __name__ in {"__main__", "__mp_main__"}:
