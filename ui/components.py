@@ -11,37 +11,36 @@ from nicegui import ui
 
 from ui.db_state import _DRAGON_FILTER_OPTIONS
 
-# ── 4 组复盘动线侧边栏导航定义 ──────────────────────────────────────────
+# ── 4 组复盘→选股→交易闭环侧边栏导航定义（隐藏旧版 sentiment 路由）──────────
 NAV_GROUPS: list[dict[str, Any]] = [
     {
         "label": "大盘择时",
         "modules": [
-            {"key": "breadth",   "icon": "radar",      "emoji": "📡", "label": "择时雷达与宽度"},
-            {"key": "turnover",  "icon": "payments",   "emoji": "💰", "label": "成交额与主力资金"},
+            {"key": "breadth",   "icon": "radar",    "emoji": "📡", "label": "择时雷达与宽度"},
+            {"key": "turnover",  "icon": "payments", "emoji": "💰", "label": "成交额与主力资金"},
         ],
     },
     {
-        "label": "动量选股",
+        "label": "动量与异动选股",
         "modules": [
-            {"key": "sanxianhong",       "icon": "trending_up",  "emoji": "📈", "label": "三线红 · 长周期"},
-            {"key": "sanxianhong_short", "icon": "bolt",         "emoji": "⚡", "label": "三线红 · 短周期"},
-            {"key": "patterns",          "icon": "track_changes","emoji": "🎯", "label": "14 策略形态选股"},
-            {"key": "volume_surge",      "icon": "bar_chart",    "emoji": "📊", "label": "成交额放量异动"},
+            {"key": "sanxianhong",       "icon": "trending_up",   "emoji": "📈", "label": "三线红榜单"},
+            {"key": "sanxianhong_short", "icon": "bolt",          "emoji": "⚡", "label": "短周期三线红"},
+            {"key": "patterns",          "icon": "track_changes", "emoji": "🎯", "label": "形态与西湖买点"},
+            {"key": "volume_surge",      "icon": "bar_chart",     "emoji": "📊", "label": "放量异动"},
+            {"key": "screen",            "icon": "filter_alt",    "emoji": "🔍", "label": "自定义 RPS 筛选"},
         ],
     },
     {
-        "label": "情绪与实战",
+        "label": "交易与归因",
         "modules": [
-            {"key": "sentiment",       "icon": "explore",        "emoji": "🧭", "label": "情绪周期与股池"},
-            {"key": "screen",          "icon": "filter_alt",     "emoji": "🔍", "label": "自选 RPS 筛选"},
-            {"key": "swing_workbench", "icon": "military_tech",  "emoji": "⚔️", "label": "EOD 波段作战台"},
+            {"key": "swing_workbench", "icon": "military_tech", "emoji": "⚔️", "label": "明日作战单与账本"},
         ],
     },
     {
-        "label": "系统与诊断",
+        "label": "系统管理",
         "modules": [
             {"key": "data_mgmt",   "icon": "settings", "emoji": "⚙️", "label": "数据与更新管理"},
-            {"key": "sql_console", "icon": "terminal", "emoji": "🧪", "label": "SQL 只读诊断台"},
+            {"key": "sql_console", "icon": "terminal", "emoji": "🗄️", "label": "SQL 查询"},
         ],
     },
 ]
@@ -50,57 +49,58 @@ MODULE_META: dict[str, dict[str, str]] = {
     "breadth": {
         "group": "大盘择时",
         "title": "📡 择时雷达与市场宽度",
-        "subtitle": "大盘牛熊温度计、MA50/NH-NL 全景图与概念主线趋势宽度",
+        "subtitle": "全市场双极值择时雷达全景图、MA50 五档历史赔率、次日低开缓冲推演与概念主线趋势宽度",
     },
     "turnover": {
         "group": "大盘择时",
         "title": "💰 成交额分布与资金主力区",
-        "subtitle": "分位档位成交额占比、资金抱团度与近 60 日演变趋势",
+        "subtitle": "全市场成交额对数分布、自适应门槛与资金主力区跨日进退榜",
     },
     "sanxianhong": {
-        "group": "动量选股",
+        "group": "动量与异动选股",
         "title": "📈 三线红榜单（长周期 RPS 50/120/250）",
-        "subtitle": "中期强势动量池，支持块过滤、主线题材挂标与单击弹窗看 K 线",
+        "subtitle": "RPS50 / RPS120 / RPS250 长周期三线红在榜趋势池、连榜天数及每日进退追踪",
     },
     "sanxianhong_short": {
-        "group": "动量选股",
-        "title": "⚡ 三线红榜单（短周期 RPS 5/10/20）",
-        "subtitle": "短期爆发主线池，捕捉刚刚启动的强势共振标的",
+        "group": "动量与异动选股",
+        "title": "⚡ 短周期三线红（RPS 5/10/20）",
+        "subtitle": "RPS5 / RPS10 / RPS20 > 90 短期动量启动池（支持叠加 60/150/250 日近高比过滤）",
     },
     "patterns": {
-        "group": "动量选股",
-        "title": "🎯 14 策略形态选股（Sequoia-X）",
-        "subtitle": "量价形态共振池 + Dragon 主线题材过滤 + 策略触发趋势",
+        "group": "动量与异动选股",
+        "title": "🎯 形态与西湖买点（14 策略共振）",
+        "subtitle": "西湖趋势买点（7 策略）+ Sequoia-X K 线形态（7 策略），支持跨组多策略共振与主线题材筛选",
     },
     "volume_surge": {
-        "group": "动量选股",
-        "title": "📊 成交额放量异动（IQR 统计极值）",
-        "subtitle": "剔除噪声后的真放量个股、概念题材聚集排行与异动家数趋势",
-    },
-    "sentiment": {
-        "group": "情绪与实战",
-        "title": "🧭 市场情绪周期与涨跌停股池",
-        "subtitle": "涨停/连板/炸板/断板风险四联图 + 涨停/跌停/炸板三池明细",
+        "group": "动量与异动选股",
+        "title": "📊 放量异动（IQR 统计极值）",
+        "subtitle": "近 20 根有成交日线 IQR 统计放量检测（Tukey 二分法 / R-7 线性插值对照）与概念题材聚集",
     },
     "screen": {
-        "group": "情绪与实战",
-        "title": "🔍 自选股 RPS 筛选对比",
-        "subtitle": "导入自选代码池，对比三线红在榜交集与主线题材角色",
+        "group": "动量与异动选股",
+        "title": "🔍 自定义 RPS 筛选",
+        "subtitle": "按自定义 RPS50/120/250 与近高比阈值自由检索全市场个股，并与三线红榜单交叉比对",
     },
     "swing_workbench": {
-        "group": "情绪与实战",
-        "title": "⚔️ EOD Systematic Swing 作战台",
-        "subtitle": "明日交易指令单、活跃持仓半自动记账、样本外回测与三维场景归因",
+        "group": "交易与归因",
+        "title": "⚔️ 明日作战单与账本",
+        "subtitle": "宏观/短线情绪双刹车、ATR 等风险明日交易指令单、活跃持仓半自动记账、样本外回测与三维场景归因",
     },
     "data_mgmt": {
-        "group": "系统与诊断",
+        "group": "系统管理",
         "title": "⚙️ 数据与更新管理",
-        "subtitle": "通达信增量更新、Dragon Feed 同步与 user_vault.db 沉淀库保护",
+        "subtitle": "tdx2db 行情同步、Dragon Feed 同步、各派生数据表增量重算与 user_vault.db 沉淀库保护",
     },
     "sql_console": {
-        "group": "系统与诊断",
-        "title": "🧪 SQL 只读诊断台",
-        "subtitle": "只读查询 DuckDB 主库与沉淀库表结构，支持快捷模板与 CSV 导出",
+        "group": "系统管理",
+        "title": "🗄️ SQL 查询",
+        "subtitle": "本地 DuckDB 只读 SQL 诊断工作台（表结构速查、常用模板、流式行数保护、CSV 导出与个股 K 线联动）",
+    },
+    # 兼容隐藏的旧情绪周期模块路由
+    "sentiment": {
+        "group": "大盘择时",
+        "title": "🔥 情绪周期（旧版隐藏）",
+        "subtitle": "全市场涨跌停/炸板情绪周期与连板高度跟踪",
     },
 }
 
