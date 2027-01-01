@@ -760,7 +760,13 @@ def _render_concept_breadth_tab(con_id: int, db_path: str, open_kline: Callable 
         )
         return
 
-    state: dict[str, Any] = {"date": dates[0], "min_members": 5, "theme": None}
+    state: dict[str, Any] = {"date": dates[0], "min_members": 5, "theme": None, "modal_theme": None}
+
+    members_dialog = ui.dialog()
+    with members_dialog:
+        modal_card = ui.card().classes("w-full p-3 gap-2").style(
+            "width: min(1120px, 95vw); max-width: 96vw; max-height: 92dvh; overflow-y: auto;"
+        )
 
     @ui.refreshable
     def cb_body() -> None:
@@ -777,13 +783,11 @@ def _render_concept_breadth_tab(con_id: int, db_path: str, open_kline: Callable 
             ui.label(f"{sel_d} 暂无满足「成分股数 ≥ {mm}」的概念题材数据。").classes("text-slate-400 py-4")
             return
 
-        with ui.card().classes("ms-card w-full p-3 gap-2"):
-            ui.label(f"概念主线趋势宽度表 — {sel_d}").classes("text-sm font-bold text-slate-700")
-            render_stock_aggrid(snap, height=400, searchable=True, csv_filename=f"concept_breadth_{sel_d}.csv")
-
         themes = snap["概念题材"].tolist()
         if state["theme"] not in themes:
             state["theme"] = themes[0]
+
+        theme_select_ref: dict[str, Any] = {"el": None}
 
         @ui.refreshable
         def series_panel() -> None:
@@ -833,33 +837,105 @@ def _render_concept_breadth_tab(con_id: int, db_path: str, open_kline: Callable 
                         "text-xs text-slate-400"
                     )
 
+        def _render_members_modal_content(th: str) -> None:
+            modal_card.clear()
+            cur_idx = themes.index(th) if th in themes else -1
             mem_df = _load_concept_members(con_id, db_path, th, sel_d)
-            ui.label(f"🔍 「{th}」当日成分股明细（{sel_d} · 按成交额降序，核验来源与单票权重）").classes(
-                "text-xs font-bold text-slate-700 pt-2"
-            )
-            if mem_df.empty:
-                ui.label(f"{sel_d} 暂无「{th}」有效成分股明细。").classes("text-xs text-slate-400")
-            else:
-                click_fn = (lambda sym, nm, slist: open_kline(sym, nm, sel_d, stock_list=slist)) if open_kline else None
-                safe_th = str(th).replace("/", "_").replace("\\", "_")
-                render_stock_aggrid(
-                    mem_df,
-                    on_stock_click=click_fn,
-                    height=340,
-                    searchable=True,
-                    csv_filename=f"concept_members_{safe_th}_{sel_d}.csv",
-                )
+
+            with modal_card:
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                        ui.label(f"🔍 {th}").classes("text-base font-bold text-slate-800")
+                        ui.badge(str(sel_d), color="blue-grey-2").classes("text-slate-700 font-medium")
+                        if cur_idx >= 0:
+                            ui.label(f"{cur_idx + 1} / {len(themes)}").classes("text-xs text-slate-400")
+                    with ui.row().classes("items-center gap-1"):
+                        if cur_idx >= 0 and len(themes) > 1:
+                            prev_th = themes[(cur_idx - 1) % len(themes)]
+                            next_th = themes[(cur_idx + 1) % len(themes)]
+                            ui.button(
+                                icon="chevron_left",
+                                on_click=lambda t=prev_th: _open_theme_modal(t, sync_series=True),
+                            ).props("flat round dense size=sm").tooltip(f"上一题材：{prev_th}")
+                            ui.button(
+                                icon="chevron_right",
+                                on_click=lambda t=next_th: _open_theme_modal(t, sync_series=True),
+                            ).props("flat round dense size=sm").tooltip(f"下一题材：{next_th}")
+                        ui.button(icon="close", on_click=members_dialog.close).props("flat round dense size=sm")
+
+                if mem_df.empty:
+                    ui.label(f"{sel_d} 暂无「{th}」有效成分股明细。").classes("text-sm text-slate-400 py-6")
+                else:
+                    n_cnt = len(mem_df)
+                    amt_sum = float(pd.to_numeric(mem_df["成交额亿"], errors="coerce").fillna(0.0).sum()) if "成交额亿" in mem_df.columns else 0.0
+                    pct_s = pd.to_numeric(mem_df["涨跌幅%"], errors="coerce") if "涨跌幅%" in mem_df.columns else pd.Series(dtype=float)
+                    red_pct = float((pct_s > 0).mean() * 100.0) if len(pct_s.dropna()) else 0.0
+                    ma20_pct = float((mem_df["站上MA20"] == "✓").mean() * 100.0) if "站上MA20" in mem_df.columns else 0.0
+                    ma50_pct = float((mem_df["站上MA50"] == "✓").mean() * 100.0) if "站上MA50" in mem_df.columns else 0.0
+
+                    with ui.row().classes("w-full items-center gap-3 flex-wrap bg-slate-50 rounded-md px-3 py-1.5 text-xs text-slate-600"):
+                        ui.label(f"成分股 {n_cnt} 只").classes("font-semibold text-slate-800")
+                        ui.label(f"合计成交 {amt_sum:.1f} 亿")
+                        ui.label(f"红盘率 {red_pct:.1f}%")
+                        ui.label(f"MA20+ {ma20_pct:.1f}%")
+                        ui.label(f"MA50+ {ma50_pct:.1f}%")
+
+                    click_fn = (lambda sym, nm, slist: open_kline(sym, nm, sel_d, stock_list=slist)) if open_kline else None
+                    safe_th = str(th).replace("/", "_").replace("\\", "_")
+                    render_stock_aggrid(
+                        mem_df,
+                        on_stock_click=click_fn,
+                        height=480,
+                        searchable=True,
+                        csv_filename=f"concept_members_{safe_th}_{sel_d}.csv",
+                    )
+
+        def _open_theme_modal(th: str, sync_series: bool = True) -> None:
+            t = str(th or "").strip()
+            if not t:
+                return
+            state["modal_theme"] = t
+            if sync_series and t in themes and state["theme"] != t:
+                state["theme"] = t
+                if theme_select_ref["el"] is not None:
+                    theme_select_ref["el"].set_value(t)
+                series_panel.refresh()
+            _render_members_modal_content(t)
+            members_dialog.open()
+
+        def _on_table_theme_click(row: dict[str, Any]) -> None:
+            th = str(row.get("概念题材") or "").strip()
+            if th:
+                _open_theme_modal(th, sync_series=True)
 
         with ui.card().classes("ms-card w-full p-3 gap-2"):
-            with ui.row().classes("w-full items-center gap-3"):
+            ui.label(f"概念主线趋势宽度表 — {sel_d}").classes("text-sm font-bold text-slate-700")
+            render_stock_aggrid(
+                snap,
+                on_cell_click=_on_table_theme_click,
+                click_cols={"概念题材"},
+                click_hint="💡 点击「概念题材」弹窗查看成分股与 K 线",
+                height=420,
+                searchable=True,
+                csv_filename=f"concept_breadth_{sel_d}.csv",
+            )
+
+        with ui.card().classes("ms-card w-full p-3 gap-2"):
+            with ui.row().classes("w-full items-center gap-3 flex-wrap"):
                 ui.label("单概念近 60 日宽度与资金趋势").classes("text-sm font-bold text-slate-700")
-                ui.select(
+                sel_el = ui.select(
                     options=themes,
                     value=state["theme"],
                     label="选择概念题材",
                     with_input=True,
-                    on_change=lambda e: (state.__setitem__("theme", e.value), series_panel.refresh()) if e.value else None,
+                    on_change=lambda e: (state.__setitem__("theme", e.value), series_panel.refresh()) if e.value and e.value != state["theme"] else None,
                 ).props("dense outlined options-dense").classes("w-60")
+                theme_select_ref["el"] = sel_el
+                ui.button(
+                    "查看成分股明细",
+                    icon="list_alt",
+                    on_click=lambda: _open_theme_modal(str(state["theme"] or ""), sync_series=False),
+                ).props("outline dense size=sm color=primary")
             series_panel()
 
     cb_body()

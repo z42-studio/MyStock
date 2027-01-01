@@ -829,7 +829,7 @@ def _df_to_records(df: pd.DataFrame) -> list[dict[str, Any]]:
 
 
 _SIGNED_COLS = frozenset({
-    "涨跌幅", "实现盈亏(元)", "实现R", "期望R", "expectancy_r",
+    "涨跌幅", "涨跌幅%", "实现盈亏(元)", "实现R", "期望R", "expectancy_r",
     "NH-NL%", "当日涨跌幅%", "预估250日NH-NL%", "昨涨停今收益",
     "后5日%", "后20日%", "后60日%",
 })
@@ -837,8 +837,13 @@ _CODE_COLS = frozenset({"代码", "symbol"})
 _NAME_COLS = frozenset({"名称", "name"})
 
 
-def _build_col_defs(df: pd.DataFrame, clickable: bool = True) -> list[dict[str, Any]]:
+def _build_col_defs(
+    df: pd.DataFrame,
+    clickable: bool = True,
+    link_cols: set[str] | None = None,
+) -> list[dict[str, Any]]:
     col_defs: list[dict[str, Any]] = []
+    extra_links = link_cols or set()
     for col in df.columns:
         c_str = str(col)
         cd: dict[str, Any] = {
@@ -856,6 +861,10 @@ def _build_col_defs(df: pd.DataFrame, clickable: bool = True) -> list[dict[str, 
         elif clickable and c_str in _NAME_COLS:
             cd["pinned"] = "left"
             cd["width"] = 102
+            cd["cellClass"] = "ms-cell-link"
+        elif c_str in extra_links:
+            cd["pinned"] = "left"
+            cd["minWidth"] = 136
             cd["cellClass"] = "ms-cell-link"
         elif c_str in _SIGNED_COLS:
             cd["width"] = 98
@@ -885,11 +894,14 @@ def render_stock_aggrid(
     df: pd.DataFrame,
     *,
     on_stock_click: Callable[[str, str, list[tuple[str, str]]], Any] | None = None,
+    on_cell_click: Callable[[dict[str, Any]], Any] | None = None,
+    click_cols: set[str] | None = None,
+    click_hint: str | None = None,
     height: int = 520,
     searchable: bool = True,
     csv_filename: str | None = None,
 ) -> ui.aggrid | None:
-    """渲染高性能 AG Grid 个股/数据表（支持浏览器本地秒搜、点击代码/名称弹 K 线、一键下载 CSV）。"""
+    """渲染高性能 AG Grid 个股/数据表（支持浏览器本地秒搜、点击代码/名称弹 K 线、自定义列点击与下载 CSV）。"""
     if df is None or df.empty:
         ui.label("暂无数据").classes("text-slate-400 text-sm py-4")
         return None
@@ -898,9 +910,10 @@ def render_stock_aggrid(
     name_col = next((c for c in ("名称", "name") if c in df.columns), None)
     clickable = bool(on_stock_click and sym_col)
     trigger_cols = {c for c in (sym_col, name_col) if c}
+    custom_link_cols = set(click_cols) if (on_cell_click and click_cols) else set()
 
     records = _df_to_records(df)
-    col_defs = _build_col_defs(df, clickable=clickable)
+    col_defs = _build_col_defs(df, clickable=clickable, link_cols=custom_link_cols)
 
     stock_list: list[tuple[str, str]] = []
     if clickable and sym_col:
@@ -914,8 +927,8 @@ def render_stock_aggrid(
 
     grid_ref: dict[str, ui.aggrid | None] = {"grid": None}
 
-    if searchable or csv_filename:
-        with ui.row().classes("w-full items-center justify-between gap-2 mb-1"):
+    if searchable or csv_filename or click_hint:
+        with ui.row().classes("w-full items-center justify-between gap-2 mb-1 flex-wrap"):
             if searchable:
                 ui.input(
                     placeholder="🔍 即时过滤代码 / 名称 / 题材 / 行业...",
@@ -924,11 +937,13 @@ def render_stock_aggrid(
                         if grid_ref["grid"] is not None
                         else None
                     ),
-                ).props("dense outlined clearable").classes("w-80")
+                ).props("dense outlined clearable").classes("w-full sm:w-80")
             else:
                 ui.label(f"共 {len(records)} 条").classes("text-xs text-slate-500")
             with ui.row().classes("items-center gap-2"):
-                if clickable:
+                if click_hint:
+                    ui.label(click_hint).classes("text-xs text-blue-600 font-medium")
+                elif clickable:
                     ui.label("💡 点击代码或名称弹出 K 线").classes("text-xs text-slate-400")
                 ui.label(f"{len(records)} 行").classes("text-xs text-slate-500")
                 if csv_filename:
@@ -1006,6 +1021,17 @@ def render_stock_aggrid(
             on_stock_click(sym, nm, active_list)
 
         grid.on("cellClicked", _on_click)
+    elif on_cell_click:
+        def _on_custom_click(e) -> None:
+            args = e.args or {}
+            col_id = str(args.get("colId") or (args.get("colDef") or {}).get("field") or "")
+            if custom_link_cols and col_id not in custom_link_cols:
+                return
+            row = args.get("data") or {}
+            if row:
+                on_cell_click(row)
+
+        grid.on("cellClicked", _on_custom_click)
 
     return grid
 
