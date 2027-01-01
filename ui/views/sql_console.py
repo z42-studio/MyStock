@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 import pandas as pd
-from nicegui import ui
+from nicegui import run, ui
 
 from ui.components import render_stock_aggrid
 from ui.db_state import _load_latest_trade_date, get_con, ttl_cache
@@ -101,23 +101,40 @@ def render_sql_console(con_id: int, db_path: str, open_kline: Callable) -> None:
             value=state["sql"],
         ).props("outlined rows=6 input-style='font-family: ui-monospace, Consolas, monospace; font-size: 13px;'").classes("w-full")
 
-        def _exec_sql() -> None:
+        exec_btn_ref: dict[str, Any] = {"btn": None, "running": False}
+
+        async def _exec_sql() -> None:
+            if exec_btn_ref["running"]:
+                return
             q = str(sql_box.value or "").strip()
             if not q:
                 ui.notify("请输入 SQL 语句", type="warning")
                 return
+            exec_btn_ref["running"] = True
+            btn = exec_btn_ref["btn"]
+            if btn is not None:
+                btn.set_enabled(False)
+                btn.props("loading")
             try:
-                res = execute_readonly_query(get_con(db_path), q, max_rows=int(state["max_rows"]))
+                max_r = int(state["max_rows"])
+                res = await run.io_bound(
+                    lambda: execute_readonly_query(get_con(db_path), q, max_rows=max_r)
+                )
                 state["result_df"] = res["df"]
                 state["elapsed"] = res.get("elapsed_ms", 0.0)
                 state["error"] = ""
             except Exception as e:
                 state["result_df"] = None
                 state["error"] = str(e)
+            finally:
+                exec_btn_ref["running"] = False
+                if btn is not None:
+                    btn.props(remove="loading")
+                    btn.set_enabled(True)
             result_panel.refresh()
 
         with ui.row().classes("w-full items-center gap-3"):
-            ui.button("▶ 执行查询", on_click=_exec_sql).props("color=primary unelevated")
+            exec_btn_ref["btn"] = ui.button("▶ 执行查询", on_click=_exec_sql).props("color=primary unelevated")
             ui.select(
                 options={100: "上限 100 行", 500: "上限 500 行", 2000: "上限 2000 行", 5000: "上限 5000 行"},
                 value=500,

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 import pandas as pd
-from nicegui import ui
+from nicegui import run, ui
 
 from ui.components import (
     render_date_nav,
@@ -150,20 +150,42 @@ def render_screen(con_id: int, db_path: str, open_kline: Callable) -> None:
         "tab": "on",
         "df": None,
         "df_board_only": pd.DataFrame(),
+        "running": False,
     }
 
-    def _run_query() -> None:
-        state["df"] = load_screen(
-            con_id, db_path, state["date"],
-            float(state["rps50"]), float(state["rps120"]), float(state["rps250"]),
-            float(state["hhv"]), state["mode"],
-        )
-        state["df_board_only"] = load_board_only(
-            con_id, db_path, state["date"],
-            float(state["rps50"]), float(state["rps120"]), float(state["rps250"]),
-            float(state["hhv"]), state["mode"],
-        )
-        results.refresh()
+    query_btn_ref: dict[str, Any] = {"btn": None}
+
+    async def _run_query() -> None:
+        if state["running"]:
+            return
+        state["running"] = True
+        btn = query_btn_ref["btn"]
+        if btn is not None:
+            btn.set_enabled(False)
+            btn.props("loading")
+        try:
+            dt_v = state["date"]
+            r50 = float(state["rps50"])
+            r120 = float(state["rps120"])
+            r250 = float(state["rps250"])
+            hhv_v = float(state["hhv"])
+            mode_v = state["mode"]
+            df_main, df_bo = await run.io_bound(
+                lambda: (
+                    load_screen(con_id, db_path, dt_v, r50, r120, r250, hhv_v, mode_v),
+                    load_board_only(con_id, db_path, dt_v, r50, r120, r250, hhv_v, mode_v),
+                )
+            )
+            state["df"] = df_main
+            state["df_board_only"] = df_bo
+            results.refresh()
+        except Exception as exc:
+            ui.notify(f"筛选执行失败：{exc}", type="negative")
+        finally:
+            state["running"] = False
+            if btn is not None:
+                btn.props(remove="loading")
+                btn.set_enabled(True)
 
     with ui.card().classes("ms-card w-full p-3 gap-3"):
         with ui.row().classes("w-full items-center gap-4 flex-wrap"):
@@ -183,7 +205,7 @@ def render_screen(con_id: int, db_path: str, open_kline: Callable) -> None:
                       on_change=lambda e: state.__setitem__("rps250", e.value or 0.0)).props("dense outlined").classes("w-28")
             ui.number("近高比 ≥", value=0.85, min=0, max=1.0, step=0.01, format="%.2f",
                       on_change=lambda e: state.__setitem__("hhv", e.value or 0.0)).props("dense outlined").classes("w-28")
-            ui.button("🔍 执行筛选", on_click=_run_query).props("color=primary unelevated")
+            query_btn_ref["btn"] = ui.button("🔍 执行筛选", on_click=_run_query).props("color=primary unelevated")
 
     @ui.refreshable
     def results() -> None:

@@ -72,11 +72,39 @@ def render_data_mgmt(
         "running": False,
     }
 
-    def _set_running(val: bool, reason: str = "") -> None:
+    lock_controls: list[Any] = []
+    btn_refs: dict[str, Any] = {}
+    active_btn_ref: dict[str, Any] = {"btn": None}
+
+    def _set_running(val: bool, reason: str = "", active_btn: Any = None) -> None:
         state["running"] = val
         if app_state is not None:
             app_state["dm_running"] = val
             app_state["lock_reason"] = reason
+        if val:
+            active_btn_ref["btn"] = active_btn
+            if active_btn is not None:
+                try:
+                    active_btn.props("loading")
+                except Exception:
+                    pass
+        else:
+            prev_btn = active_btn_ref.get("btn")
+            active_btn_ref["btn"] = None
+            if prev_btn is not None:
+                try:
+                    prev_btn.props(remove="loading")
+                except Exception:
+                    pass
+        seen_ids: set[int] = set()
+        for ctrl in (*lock_controls, *btn_refs.values()):
+            if ctrl is None or id(ctrl) in seen_ids:
+                continue
+            seen_ids.add(id(ctrl))
+            try:
+                ctrl.set_enabled(not val)
+            except Exception:
+                pass
         if refresh_shell:
             refresh_shell()
 
@@ -223,7 +251,7 @@ def render_data_mgmt(
 
         from core.vault import backup_vault
 
-        _set_running(True, "正在全量初始化 tdx2db 行情库")
+        _set_running(True, "正在全量初始化 tdx2db 行情库", active_btn=btn_refs.get("tdx_init"))
         _release_db_connections(cur_db)
         try:
             def _rescue_and_remove() -> str | None:
@@ -260,7 +288,11 @@ def render_data_mgmt(
         if state["running"]:
             return
         py = sys.executable
-        _set_running(True, f"正在执行：{'本项目初始化历史' if mode == 'init' else '日常增量刷新'}")
+        _set_running(
+            True,
+            f"正在执行：{'本项目初始化历史' if mode == 'init' else '日常增量刷新'}",
+            active_btn=btn_refs.get("rps_init" if mode == "init" else "daily"),
+        )
         _release_db_connections(cur_db)
         try:
             ok = True
@@ -295,7 +327,7 @@ def render_data_mgmt(
         import yaml
         from core.dragon_feed import sync_dragon_feed
 
-        _set_running(True, "正在同步 Dragon Feed")
+        _set_running(True, "正在同步 Dragon Feed", active_btn=btn_refs.get("sync_dragon"))
         try:
             cfg_file = Path(repo_root) / "config" / "thresholds.yaml"
             try:
@@ -333,7 +365,7 @@ def render_data_mgmt(
                 value=state["vipdoc"],
                 on_change=lambda e: (state.__setitem__("vipdoc", str(e.value or "").strip()), _save_vipdoc(state["vipdoc"])),
             ).props("dense outlined").classes("flex-1 min-w-[260px]")
-            ui.button(
+            browse_btn = ui.button(
                 "📂 浏览选择目录",
                 on_click=lambda: (browse_state.__setitem__("cur", state["vipdoc"] or _list_drives()[0]), browse_body.refresh(), browse_dlg.open()),
             ).props("outline dense")
@@ -346,7 +378,9 @@ def render_data_mgmt(
                     return
                 confirm_tdx_dlg.open()
 
-            ui.button("🆕 初始化行情（首次全量，删除重建）", on_click=_prompt_tdx_init).props("outline dense color=warning")
+            tdx_init_btn = ui.button("🆕 初始化行情（首次全量，删除重建）", on_click=_prompt_tdx_init).props("outline dense color=warning")
+            btn_refs["tdx_init"] = tdx_init_btn
+            lock_controls.extend([browse_btn, tdx_init_btn])
 
     # ── 2. 本项目数据刷新 & Dragon Feed 同步 ──────────────────────────────
     with ui.card().classes("ms-card w-full p-4 gap-3"):
@@ -361,9 +395,13 @@ def render_data_mgmt(
         ).props("dense")
 
         with ui.row().classes("w-full gap-3 flex-wrap"):
-            ui.button("🔄 日常增量刷新", on_click=lambda: _do_refresh("daily")).props("color=primary unelevated")
-            ui.button("🆕 本项目初始化历史", on_click=lambda: None if state["running"] else confirm_rps_dlg.open()).props("outline color=warning")
-            ui.button("🐉 同步 Dragon Feed", on_click=_do_sync_dragon).props("outline color=primary")
+            daily_btn = ui.button("🔄 日常增量刷新", on_click=lambda: _do_refresh("daily")).props("color=primary unelevated")
+            rps_init_btn = ui.button("🆕 本项目初始化历史", on_click=lambda: None if state["running"] else confirm_rps_dlg.open()).props("outline color=warning")
+            sync_dragon_btn = ui.button("🐉 同步 Dragon Feed", on_click=_do_sync_dragon).props("outline color=primary")
+            btn_refs["daily"] = daily_btn
+            btn_refs["rps_init"] = rps_init_btn
+            btn_refs["sync_dragon"] = sync_dragon_btn
+            lock_controls.extend([daily_btn, rps_init_btn, sync_dragon_btn])
 
         @ui.refreshable
         def feed_status_view() -> None:
@@ -412,34 +450,49 @@ def render_data_mgmt(
                     ).classes("text-xs text-slate-500")
                     if os.path.exists(cur_db):
                         async def _do_split_vault() -> None:
+                            if state["running"]:
+                                return
                             from core.db import init_tables
+                            _set_running(True, "正在拆分迁移旧库沉淀数据", active_btn=btn_refs.get("split_vault"))
                             try:
                                 await run.io_bound(lambda: _run_db_write(cur_db, lambda wcon: init_tables(wcon)))
                                 ui.notify("已完成旧库沉淀数据拆分迁移至 user_vault.db", type="positive")
-                                vault_status_view.refresh()
                             except Exception as exc:
                                 ui.notify(f"拆分迁移失败：{exc}", type="negative")
+                            finally:
+                                _set_running(False)
+                                vault_status_view.refresh()
 
-                        ui.button("🔄 立即拆分迁移旧库沉淀数据", on_click=_do_split_vault).props("outline dense size=sm color=primary")
+                        split_btn = ui.button("🔄 立即拆分迁移旧库沉淀数据", on_click=_do_split_vault).props("outline dense size=sm color=primary")
+                        btn_refs["split_vault"] = split_btn
+                        split_btn.set_enabled(not state["running"])
 
         vault_status_view()
 
         async def _do_backup() -> None:
+            if state["running"]:
+                return
             from core.vault import backup_vault
+            _set_running(True, "正在备份沉淀库", active_btn=btn_refs.get("backup"))
             try:
                 _release_db_connections(cur_db)
                 bak = await run.io_bound(lambda: backup_vault(cur_db, keep=7))
                 if bak:
                     ui.notify(f"沉淀库已备份至：{bak}（自动保留最近 7 份）", type="positive")
                     _open_and_log(f"[vault] backup -> {bak}")
-                    vault_status_view.refresh()
                 else:
                     ui.notify("沉淀库尚未创建，无需备份", type="info")
             except Exception as exc:
                 ui.notify(f"备份失败：{exc}", type="negative")
+            finally:
+                _set_running(False)
+                vault_status_view.refresh()
 
         async def _do_export(fmt: str) -> None:
+            if state["running"]:
+                return
             from core.vault import export_vault_archive
+            _set_running(True, f"正在导出 {fmt.upper()} 归档", active_btn=btn_refs.get(f"export_{fmt}"))
             try:
                 _release_db_connections(cur_db)
                 res = await run.io_bound(lambda: export_vault_archive(cur_db, fmt=fmt))
@@ -447,11 +500,17 @@ def render_data_mgmt(
                 _open_and_log(f"[vault] export ({fmt}) -> {res.get('out_dir')}")
             except Exception as exc:
                 ui.notify(f"导出 {fmt.upper()} 失败：{exc}", type="negative")
+            finally:
+                _set_running(False)
 
         with ui.row().classes("gap-3 flex-wrap"):
-            ui.button("💾 立即备份沉淀库", on_click=_do_backup).props("outline dense color=primary")
-            ui.button("📦 导出标准 CSV 归档", on_click=lambda: _do_export("csv")).props("outline dense")
-            ui.button("📦 导出标准 Parquet 归档", on_click=lambda: _do_export("parquet")).props("outline dense")
+            backup_btn = ui.button("💾 立即备份沉淀库", on_click=_do_backup).props("outline dense color=primary")
+            export_csv_btn = ui.button("📦 导出标准 CSV 归档", on_click=lambda: _do_export("csv")).props("outline dense")
+            export_pq_btn = ui.button("📦 导出标准 Parquet 归档", on_click=lambda: _do_export("parquet")).props("outline dense")
+            btn_refs["backup"] = backup_btn
+            btn_refs["export_csv"] = export_csv_btn
+            btn_refs["export_parquet"] = export_pq_btn
+            lock_controls.extend([backup_btn, export_csv_btn, export_pq_btn])
 
     log_exp = ui.expansion("📜 任务执行日志终端（执行任务时自动展开）", value=False).classes("ms-card w-full")
     log_ref["exp"] = log_exp

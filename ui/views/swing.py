@@ -248,11 +248,34 @@ def render_swing_workbench(
         "min_n": 5,
     }
 
-    def _set_running(val: bool, reason: str = "") -> None:
+    lock_controls: list[Any] = []
+    active_btn_ref: dict[str, Any] = {"btn": None}
+
+    def _set_running(val: bool, reason: str = "", active_btn: Any = None) -> None:
         state["running"] = val
         if app_state is not None:
             app_state["sw_running"] = val
             app_state["lock_reason"] = reason
+        if val:
+            active_btn_ref["btn"] = active_btn
+            if active_btn is not None:
+                try:
+                    active_btn.props("loading")
+                except Exception:
+                    pass
+        else:
+            prev_btn = active_btn_ref.get("btn")
+            active_btn_ref["btn"] = None
+            if prev_btn is not None:
+                try:
+                    prev_btn.props(remove="loading")
+                except Exception:
+                    pass
+        for ctrl in list(lock_controls):
+            try:
+                ctrl.set_enabled(not val)
+            except Exception:
+                pass
         if refresh_shell:
             refresh_shell()
 
@@ -266,18 +289,31 @@ def render_swing_workbench(
             "text-xs text-slate-500"
         )
 
-    render_view_tabs(
-        {
-            "orders": "📋 明日交易指令单",
-            "pos": "💼 活跃持仓与半自动记账",
-            "attr": "📊 实盘归因与回测成绩单",
-        },
-        value=state["tab"],
-        on_change=lambda v: (state.__setitem__("tab", v), body.refresh()),
-    )
+    @ui.refreshable
+    def tabs_bar() -> None:
+        def _on_tab(v: str) -> None:
+            if state["running"]:
+                ui.notify("任务执行中，暂不可切换标签", type="warning")
+                tabs_bar.refresh()
+                return
+            state["tab"] = v
+            body.refresh()
+
+        render_view_tabs(
+            {
+                "orders": "📋 明日交易指令单",
+                "pos": "💼 活跃持仓与半自动记账",
+                "attr": "📊 实盘归因与回测成绩单",
+            },
+            value=state["tab"],
+            on_change=_on_tab,
+        )
+
+    tabs_bar()
 
     @ui.refreshable
     def body() -> None:
+        lock_controls.clear()
         as_of = state["as_of"]
         orders_df = _load_swing_orders_cached(con_id, db_path, as_of)
         order_meta_by_sym: dict[str, dict[str, str]] = {}
@@ -297,10 +333,12 @@ def render_swing_workbench(
 
         # ── Tab 1: 明日交易指令单 ──────────────────────────────────────────
         if state["tab"] == "orders":
+            gen_btn_ref: dict[str, Any] = {"btn": None}
+
             async def _gen_orders() -> None:
                 if state["running"]:
                     return
-                _set_running(True, "正在生成明日交易指令单")
+                _set_running(True, "正在生成明日交易指令单", active_btn=gen_btn_ref["btn"])
                 try:
                     t0 = time.perf_counter()
                     eq_val = float(state["equity"] or live_cfg.get("account_equity_yuan", 500_000.0))
@@ -332,13 +370,13 @@ def render_swing_workbench(
 
             with ui.card().classes("ms-card w-full p-3 gap-2"):
                 with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-                    ui.select(
+                    as_of_sel = ui.select(
                         options=recent_dts,
                         value=as_of,
                         label="依据收盘日",
                         on_change=lambda e: (state.__setitem__("as_of", e.value), body.refresh()) if e.value else None,
                     ).props("dense outlined options-dense").classes("w-44")
-                    ui.number(
+                    eq_num = ui.number(
                         "账户总权益（元）",
                         value=state["equity"],
                         min=50_000.0,
@@ -347,7 +385,11 @@ def render_swing_workbench(
                         format="%.0f",
                         on_change=lambda e: state.__setitem__("equity", float(e.value or 500_000.0)),
                     ).props("dense outlined").classes("w-44")
-                    ui.button("⚡ 生成 / 刷新明日指令单", on_click=_gen_orders).props("color=primary unelevated").set_enabled(not state["running"])
+                    gen_btn = ui.button("⚡ 生成 / 刷新明日指令单", on_click=_gen_orders).props("color=primary unelevated")
+                    gen_btn_ref["btn"] = gen_btn
+                    for _c in (as_of_sel, eq_num, gen_btn):
+                        _c.set_enabled(not state["running"])
+                        lock_controls.append(_c)
 
                 reg = state["last_regime"]
                 if isinstance(reg, dict):
@@ -397,42 +439,58 @@ def render_swing_workbench(
                             q_sh.set_value(max(100, int(rr["建议股数"])) if pd.notna(rr["建议股数"]) and int(rr["建议股数"]) >= 100 else 100)
 
                         q_sel.on_value_change(_on_qsel)
+                        qbuy_btn_ref: dict[str, Any] = {"btn": None}
 
-                        def _do_qbuy() -> None:
+                        async def _do_qbuy() -> None:
+                            if state["running"]:
+                                return
                             rr = buy_rows.iloc[int(q_sel_state["idx"])]
                             q_sym = str(rr["代码"]).strip()
                             d_s = str(q_dt.value or latest_dt).strip()[:10]
                             q_tid = f"OS-{d_s.replace('-', '')}-{q_sym}"
                             def_stop = float(rr["止损保护价"]) if pd.notna(rr["止损保护价"]) and float(rr["止损保护价"]) > 0 else None
                             plan_px = float(rr["T日收盘"]) if pd.notna(rr["T日收盘"]) and float(rr["T日收盘"]) > 0 else float(q_px.value)
+                            sh_v = int(q_sh.value)
+                            px_v = float(q_px.value)
+                            _set_running(True, f"正在记入买入 {q_sym}", active_btn=qbuy_btn_ref["btn"])
+                            need_refresh = False
                             try:
-                                res = _run_db_write(
-                                    db_path,
-                                    lambda wcon: record_buy_fill(
-                                        wcon,
-                                        trade_date=d_s,
-                                        symbol=q_sym,
-                                        name=str(rr["名称"] or ""),
-                                        shares=int(q_sh.value),
-                                        actual_fill_price=float(q_px.value),
-                                        planned_price=plan_px,
-                                        init_stop_bfq=def_stop,
-                                        primary_theme=str(rr["主线题材"] or ""),
-                                        entry_strategy=str(rr["_strategy"] or ""),
-                                        trade_id=q_tid,
-                                        theme_stage_group=str(rr["_theme_stage_group"] or "UNMAPPED"),
-                                        role_group=str(rr["_role_group"] or "UNMAPPED"),
-                                    ),
+                                res = await run.io_bound(
+                                    lambda: _run_db_write(
+                                        db_path,
+                                        lambda wcon: record_buy_fill(
+                                            wcon,
+                                            trade_date=d_s,
+                                            symbol=q_sym,
+                                            name=str(rr["名称"] or ""),
+                                            shares=sh_v,
+                                            actual_fill_price=px_v,
+                                            planned_price=plan_px,
+                                            init_stop_bfq=def_stop,
+                                            primary_theme=str(rr["主线题材"] or ""),
+                                            entry_strategy=str(rr["_strategy"] or ""),
+                                            trade_id=q_tid,
+                                            theme_stage_group=str(rr["_theme_stage_group"] or "UNMAPPED"),
+                                            role_group=str(rr["_role_group"] or "UNMAPPED"),
+                                        ),
+                                    )
                                 )
                                 if res.get("skipped_duplicate"):
                                     ui.notify(f"该指令单买入已记录（{q_tid}），已自动跳过重复记账。", type="warning")
                                 else:
-                                    ui.notify(f"已记入买入 {q_sym} {int(q_sh.value)} 股 @ {float(q_px.value):.2f}", type="positive")
-                                    body.refresh()
+                                    ui.notify(f"已记入买入 {q_sym} {sh_v} 股 @ {px_v:.2f}", type="positive")
+                                    need_refresh = True
                             except Exception as exc:
                                 ui.notify(f"一键记账失败：{exc}", type="negative")
+                            finally:
+                                _set_running(False)
+                                if need_refresh:
+                                    body.refresh()
 
-                        ui.button("✅ 一键记入买入", on_click=_do_qbuy).props("color=positive unelevated")
+                        qbuy_btn = ui.button("✅ 一键记入买入", on_click=_do_qbuy).props("color=positive unelevated")
+                        qbuy_btn_ref["btn"] = qbuy_btn
+                        qbuy_btn.set_enabled(not state["running"])
+                        lock_controls.append(qbuy_btn)
 
         # ── Tab 2: 活跃持仓与半自动记账 ──────────────────────────────────
         elif state["tab"] == "pos":
@@ -460,41 +518,61 @@ def render_swing_workbench(
                         b_stop = ui.number("初始止损价", value=9.3, min=0.01, step=0.1, format="%.2f").props("dense outlined").classes("flex-1")
                     b_th = ui.input("主线题材（可选）").props("dense outlined").classes("w-full")
 
-                    def _do_buy() -> None:
+                    buy_btn_ref: dict[str, Any] = {"btn": None}
+
+                    async def _do_buy() -> None:
+                        if state["running"]:
+                            return
                         sym_c = str(b_sym.value or "").strip()
                         if not sym_c:
                             ui.notify("请填写股票代码", type="warning")
                             return
                         d_s = str(b_dt.value or latest_dt).strip()[:10]
                         matched = order_meta_by_sym.get(sym_c.lower()) or (order_meta_by_sym.get(sym_c[-6:]) if len(sym_c) >= 6 else None) or {}
-                        b_tid = f"UI-B-{d_s.replace('-', '')}-{sym_c}-{int(b_sh.value)}-{float(b_px.value):.4f}"
+                        sh_v = int(b_sh.value)
+                        px_v = float(b_px.value)
+                        stop_v = float(b_stop.value)
+                        nm_v = str(b_nm.value or "").strip()
+                        th_v = str(b_th.value or "").strip() or matched.get("primary_theme", "")
+                        b_tid = f"UI-B-{d_s.replace('-', '')}-{sym_c}-{sh_v}-{px_v:.4f}"
+                        _set_running(True, f"正在记入买入 {sym_c}", active_btn=buy_btn_ref["btn"])
+                        need_refresh = False
                         try:
-                            res = _run_db_write(
-                                db_path,
-                                lambda wcon: record_buy_fill(
-                                    wcon,
-                                    trade_date=d_s,
-                                    symbol=sym_c,
-                                    name=str(b_nm.value or "").strip(),
-                                    shares=int(b_sh.value),
-                                    actual_fill_price=float(b_px.value),
-                                    init_stop_bfq=float(b_stop.value),
-                                    primary_theme=str(b_th.value or "").strip() or matched.get("primary_theme", ""),
-                                    entry_strategy=matched.get("strategy", ""),
-                                    trade_id=b_tid,
-                                    theme_stage_group=matched.get("theme_stage_group", "UNMAPPED"),
-                                    role_group=matched.get("role_group", "UNMAPPED"),
-                                ),
+                            res = await run.io_bound(
+                                lambda: _run_db_write(
+                                    db_path,
+                                    lambda wcon: record_buy_fill(
+                                        wcon,
+                                        trade_date=d_s,
+                                        symbol=sym_c,
+                                        name=nm_v,
+                                        shares=sh_v,
+                                        actual_fill_price=px_v,
+                                        init_stop_bfq=stop_v,
+                                        primary_theme=th_v,
+                                        entry_strategy=matched.get("strategy", ""),
+                                        trade_id=b_tid,
+                                        theme_stage_group=matched.get("theme_stage_group", "UNMAPPED"),
+                                        role_group=matched.get("role_group", "UNMAPPED"),
+                                    ),
+                                )
                             )
                             if res.get("skipped_duplicate"):
                                 ui.notify(f"相同买入成交已记录（{b_tid}），已自动跳过重复记账。", type="warning")
                             else:
-                                ui.notify(f"已记入买入 {sym_c} {int(b_sh.value)} 股 @ {float(b_px.value):.2f}", type="positive")
-                                body.refresh()
+                                ui.notify(f"已记入买入 {sym_c} {sh_v} 股 @ {px_v:.2f}", type="positive")
+                                need_refresh = True
                         except Exception as exc:
                             ui.notify(f"记账失败：{exc}", type="negative")
+                        finally:
+                            _set_running(False)
+                            if need_refresh:
+                                body.refresh()
 
-                    ui.button("确认记入买入", on_click=_do_buy).props("color=positive unelevated").classes("w-full")
+                    buy_btn = ui.button("确认记入买入", on_click=_do_buy).props("color=positive unelevated").classes("w-full")
+                    buy_btn_ref["btn"] = buy_btn
+                    buy_btn.set_enabled(not state["running"])
+                    lock_controls.append(buy_btn)
 
                 # 录入卖出 + 移损 + 净值
                 with ui.column().classes("gap-3"):
@@ -511,25 +589,36 @@ def render_swing_workbench(
                                 value="MANUAL", label="出场原因",
                             ).props("dense outlined options-dense").classes("flex-1")
 
-                        def _do_sell() -> None:
+                        sell_btn_ref: dict[str, Any] = {"btn": None}
+
+                        async def _do_sell() -> None:
+                            if state["running"]:
+                                return
                             sym_c = str(s_sym.value or "").strip()
                             if not sym_c:
                                 ui.notify("请填写股票代码", type="warning")
                                 return
                             d_s = str(s_dt.value or latest_dt).strip()[:10]
-                            s_tid = f"UI-S-{d_s.replace('-', '')}-{sym_c}-{int(s_sh.value)}-{float(s_px.value):.4f}"
+                            sh_v = int(s_sh.value)
+                            px_v = float(s_px.value)
+                            rsn_v = str(s_rsn.value or "MANUAL")
+                            s_tid = f"UI-S-{d_s.replace('-', '')}-{sym_c}-{sh_v}-{px_v:.4f}"
+                            _set_running(True, f"正在记入卖出 {sym_c}", active_btn=sell_btn_ref["btn"])
+                            need_refresh = False
                             try:
-                                res = _run_db_write(
-                                    db_path,
-                                    lambda wcon: record_sell_fill(
-                                        wcon,
-                                        trade_date=d_s,
-                                        symbol=sym_c,
-                                        shares=int(s_sh.value),
-                                        actual_fill_price=float(s_px.value),
-                                        exit_reason=str(s_rsn.value or "MANUAL"),
-                                        trade_id=s_tid,
-                                    ),
+                                res = await run.io_bound(
+                                    lambda: _run_db_write(
+                                        db_path,
+                                        lambda wcon: record_sell_fill(
+                                            wcon,
+                                            trade_date=d_s,
+                                            symbol=sym_c,
+                                            shares=sh_v,
+                                            actual_fill_price=px_v,
+                                            exit_reason=rsn_v,
+                                            trade_id=s_tid,
+                                        ),
+                                    )
                                 )
                                 if res.get("skipped_duplicate"):
                                     ui.notify(f"相同卖出成交已记录（{s_tid}），已自动跳过重复记账。", type="warning")
@@ -538,11 +627,18 @@ def render_swing_workbench(
                                         f"已记入卖出 {sym_c}，净盈亏 {res['realized_pnl_yuan']:+.2f} 元（R={res['realized_r']}）",
                                         type="positive",
                                     )
-                                    body.refresh()
+                                    need_refresh = True
                             except Exception as exc:
                                 ui.notify(f"记账失败：{exc}", type="negative")
+                            finally:
+                                _set_running(False)
+                                if need_refresh:
+                                    body.refresh()
 
-                        ui.button("确认记入卖出", on_click=_do_sell).props("color=negative unelevated").classes("w-full")
+                        sell_btn = ui.button("确认记入卖出", on_click=_do_sell).props("color=negative unelevated").classes("w-full")
+                        sell_btn_ref["btn"] = sell_btn
+                        sell_btn.set_enabled(not state["running"])
+                        lock_controls.append(sell_btn)
 
                     with ui.card().classes("ms-card w-full p-3 gap-2"):
                         ui.label("✏️ 移损 / 领头羊锁仓 & 净值快照").classes("text-xs font-bold text-slate-600")
@@ -551,45 +647,79 @@ def render_swing_workbench(
                             u_stop = ui.number("新止损价", value=10.0, min=0.01, step=0.1, format="%.2f").props("dense outlined").classes("w-28")
                             u_lead = ui.checkbox("锁仓", value=False).props("dense")
 
-                            def _do_stop() -> None:
-                                if not str(u_sym.value or "").strip():
+                            stop_btn_ref: dict[str, Any] = {"btn": None}
+
+                            async def _do_stop() -> None:
+                                if state["running"]:
+                                    return
+                                sym_u = str(u_sym.value or "").strip()
+                                if not sym_u:
                                     ui.notify("请填写代码", type="warning")
                                     return
+                                stop_v = float(u_stop.value)
+                                lead_v = bool(u_lead.value)
+                                _set_running(True, f"正在更新止损 {sym_u}", active_btn=stop_btn_ref["btn"])
+                                need_refresh = False
                                 try:
-                                    _run_db_write(
-                                        db_path,
-                                        lambda wcon: update_position_stop(
-                                            wcon,
-                                            str(u_sym.value).strip(),
-                                            float(u_stop.value),
-                                            is_leader_mode=bool(u_lead.value),
-                                            updated_date=latest_dt,
-                                        ),
+                                    await run.io_bound(
+                                        lambda: _run_db_write(
+                                            db_path,
+                                            lambda wcon: update_position_stop(
+                                                wcon,
+                                                sym_u,
+                                                stop_v,
+                                                is_leader_mode=lead_v,
+                                                updated_date=latest_dt,
+                                            ),
+                                        )
                                     )
                                     ui.notify("止损已更新", type="positive")
-                                    body.refresh()
+                                    need_refresh = True
                                 except Exception as exc:
                                     ui.notify(f"更新失败：{exc}", type="negative")
+                                finally:
+                                    _set_running(False)
+                                    if need_refresh:
+                                        body.refresh()
 
-                            ui.button("更新止损", on_click=_do_stop).props("outline dense color=primary")
+                            stop_btn = ui.button("更新止损", on_click=_do_stop).props("outline dense color=primary")
+                            stop_btn_ref["btn"] = stop_btn
+                            stop_btn.set_enabled(not state["running"])
+                            lock_controls.append(stop_btn)
 
                         with ui.row().classes("w-full items-center gap-2"):
                             n_dt = ui.input("净值快照日", value=latest_dt).props("dense outlined").classes("w-36")
                             n_cash = ui.number("收盘可用现金(元)", value=float(state["equity"]), step=10000).props("dense outlined").classes("flex-1")
 
-                            def _do_nav() -> None:
+                            nav_btn_ref: dict[str, Any] = {"btn": None}
+
+                            async def _do_nav() -> None:
+                                if state["running"]:
+                                    return
                                 d_s = str(n_dt.value or latest_dt).strip()[:10]
+                                cash_v = float(n_cash.value)
+                                _set_running(True, f"正在记录 {d_s} 净值", active_btn=nav_btn_ref["btn"])
+                                need_refresh = False
                                 try:
-                                    snap = _run_db_write(
-                                        db_path,
-                                        lambda wcon: snapshot_daily_nav(wcon, d_s, cash_yuan=float(n_cash.value)),
+                                    snap = await run.io_bound(
+                                        lambda: _run_db_write(
+                                            db_path,
+                                            lambda wcon: snapshot_daily_nav(wcon, d_s, cash_yuan=cash_v),
+                                        )
                                     )
                                     ui.notify(f"净值已记录：总权益 {snap['equity_yuan']:,.2f} 元，回撤 {snap['drawdown_pct']*100:.2f}%", type="positive")
-                                    body.refresh()
+                                    need_refresh = True
                                 except Exception as exc:
                                     ui.notify(f"记录净值失败：{exc}", type="negative")
+                                finally:
+                                    _set_running(False)
+                                    if need_refresh:
+                                        body.refresh()
 
-                            ui.button("📸 记录净值", on_click=_do_nav).props("outline dense")
+                            nav_btn = ui.button("📸 记录净值", on_click=_do_nav).props("outline dense")
+                            nav_btn_ref["btn"] = nav_btn
+                            nav_btn.set_enabled(not state["running"])
+                            lock_controls.append(nav_btn)
 
         # ── Tab 3: 实盘归因、回测运行与三维场景归因 ──────────────────────
         else:
@@ -608,10 +738,12 @@ def render_swing_workbench(
             ])
 
             # 样本外回测运行区
+            bt_btn_ref: dict[str, Any] = {"btn": None}
+
             async def _run_bt() -> None:
                 if state["running"]:
                     return
-                _set_running(True, "正在运行 T+1 样本外回测")
+                _set_running(True, "正在运行 T+1 样本外回测", active_btn=bt_btn_ref["btn"])
                 bt_prog.set_visibility(True)
                 bt_prog.set_value(0.02)
                 bt_status.set_text("⏳ 正在准备 T+1 样本外回测...")
@@ -670,15 +802,19 @@ def render_swing_workbench(
             with ui.card().classes("ms-card w-full p-3 gap-2"):
                 ui.label("🧪 样本外回测成绩单（strategy_eval_summary）").classes("text-sm font-bold text-slate-700")
                 with ui.row().classes("w-full items-end gap-3 flex-wrap"):
-                    ui.input("起始日期（留空=全量）", value=state["bt_start"],
+                    bt_start_in = ui.input("起始日期（留空=全量）", value=state["bt_start"],
                              on_change=lambda e: state.__setitem__("bt_start", e.value)).props("dense outlined").classes("w-44")
-                    ui.input("IS/OOS 切分日", value=state["bt_split"],
+                    bt_split_in = ui.input("IS/OOS 切分日", value=state["bt_split"],
                              on_change=lambda e: state.__setitem__("bt_split", e.value)).props("dense outlined").classes("w-36")
-                    ui.select(["price_only", "dragon_ab"], value=state["bt_mode"], label="回测模式",
+                    bt_mode_sel = ui.select(["price_only", "dragon_ab"], value=state["bt_mode"], label="回测模式",
                               on_change=lambda e: state.__setitem__("bt_mode", e.value)).props("dense outlined options-dense").classes("w-36")
-                    ui.checkbox("启用中线牛熊开关", value=state["bt_regime_gate"],
+                    bt_gate_cb = ui.checkbox("启用中线牛熊开关", value=state["bt_regime_gate"],
                                 on_change=lambda e: state.__setitem__("bt_regime_gate", bool(e.value))).props("dense")
-                    ui.button("🧪 运行样本外回测", on_click=_run_bt).props("color=primary unelevated").set_enabled(not state["running"])
+                    bt_btn = ui.button("🧪 运行样本外回测", on_click=_run_bt).props("color=primary unelevated")
+                    bt_btn_ref["btn"] = bt_btn
+                    for _c in (bt_start_in, bt_split_in, bt_mode_sel, bt_gate_cb, bt_btn):
+                        _c.set_enabled(not state["running"])
+                        lock_controls.append(_c)
                 bt_prog = ui.linear_progress(value=0.0, show_value=False).props("rounded color=primary").classes("w-full")
                 bt_prog.set_visibility(False)
                 bt_status = ui.label(state["last_bt_msg"]).classes("text-xs text-slate-600")
