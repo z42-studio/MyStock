@@ -25,6 +25,8 @@ _DB_LOCK = threading.RLock()
 _RO_CONNS: dict[str, duckdb.DuckDBPyConnection] = {}
 _CACHE_LOCK = threading.RLock()
 _CACHES: list[dict[Any, tuple[float, Any]]] = []
+_CACHE_EPOCH: int = 0
+_TABLE_COLS_CACHE: dict[tuple[int, str], set[str]] = {}
 
 
 def ttl_cache(ttl: float = 300.0):
@@ -34,9 +36,15 @@ def ttl_cache(ttl: float = 300.0):
         with _CACHE_LOCK:
             _CACHES.append(store)
 
+        def _is_cached(*args, **kwargs) -> bool:
+            key = (args, tuple(sorted(kwargs.items())))
+            now = time.monotonic()
+            with _CACHE_LOCK:
+                hit = store.get(key)
+                return bool(hit is not None and (now - hit[0]) < ttl)
+
         @functools.wraps(fn)
         def _wrapped(*args, **kwargs):
-            # 忽略首参 _con_id（若存在），与原缓存语义一致
             key = (args, tuple(sorted(kwargs.items())))
             now = time.monotonic()
             with _CACHE_LOCK:
@@ -52,13 +60,23 @@ def ttl_cache(ttl: float = 300.0):
             return val
 
         _wrapped.cache_clear = store.clear  # type: ignore[attr-defined]
+        _wrapped.is_cached = _is_cached  # type: ignore[attr-defined]
         return _wrapped
     return _decorator
 
 
-def clear_all_caches() -> None:
-    """清空所有页面数据缓存（在写库或同步完成后调用）。"""
+def get_cache_epoch() -> int:
+    """返回当前缓存纪元号；每次写库或清空缓存时递增，用于驱动 Keep-Alive 视图按需失效重绘。"""
     with _CACHE_LOCK:
+        return _CACHE_EPOCH
+
+
+def clear_all_caches() -> None:
+    """清空所有页面数据缓存并递增纪元号（在写库或同步完成后调用）。"""
+    global _CACHE_EPOCH
+    with _CACHE_LOCK:
+        _CACHE_EPOCH += 1
+        _TABLE_COLS_CACHE.clear()
         for store in _CACHES:
             store.clear()
 
@@ -87,6 +105,8 @@ def _close_ro_conns(db_path: str | None = None) -> None:
                     pass
         if not db_path:
             _RO_CONNS.clear()
+        with _CACHE_LOCK:
+            _TABLE_COLS_CACHE.clear()
         gc.collect()
 
 
@@ -144,12 +164,35 @@ def _load_latest_trade_date(_con_id: int, db_path: str) -> str | None:
 @ttl_cache(ttl=300)
 def _load_recent_trade_dates(_con_id: int, db_path: str, limit: int = 250) -> list[str]:
     """Return recent trade dates in raw_kline_daily descending (YYYY-MM-DD)."""
+    lim = int(limit)
+    win_days = max(450, lim * 3)
     cur = get_con(db_path).cursor()
     try:
         rows = cur.execute(
-            "SELECT DISTINCT CAST(date AS VARCHAR) AS d FROM raw_kline_daily ORDER BY d DESC LIMIT $1",
-            [int(limit)],
+            """
+            SELECT CAST(d AS VARCHAR)
+            FROM (
+                SELECT DISTINCT date AS d
+                FROM raw_kline_daily
+                WHERE date >= (SELECT MAX(date) FROM raw_kline_daily) - ($1 * INTERVAL 1 DAY)
+                ORDER BY d DESC
+                LIMIT $2
+            )
+            """,
+            [win_days, lim],
         ).fetchall()
+        if 0 < len(rows) < lim:
+            has_older = cur.execute(
+                "SELECT MIN(date) < MAX(date) - ($1 * INTERVAL 1 DAY) FROM raw_kline_daily",
+                [win_days],
+            ).fetchone()
+            if has_older and has_older[0]:
+                full_rows = cur.execute(
+                    "SELECT CAST(d AS VARCHAR) FROM (SELECT DISTINCT date AS d FROM raw_kline_daily ORDER BY d DESC LIMIT $1)",
+                    [lim],
+                ).fetchall()
+                if len(full_rows) > len(rows):
+                    rows = full_rows
         return [str(r[0])[:10] for r in rows if r and r[0]]
     except Exception:
         return []
@@ -202,15 +245,27 @@ def _run_db_write(db_path: str, fn):
 
 
 def _table_columns(con: duckdb.DuckDBPyConnection, table_name: str) -> set[str]:
+    with _DB_LOCK:
+        is_managed = any(c is con for c in _RO_CONNS.values())
+    cache_key = (id(con), str(table_name))
+    if is_managed:
+        with _CACHE_LOCK:
+            cached = _TABLE_COLS_CACHE.get(cache_key)
+            if cached is not None:
+                return set(cached)
     cur = con.cursor()
     try:
-        return {
+        cols = {
             r[0]
             for r in cur.execute(
                 "SELECT column_name FROM information_schema.columns WHERE table_name = $1",
                 [table_name],
             ).fetchall()
         }
+        if cols and is_managed:
+            with _CACHE_LOCK:
+                _TABLE_COLS_CACHE[cache_key] = set(cols)
+        return cols
     except Exception:
         return set()
     finally:

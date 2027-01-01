@@ -43,9 +43,20 @@ def load_volume_surge_dates(_con_id: int, db_path: str, method: str = "linear") 
     try:
         rows = cur.execute(f"""
             SELECT DISTINCT trade_date FROM rps_stock_daily
-            WHERE {flag_col} IS NOT NULL ORDER BY trade_date DESC LIMIT 120
+            WHERE trade_date >= (SELECT MAX(trade_date) FROM rps_stock_daily) - INTERVAL 360 DAY
+              AND {flag_col} IS NOT NULL
+            ORDER BY trade_date DESC LIMIT 120
         """).fetchall()
-        return [str(r[0]) for r in rows]
+        if len(rows) < 120:
+            has_older = cur.execute("""
+                SELECT MIN(trade_date) < MAX(trade_date) - INTERVAL 360 DAY FROM rps_stock_daily
+            """).fetchone()
+            if has_older and has_older[0]:
+                rows = cur.execute(f"""
+                    SELECT DISTINCT trade_date FROM rps_stock_daily
+                    WHERE {flag_col} IS NOT NULL ORDER BY trade_date DESC LIMIT 120
+                """).fetchall()
+        return [str(r[0])[:10] for r in rows]
     except Exception:
         return []
     finally:

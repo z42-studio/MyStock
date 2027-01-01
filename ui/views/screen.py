@@ -20,10 +20,20 @@ from ui.db_state import filter_dragon_tags, get_con, ttl_cache
 def load_screen_dates(_con_id: int, db_path: str) -> list[str]:
     cur = get_con(db_path).cursor()
     try:
-        rows = cur.execute(
-            "SELECT DISTINCT trade_date FROM rps_stock_daily ORDER BY trade_date DESC LIMIT 120"
-        ).fetchall()
-        return [str(r[0]) for r in rows]
+        rows = cur.execute("""
+            SELECT DISTINCT trade_date FROM rps_stock_daily
+            WHERE trade_date >= (SELECT MAX(trade_date) FROM rps_stock_daily) - INTERVAL 360 DAY
+            ORDER BY trade_date DESC LIMIT 120
+        """).fetchall()
+        if 0 < len(rows) < 120:
+            has_older = cur.execute("""
+                SELECT MIN(trade_date) < MAX(trade_date) - INTERVAL 360 DAY FROM rps_stock_daily
+            """).fetchone()
+            if has_older and has_older[0]:
+                rows = cur.execute(
+                    "SELECT DISTINCT trade_date FROM rps_stock_daily ORDER BY trade_date DESC LIMIT 120"
+                ).fetchall()
+        return [str(r[0])[:10] for r in rows]
     except Exception:
         return []
     finally:

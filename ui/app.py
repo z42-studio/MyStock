@@ -21,7 +21,13 @@ if str(_REPO_ROOT) not in sys.path:
 from nicegui import ui
 
 from ui.components import MODULE_META, NAV_GROUPS, inject_global_css
-from ui.db_state import REPO_ROOT, _load_latest_trade_date, _release_db_connections, get_con
+from ui.db_state import (
+    REPO_ROOT,
+    _load_latest_trade_date,
+    _release_db_connections,
+    get_cache_epoch,
+    get_con,
+)
 from ui.kline_modal import KlineModal, ensure_kline_route, set_kline_db_path
 
 _DEFAULT_DB_PATH: str = str(REPO_ROOT / "data" / "tdx.db")
@@ -78,17 +84,123 @@ def build_app(db_path: str) -> None:
             except Exception as exc:
                 return None, str(exc), None
 
+        nav_buttons: dict[str, ui.button] = {}
+        mod_slots: dict[str, ui.column] = {}
+        mounted_meta: dict[str, tuple[int, int | None]] = {}
+
+        def _render_module_into_current_slot(mod: str, con_id: int | None, con_err: str | None) -> None:
+            if mod == "data_mgmt":
+                from ui.views.data_mgmt import render_data_mgmt
+                render_data_mgmt(resolved_db, app_state=app_state, refresh_shell=_refresh_shell)
+                return
+
+            if con_id is None:
+                ui.label(f"无法连接数据库：{con_err or '数据库尚未初始化'}").classes(
+                    "text-red-700 bg-red-50 border border-red-200 rounded-lg p-4 w-full"
+                )
+                ui.label("如果是首次使用，请先前往左侧「⚙️ 数据与更新管理」初始化数据。").classes("text-sm text-slate-500")
+                return
+
+            if mod == "sanxianhong":
+                from ui.views.sanxianhong import render_sanxianhong
+                render_sanxianhong(con_id, resolved_db, open_kline)
+            elif mod == "sanxianhong_short":
+                from ui.views.sanxianhong import render_sanxianhong_short
+                render_sanxianhong_short(con_id, resolved_db, open_kline)
+            elif mod == "screen":
+                from ui.views.screen import render_screen
+                render_screen(con_id, resolved_db, open_kline)
+            elif mod == "breadth":
+                from ui.views.breadth import render_breadth
+                render_breadth(con_id, resolved_db, open_kline)
+            elif mod == "turnover":
+                from ui.views.turnover import render_turnover
+                render_turnover(con_id, resolved_db, open_kline)
+            elif mod == "volume_surge":
+                from ui.views.volume_surge import render_volume_surge
+                render_volume_surge(con_id, resolved_db, open_kline)
+            elif mod == "patterns":
+                from ui.views.patterns import render_patterns
+                render_patterns(con_id, resolved_db, open_kline)
+            elif mod == "swing_workbench":
+                from ui.views.swing import render_swing_workbench
+                render_swing_workbench(con_id, resolved_db, open_kline, app_state=app_state, refresh_shell=_refresh_shell)
+            elif mod == "sql_console":
+                from ui.views.sql_console import render_sql_console
+                render_sql_console(con_id, resolved_db, open_kline)
+            elif mod == "sentiment":
+                from ui.views.sentiment import render_sentiment
+                render_sentiment(con_id, resolved_db, open_kline)
+
+        def _sync_header(mod_key: str, latest_dt: str | None) -> None:
+            meta = MODULE_META.get(mod_key, {"group": "MyStock", "title": mod_key, "subtitle": ""})
+            hdr_group.set_text(meta["group"])
+            hdr_title.set_text(meta["title"])
+            sub_txt = str(meta.get("subtitle") or "")
+            hdr_sub.set_text(sub_txt)
+            hdr_sub.set_visibility(bool(sub_txt))
+            if latest_dt:
+                hdr_date.set_text(f"最新数据 · {latest_dt}")
+                hdr_date.set_visibility(True)
+            else:
+                hdr_date.set_visibility(False)
+
+        def _activate_module(mod_key: str) -> None:
+            con_id, con_err, latest_dt = _get_con_info()
+            _sync_header(mod_key, latest_dt)
+
+            for k, s in mod_slots.items():
+                if k != mod_key and s.visible:
+                    s.set_visibility(False)
+
+            cur_epoch = get_cache_epoch()
+            target_sig = (cur_epoch, None if mod_key == "data_mgmt" else con_id)
+            slot = mod_slots.get(mod_key)
+            if slot is not None and mounted_meta.get(mod_key) == target_sig:
+                slot.set_visibility(True)
+                try:
+                    ui.run_javascript("requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))")
+                except Exception:
+                    pass
+                return
+
+            if slot is None:
+                with views_host:
+                    slot = ui.column().classes("w-full gap-3")
+                mod_slots[mod_key] = slot
+            else:
+                slot.clear()
+
+            slot.set_visibility(True)
+            with slot:
+                _render_module_into_current_slot(mod_key, con_id, con_err)
+            mounted_meta[mod_key] = target_sig
+
         def _switch_module(mod_key: str) -> None:
             if app_state["dm_running"] or app_state["sw_running"]:
                 ui.notify(app_state["lock_reason"] or "任务执行中，暂不可切换页面", type="warning")
                 return
-            if app_state["module"] != mod_key:
+            prev_mod = app_state["module"]
+            if prev_mod != mod_key:
                 app_state["module"] = mod_key
-                sidebar_nav.refresh()
-                main_content.refresh()
+                prev_btn = nav_buttons.get(prev_mod)
+                if prev_btn is not None:
+                    prev_btn.classes(remove="ms-nav-btn-active")
+                next_btn = nav_buttons.get(mod_key)
+                if next_btn is not None:
+                    next_btn.classes(add="ms-nav-btn-active")
+                _activate_module(mod_key)
 
         def _refresh_shell() -> None:
             sidebar_nav.refresh()
+            _, _, latest_dt = _get_con_info()
+            _sync_header(app_state["module"], latest_dt)
+            # 当前活动页刚完成后台写库（如 data_mgmt / swing）时，同步其最新纪元，避免切走再切回无谓重建；
+            # 其余后台非活动页保持旧纪元，下次切入时自动感知并重绘最新数据。
+            cur_mod = app_state["module"]
+            if cur_mod in mounted_meta and not (app_state["dm_running"] or app_state["sw_running"]):
+                cid, _, _ = _get_con_info()
+                mounted_meta[cur_mod] = (get_cache_epoch(), None if cur_mod == "data_mgmt" else cid)
 
         # ── 左侧导航抽屉 ──────────────────────────────────────────────────
         with ui.left_drawer(value=True, fixed=True).classes(
@@ -104,6 +216,7 @@ def build_app(db_path: str) -> None:
 
             @ui.refreshable
             def sidebar_nav() -> None:
+                nav_buttons.clear()
                 locked = bool(app_state["dm_running"] or app_state["sw_running"])
                 with ui.column().classes("w-full gap-0.5"):
                     if locked:
@@ -117,10 +230,13 @@ def build_app(db_path: str) -> None:
                             mkey = mod["key"]
                             active = (cur_mod == mkey)
                             cls = "ms-nav-btn ms-nav-btn-active" if active else "ms-nav-btn"
-                            ui.button(
+                            btn = ui.button(
                                 f"{mod['emoji']}  {mod['label']}",
                                 on_click=lambda k=mkey: _switch_module(k),
-                            ).props("flat align=left no-caps dense").classes(cls).set_enabled(not locked)
+                            ).props("flat align=left no-caps dense")
+                            btn.classes(cls)
+                            btn.set_enabled(not locked)
+                            nav_buttons[mkey] = btn
 
                     # 底部数据库状态卡
                     _, _, ld = _get_con_info()
@@ -138,69 +254,19 @@ def build_app(db_path: str) -> None:
 
             sidebar_nav()
 
-        # ── 主内容区 ──────────────────────────────────────────────────────
+        # ── 主内容区（页头原位更新 + Keep-Alive 懒加载模块插槽）──────────
         with ui.column().classes("w-full max-w-[1560px] mx-auto px-6 py-4 gap-3"):
-            @ui.refreshable
-            def main_content() -> None:
-                mod = app_state["module"]
-                con_id, con_err, latest_dt = _get_con_info()
-                meta = MODULE_META.get(mod, {"group": "MyStock", "title": mod, "subtitle": ""})
+            with ui.row().classes("w-full items-end justify-between pb-2.5 border-b border-slate-200"):
+                with ui.column().classes("gap-0.5"):
+                    hdr_group = ui.label("").classes("text-[11.5px] font-semibold text-blue-600 tracking-wide")
+                    hdr_title = ui.label("").classes("text-[22px] font-bold text-slate-900 tracking-tight leading-tight")
+                    hdr_sub = ui.label("").classes("text-xs text-slate-500")
+                hdr_date = ui.label("").classes(
+                    "text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-full px-3 py-1 shadow-2xs"
+                )
 
-                with ui.row().classes("w-full items-end justify-between pb-2.5 border-b border-slate-200"):
-                    with ui.column().classes("gap-0.5"):
-                        ui.label(meta["group"]).classes("text-[11.5px] font-semibold text-blue-600 tracking-wide")
-                        ui.label(meta["title"]).classes("text-[22px] font-bold text-slate-900 tracking-tight leading-tight")
-                        if meta["subtitle"]:
-                            ui.label(meta["subtitle"]).classes("text-xs text-slate-500")
-                    if latest_dt:
-                        ui.label(f"最新数据 · {latest_dt}").classes(
-                            "text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-full px-3 py-1 shadow-2xs"
-                        )
-
-                if mod == "data_mgmt":
-                    from ui.views.data_mgmt import render_data_mgmt
-                    render_data_mgmt(resolved_db, app_state=app_state, refresh_shell=_refresh_shell)
-                    return
-
-                if con_id is None:
-                    ui.label(f"无法连接数据库：{con_err or '数据库尚未初始化'}").classes(
-                        "text-red-700 bg-red-50 border border-red-200 rounded-lg p-4 w-full"
-                    )
-                    ui.label("如果是首次使用，请先前往左侧「⚙️ 数据与更新管理」初始化数据。").classes("text-sm text-slate-500")
-                    return
-
-                if mod == "sanxianhong":
-                    from ui.views.sanxianhong import render_sanxianhong
-                    render_sanxianhong(con_id, resolved_db, open_kline)
-                elif mod == "sanxianhong_short":
-                    from ui.views.sanxianhong import render_sanxianhong_short
-                    render_sanxianhong_short(con_id, resolved_db, open_kline)
-                elif mod == "screen":
-                    from ui.views.screen import render_screen
-                    render_screen(con_id, resolved_db, open_kline)
-                elif mod == "breadth":
-                    from ui.views.breadth import render_breadth
-                    render_breadth(con_id, resolved_db, open_kline)
-                elif mod == "turnover":
-                    from ui.views.turnover import render_turnover
-                    render_turnover(con_id, resolved_db, open_kline)
-                elif mod == "volume_surge":
-                    from ui.views.volume_surge import render_volume_surge
-                    render_volume_surge(con_id, resolved_db, open_kline)
-                elif mod == "patterns":
-                    from ui.views.patterns import render_patterns
-                    render_patterns(con_id, resolved_db, open_kline)
-                elif mod == "swing_workbench":
-                    from ui.views.swing import render_swing_workbench
-                    render_swing_workbench(con_id, resolved_db, open_kline, app_state=app_state, refresh_shell=_refresh_shell)
-                elif mod == "sql_console":
-                    from ui.views.sql_console import render_sql_console
-                    render_sql_console(con_id, resolved_db, open_kline)
-                elif mod == "sentiment":
-                    from ui.views.sentiment import render_sentiment
-                    render_sentiment(con_id, resolved_db, open_kline)
-
-            main_content()
+            views_host = ui.column().classes("w-full gap-3")
+            _activate_module(app_state["module"])
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

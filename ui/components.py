@@ -827,11 +827,14 @@ def render_stock_aggrid(
                     ui.label("💡 点击代码或名称弹出 K 线").classes("text-xs text-slate-400")
                 ui.label(f"{len(records)} 行").classes("text-xs text-slate-500")
                 if csv_filename:
-                    csv_bytes = df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
+                    _csv_df = df.copy()
                     ui.button(
                         "下载 CSV",
                         icon="download",
-                        on_click=lambda b=csv_bytes, fn=csv_filename: ui.download(b, filename=fn),
+                        on_click=lambda d=_csv_df, fn=csv_filename: ui.download(
+                            d.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
+                            filename=fn,
+                        ),
                     ).props("flat dense size=sm color=primary")
 
     grid = ui.aggrid(

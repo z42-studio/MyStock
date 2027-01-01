@@ -220,3 +220,48 @@ def test_turnover_queries_fixed_zone_and_live_fallback(smoke_db: Path) -> None:
     assert not pool_df.empty
     assert set(["代码", "名称", "成交额亿", "连续天数"]).issubset(pool_df.columns)
 
+
+def test_cache_epoch_is_cached_and_narrow_date_loaders(smoke_db: Path) -> None:
+    """Verify ttl_cache.is_cached, get_cache_epoch bump on clear_all_caches, and narrow-window date queries."""
+    from ui.db_state import (
+        _load_recent_trade_dates,
+        _table_columns,
+        clear_all_caches,
+        get_cache_epoch,
+        get_con,
+    )
+    from ui.views.breadth import _load_dual_pioneer_pools, _load_gap_stress_snapshot
+    from ui.views.screen import load_screen_dates
+    from ui.views.volume_surge import load_volume_surge_dates
+
+    clear_all_caches()
+    ep0 = get_cache_epoch()
+    db_s = str(smoke_db)
+    con = get_con(db_s)
+    cid = id(con)
+
+    assert not _load_recent_trade_dates.is_cached(cid, db_s, 10)
+    dts = _load_recent_trade_dates(cid, db_s, 10)
+    assert len(dts) == 10
+    assert _load_recent_trade_dates.is_cached(cid, db_s, 10)
+
+    cols1 = _table_columns(con, "rps_stock_daily")
+    cols2 = _table_columns(con, "rps_stock_daily")
+    assert "rps50" in cols1 and cols1 == cols2
+
+    assert load_screen_dates(cid, db_s) == [dts[0]]
+    assert load_volume_surge_dates(cid, db_s, "linear") == [dts[0]]
+
+    assert not _load_gap_stress_snapshot.is_cached(cid, db_s, dts[0])
+    _load_gap_stress_snapshot(cid, db_s, dts[0])
+    assert _load_gap_stress_snapshot.is_cached(cid, db_s, dts[0])
+
+    _load_dual_pioneer_pools(cid, db_s, dts[0])
+    assert _load_dual_pioneer_pools.is_cached(cid, db_s, dts[0])
+
+    clear_all_caches()
+    assert get_cache_epoch() == ep0 + 1
+    assert not _load_recent_trade_dates.is_cached(cid, db_s, 10)
+    assert not _load_gap_stress_snapshot.is_cached(cid, db_s, dts[0])
+
+

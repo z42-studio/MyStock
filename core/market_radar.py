@@ -282,23 +282,24 @@ def load_benchmark_series(
     优先从 raw_kline_daily 匹配宽基指数（sz399106/sh000001/sh000985/sh000300）；
     若本地未同步指数 K 线，自动回退到沪深非 ST 有成交个股等权全 A 合成净值（基点 1000）。
     """
-    date_cond = "AND date <= CAST($1 AS DATE)" if end_date else ""
-    params = [end_date] if end_date else []
+    date_cond = "AND date <= CAST($3 AS DATE)" if end_date else ""
+    base_params = [end_date] if end_date else []
 
     cur = con.cursor()
     try:
         for code, label in _BENCHMARK_CANDIDATES:
+            cand_params = [code.lower(), code.upper()] + base_params
             try:
                 df = cur.execute(
                     f"""
                     SELECT date AS trade_date, CAST(close AS DOUBLE) AS close
                     FROM raw_kline_daily
-                    WHERE LOWER(symbol) = '{code}'
+                    WHERE symbol IN ($1, $2)
                       AND close > 0
                       {date_cond}
                     ORDER BY date
                     """,
-                    params,
+                    cand_params,
                 ).df()
                 if len(df) >= 20:
                     return label, _attach_forward_returns(df)
@@ -326,7 +327,7 @@ def load_benchmark_series(
                 GROUP BY b.date
                 ORDER BY b.date
                 """,
-                params,
+                base_params,
             ).df()
             if not eq.empty:
                 eq["avg_pct"] = eq["avg_pct"].clip(-20.0, 20.0)
@@ -844,17 +845,63 @@ def load_dual_pioneer_pools(
         "代码", "名称", "主线题材", "题材阶段", "动作桶",
         "角色", "触发形态", "RPS120", "涨幅%", "可买性", "说明",
     ]
+    _day_enriched_cte = """
+        best_member_day AS (
+            SELECT
+                RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
+                theme,
+                role,
+                action_bucket AS member_bucket,
+                action_score,
+                buyability,
+                is_vetoed
+            FROM dragon_theme_members
+            WHERE trade_date = CAST($1 AS DATE)
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY RIGHT(CAST(symbol AS VARCHAR), 6)
+                ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC
+            ) = 1
+        ),
+        day_enriched AS (
+            SELECT
+                s.symbol,
+                s.name,
+                s.strategy,
+                s.rps120,
+                s.change_pct,
+                s.signal_note,
+                COALESCE(m.theme, h.home_theme) AS primary_theme,
+                m.role AS dragon_role,
+                m.action_score AS dragon_action_score,
+                m.buyability AS dragon_buyability,
+                COALESCE(m.is_vetoed, FALSE) AS dragon_is_vetoed,
+                c.stage AS theme_stage,
+                c.stage_cn AS theme_stage_cn,
+                COALESCE(c.action_bucket, m.member_bucket, 'UNMAPPED') AS action_bucket,
+                c.wave_num AS theme_wave_num
+            FROM strategy_signals_daily s
+            LEFT JOIN dragon_stock_home_themes h
+                   ON h.trade_date = CAST($1 AS DATE)
+                  AND RIGHT(CAST(h.symbol AS VARCHAR), 6) = RIGHT(CAST(s.symbol AS VARCHAR), 6)
+            LEFT JOIN best_member_day m
+                   ON m.code6 = RIGHT(CAST(s.symbol AS VARCHAR), 6)
+            LEFT JOIN dragon_theme_cycle c
+                   ON c.trade_date = CAST($1 AS DATE)
+                  AND c.theme = COALESCE(m.theme, h.home_theme)
+            WHERE s.trade_date = CAST($1 AS DATE)
+        )
+    """
     with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
         try:
-            has_feed = cur.execute("SELECT COUNT(*) FROM dragon_theme_cycle").fetchone()[0]
+            has_feed = cur.execute("SELECT 1 FROM dragon_theme_cycle LIMIT 1").fetchone() is not None
         except Exception:
-            has_feed = 0
+            has_feed = False
         if not has_feed:
             return pd.DataFrame(columns=empty_cols), pd.DataFrame(columns=empty_cols)
 
         try:
             pool_a = cur.execute(
-                """
+                f"""
                 WITH recent_dates AS (
                     SELECT DISTINCT trade_date
                     FROM dragon_theme_cycle
@@ -868,7 +915,8 @@ def load_dual_pioneer_pools(
                     JOIN recent_dates rd ON rd.trade_date = c.trade_date
                     WHERE c.trade_date < CAST($1 AS DATE)
                       AND c.stage IN ('BREAKOUT', 'FERMENT', 'CLIMAX')
-                )
+                ),
+                {_day_enriched_cte}
                 SELECT
                     e.symbol                                   AS "代码",
                     e.name                                     AS "名称",
@@ -881,10 +929,9 @@ def load_dual_pioneer_pools(
                     ROUND(e.change_pct, 2)                     AS "涨幅%",
                     COALESCE(e.dragon_buyability, '')          AS "可买性",
                     COALESCE(e.signal_note, '')                AS "说明"
-                FROM v_strategy_signals_enriched e
+                FROM day_enriched e
                 JOIN old_leaders ol ON ol.theme = e.primary_theme
-                WHERE e.trade_date = CAST($1 AS DATE)
-                  AND e.pattern_family = 'PULLBACK'
+                WHERE e.strategy IN ('rps_pullback', 'vcp_contraction', 'high_tight_flag', 'midterm_adjust')
                   AND COALESCE(e.theme_stage, '') NOT IN ('EBB', 'AFTERSHOCK')
                   AND e.action_bucket != 'VETO'
                   AND COALESCE(e.dragon_is_vetoed, FALSE) = FALSE
@@ -903,7 +950,8 @@ def load_dual_pioneer_pools(
 
         try:
             pool_b = cur.execute(
-                """
+                f"""
+                WITH {_day_enriched_cte}
                 SELECT
                     e.symbol                                   AS "代码",
                     e.name                                     AS "名称",
@@ -916,9 +964,8 @@ def load_dual_pioneer_pools(
                     ROUND(e.change_pct, 2)                     AS "涨幅%",
                     COALESCE(e.dragon_buyability, '')          AS "可买性",
                     COALESCE(e.signal_note, '')                AS "说明"
-                FROM v_strategy_signals_enriched e
-                WHERE e.trade_date = CAST($1 AS DATE)
-                  AND COALESCE(e.theme_wave_num, 0) = 1
+                FROM day_enriched e
+                WHERE COALESCE(e.theme_wave_num, 0) = 1
                   AND e.theme_stage IN ('CHAOS', 'BREAKOUT')
                   AND e.action_bucket != 'VETO'
                   AND e.strategy IN ('pocket_pivot', 'strong_new_entry', 'monthly_reversal')

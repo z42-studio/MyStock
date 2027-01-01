@@ -122,10 +122,18 @@ def load_concept_breadth_dates(
                     SELECT DISTINCT CAST(trade_date AS DATE) AS d FROM dragon_theme_members
                     UNION
                     SELECT DISTINCT CAST(trade_date AS DATE) AS d FROM dragon_stock_home_themes
+                ),
+                bounds AS (
+                    SELECT MIN(d) AS min_d, MAX(d) AS max_d FROM feed_dates
+                ),
+                k_dates AS (
+                    SELECT DISTINCT date AS d
+                    FROM raw_kline_daily
+                    WHERE date BETWEEN (SELECT min_d FROM bounds) AND (SELECT max_d FROM bounds)
                 )
                 SELECT CAST(f.d AS VARCHAR) AS dt
                 FROM feed_dates f
-                JOIN (SELECT DISTINCT CAST(date AS DATE) AS d FROM raw_kline_daily) k
+                JOIN k_dates k
                   ON k.d = f.d
                 ORDER BY f.d DESC
                 LIMIT $1

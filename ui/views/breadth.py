@@ -67,7 +67,10 @@ def load_radar_benchmark(_con_id: int, db_path: str) -> tuple[str, pd.DataFrame]
 @ttl_cache(ttl=1800)
 def _load_gap_stress_snapshot(_con_id: int, db_path: str, target_date: str) -> pd.DataFrame:
     from core.market_radar import load_gap_stress_snapshot
-    return load_gap_stress_snapshot(get_con(db_path), target_date)
+    try:
+        return load_gap_stress_snapshot(get_con(db_path), target_date)
+    except Exception:
+        return pd.DataFrame()
 
 
 @ttl_cache(ttl=1800)
@@ -75,7 +78,10 @@ def _load_dual_pioneer_pools(
     _con_id: int, db_path: str, target_date: str
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     from core.market_radar import load_dual_pioneer_pools
-    return load_dual_pioneer_pools(get_con(db_path), target_date, db_path=db_path)
+    try:
+        return load_dual_pioneer_pools(get_con(db_path), target_date, db_path=db_path)
+    except Exception:
+        return pd.DataFrame(), pd.DataFrame()
 
 
 @ttl_cache(ttl=300)
@@ -163,18 +169,113 @@ def _safe_int(v: Any, default: int = 0) -> int:
     return default if (v is None or pd.isna(v)) else int(v)
 
 
-def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | None = None) -> None:
-    """Tab 1：全市场双极值择时雷达全景图、MA50 五档赔率、相似日、次日低开推演、极值复盘与双先手池。"""
+def _has_live_loop() -> bool:
+    """判断当前是否处于运行中的 NiceGUI 事件循环内（单测无服务器时返回 False 走同步渲染）。"""
+    from nicegui import core
+    return bool(core.loop is not None and core.loop.is_running())
+
+
+@ttl_cache(ttl=1800)
+def _load_cached_radar_analytics(
+    _con_id: int,
+    db_path: str,
+    sel_d: str,
+    scope: str,
+) -> dict[str, Any]:
+    """缓存指定日期与统计基准期下的恐慌背离、历史分位、五档赔率、首次跌破与相似日检索结果。"""
     from core.market_radar import (
-        calc_extreme_episodes,
         calc_first_dip_event_stats,
         calc_historical_rank,
         calc_ma50_bucket_odds,
-        classify_radar_regime,
         detect_panic_divergence,
-        eval_gap_stress_from_snapshot,
         find_similar_history_days,
-        get_historical_extremes,
+    )
+
+    df_all = load_market_breadth_all(_con_id, db_path)
+    radar_cfg = _load_market_radar_cfg()
+    hist_start = str(radar_cfg.get("history_start_date") or "2005-01-01")
+    min_elig_250 = int(radar_cfg.get("min_eligible_250", 500))
+    df_modern = df_all[df_all["trade_date"] >= hist_start].reset_index(drop=True)
+    if not df_modern.empty:
+        df_all = df_modern
+    _, bench_df = load_radar_benchmark(_con_id, db_path)
+
+    if scope.startswith("2015-07") and sel_d >= "2015-07-01":
+        _sub = df_all[df_all["trade_date"] >= "2015-07-01"].reset_index(drop=True)
+        df_stat = _sub if not _sub.empty else df_all
+        stat_scope_short = "2015-07 至今"
+    else:
+        df_stat = df_all
+        stat_scope_short = f"{str(df_stat['trade_date'].iloc[0])[:7]} 至今"
+
+    df_upto = df_all[df_all["trade_date"] <= sel_d].reset_index(drop=True)
+    cur_ma50 = df_upto.iloc[-1].get("pct_above_ma50") if not df_upto.empty else None
+    dip_th = float(radar_cfg.get("ma50_value_zone", 10.0))
+
+    return {
+        "stat_scope_short": stat_scope_short,
+        "div_info": detect_panic_divergence(df_all, bench_df, sel_d),
+        "rank_info": calc_historical_rank(df_stat, sel_d, min_eligible_250=min_elig_250),
+        "odds_df": calc_ma50_bucket_odds(
+            df_stat, bench_df, min_eligible_250=min_elig_250, current_ma50=cur_ma50
+        ),
+        "dip_th": dip_th,
+        "dip_stats": calc_first_dip_event_stats(
+            df_stat, bench_df, threshold=dip_th, min_eligible_250=min_elig_250
+        ),
+        "sim_df": find_similar_history_days(
+            df_stat, bench_df, sel_d, top_n=5, exclude_recent=15, min_eligible_250=min_elig_250
+        ),
+    }
+
+
+@ttl_cache(ttl=1800)
+def _load_cached_extreme_panel_data(
+    _con_id: int,
+    db_path: str,
+    sel_d: str,
+    scope: str,
+    ep_tab: str,
+) -> dict[str, pd.DataFrame]:
+    """按统计基准期缓存历史极值段聚合表与最惨 Top-10 榜单。"""
+    from core.market_radar import calc_extreme_episodes, get_historical_extremes
+
+    df_all = load_market_breadth_all(_con_id, db_path)
+    radar_cfg = _load_market_radar_cfg()
+    hist_start = str(radar_cfg.get("history_start_date") or "2005-01-01")
+    min_elig_250 = int(radar_cfg.get("min_eligible_250", 500))
+    df_modern = df_all[df_all["trade_date"] >= hist_start].reset_index(drop=True)
+    if not df_modern.empty:
+        df_all = df_modern
+    _, bench_df = load_radar_benchmark(_con_id, db_path)
+
+    if scope.startswith("2015-07") and sel_d >= "2015-07-01":
+        _sub = df_all[df_all["trade_date"] >= "2015-07-01"].reset_index(drop=True)
+        df_stat = _sub if not _sub.empty else df_all
+    else:
+        df_stat = df_all
+
+    if ep_tab in ("double_3d", "ma50_low"):
+        return {
+            "ep_df": calc_extreme_episodes(
+                df_stat, bench_df, mode=ep_tab, cfg=radar_cfg, min_eligible_250=min_elig_250
+            )
+        }
+    return {
+        "ext_nh": get_historical_extremes(
+            df_stat, bench_df, col="nh_nl_250_pct", top_n=10, min_eligible_250=min_elig_250
+        ),
+        "ext_ma": get_historical_extremes(
+            df_stat, bench_df, col="pct_above_ma50", top_n=10, min_eligible_250=min_elig_250
+        ),
+    }
+
+
+def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | None = None) -> None:
+    """Tab 1：全市场双极值择时雷达全景图、MA50 五档赔率、相似日、次日低开推演、极值复盘与双先手池。"""
+    from core.market_radar import (
+        classify_radar_regime,
+        eval_gap_stress_from_snapshot,
     )
 
     df_all = load_market_breadth_all(con_id, db_path)
@@ -186,7 +287,6 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
 
     radar_cfg = _load_market_radar_cfg()
     hist_start = str(radar_cfg.get("history_start_date") or "2005-01-01")
-    min_elig_250 = int(radar_cfg.get("min_eligible_250", 500))
     df_modern = df_all[df_all["trade_date"] >= hist_start].reset_index(drop=True)
     if not df_modern.empty:
         df_all = df_modern
@@ -231,13 +331,8 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
                         on_change=lambda e: _upd(scope=e.value),
                     ).props("dense outlined options-dense").classes("w-56")
 
-        if state["scope"].startswith("2015-07") and sel_d >= "2015-07-01":
-            _sub = df_all[df_all["trade_date"] >= "2015-07-01"].reset_index(drop=True)
-            df_stat = _sub if not _sub.empty else df_all
-            stat_scope_short = "2015-07 至今"
-        else:
-            df_stat = df_all
-            stat_scope_short = f"{str(df_stat['trade_date'].iloc[0])[:7]} 至今"
+        stats = _load_cached_radar_analytics(con_id, db_path, sel_d, state["scope"])
+        stat_scope_short: str = stats["stat_scope_short"]
 
         df_upto = df_all[df_all["trade_date"] <= sel_d].reset_index(drop=True)
         cur = df_upto.iloc[-1]
@@ -264,7 +359,7 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
             ui.label(f"{badge}  ·  {sel_d}").classes("text-sm font-bold")
             ui.label(desc).classes("text-xs opacity-90")
 
-        div_info = detect_panic_divergence(df_all, bench_df, sel_d)
+        div_info = stats["div_info"]
         if div_info is not None:
             low_txt = "再创新低" if div_info["is_price_new_low"] else "二次探底"
             p_date = div_info["prior_price_low_date"]
@@ -295,7 +390,7 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
             ),
         ])
 
-        rank_info = calc_historical_rank(df_stat, sel_d, min_eligible_250=min_elig_250)
+        rank_info = stats["rank_info"]
         rank_parts: list[str] = []
         if rank_info.get("ma50_lower_days") is not None:
             m_pct = rank_info["ma50_pct_rank"]
@@ -449,20 +544,22 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
                 "series": panorama_series,
             }, height=725)
 
+        live_loop = _has_live_loop()
+        gap_warm = _load_gap_stress_snapshot.is_cached(con_id, db_path, sel_d)
+        pools_warm = _load_dual_pioneer_pools.is_cached(con_id, db_path, sel_d)
+
         # ── 中部左右双栏：历史赔率 & 相似日 | 次日低开缓冲压力推演 ────────
         with ui.grid(columns=2).classes("w-full gap-3"):
             with ui.card().classes("ms-card p-3.5 gap-2.5"):
                 ui.label(f"📊 MA50 占比五档历史赔率表（{stat_scope_short}）").classes("text-sm font-bold text-slate-800")
-                odds_df = calc_ma50_bucket_odds(
-                    df_stat, bench_df, min_eligible_250=min_elig_250, current_ma50=cur.get("pct_above_ma50")
-                )
+                odds_df = stats["odds_df"]
                 if odds_df.empty:
                     ui.label("历史样本或基准数据不足，暂无法统计五档赔率。").classes("text-xs text-slate-400")
                 else:
                     render_stock_aggrid(odds_df, height=225, searchable=False)
 
-                dip_th = float(radar_cfg.get("ma50_value_zone", 10.0))
-                dip_stats = calc_first_dip_event_stats(df_stat, bench_df, threshold=dip_th, min_eligible_250=min_elig_250)
+                dip_th = stats["dip_th"]
+                dip_stats = stats["dip_stats"]
                 if dip_stats.get("event_count", 0) > 0 and dip_stats.get("win_rate_60d") is not None:
                     loss_yr = f"；60日亏损年份：{', '.join(dip_stats['loss_years_60d'])}" if dip_stats.get("loss_years_60d") else "；60日无亏损年份"
                     ui.label(
@@ -470,9 +567,7 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
                     ).classes("text-xs text-slate-500")
 
                 ui.label(f"🔎 Top-5 历史最相似日及前瞻表现（{stat_scope_short}）").classes("text-sm font-bold text-slate-800 pt-1")
-                sim_df = find_similar_history_days(
-                    df_stat, bench_df, sel_d, top_n=5, exclude_recent=15, min_eligible_250=min_elig_250
-                )
+                sim_df = stats["sim_df"]
                 if sim_df.empty:
                     ui.label("历史样本不足（需距今超过 15 个交易日且具备有效 250 日宽度）。").classes("text-xs text-slate-400")
                 else:
@@ -483,6 +578,13 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
 
                 @ui.refreshable
                 def stress_panel() -> None:
+                    if live_loop and not _load_gap_stress_snapshot.is_cached(con_id, db_path, sel_d):
+                        with ui.row().classes(
+                            "w-full h-[240px] items-center justify-center gap-2 text-slate-400 bg-slate-50/70 rounded-lg border border-dashed border-slate-200"
+                        ):
+                            ui.spinner(size="sm", color="primary")
+                            ui.label(f"正在后台推演 {sel_d} 全市场个股低开缓冲快照...").classes("text-xs")
+                        return
                     base_gaps = [float(g) for g in radar_cfg.get("gap_scenarios_pct", [-1.5, -2.5, -3.5])]
                     all_gaps = tuple(sorted(set(base_gaps + [float(state["custom_gap"])]), reverse=True))
                     snap_df = _load_gap_stress_snapshot(con_id, db_path, sel_d)
@@ -512,21 +614,22 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
 
             @ui.refreshable
             def ep_panel() -> None:
+                ep_data = _load_cached_extreme_panel_data(con_id, db_path, sel_d, state["scope"], state["ep_tab"])
                 if state["ep_tab"] == "double_3d":
-                    ep_db = calc_extreme_episodes(df_stat, bench_df, mode="double_3d", cfg=radar_cfg, min_eligible_250=min_elig_250)
+                    ep_db = ep_data["ep_df"]
                     if ep_db.empty:
                         ui.label(f"{stat_scope_short} 内暂无双破极值共振段。").classes("text-xs text-slate-400")
                     else:
                         render_stock_aggrid(ep_db, height=250, searchable=False)
                 elif state["ep_tab"] == "ma50_low":
-                    ep_ma = calc_extreme_episodes(df_stat, bench_df, mode="ma50_low", cfg=radar_cfg, min_eligible_250=min_elig_250)
+                    ep_ma = ep_data["ep_df"]
                     if ep_ma.empty:
                         ui.label(f"{stat_scope_short} 内暂无 MA50 < {radar_cfg['ma50_extreme_low']:g}% 极值段。").classes("text-xs text-slate-400")
                     else:
                         render_stock_aggrid(ep_ma, height=250, searchable=False)
                 else:
-                    ext_nh = get_historical_extremes(df_stat, bench_df, col="nh_nl_250_pct", top_n=10, min_eligible_250=min_elig_250)
-                    ext_ma = get_historical_extremes(df_stat, bench_df, col="pct_above_ma50", top_n=10, min_eligible_250=min_elig_250)
+                    ext_nh = ep_data["ext_nh"]
+                    ext_ma = ep_data["ext_ma"]
                     with ui.grid(columns=2).classes("w-full gap-3"):
                         with ui.column().classes("gap-1"):
                             ui.label("250日 NH-NL% 最惨 Top-10").classes("text-xs font-bold text-slate-700")
@@ -547,23 +650,35 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
             ep_panel()
 
         # ── 新老双先手池（支持点击弹 K 线）────────────────────────────────
-        pool_a, pool_b = _load_dual_pioneer_pools(con_id, db_path, sel_d)
         with ui.card().classes("ms-card w-full p-3.5 gap-2.5"):
             ui.label(f"🧭 冰点/蓄势新老双先手池（{sel_d} · 叙事主线 × 技术形态正交）").classes("text-sm font-bold text-slate-800")
-            click_fn = (lambda sym, nm, slist: open_kline(sym, nm, sel_d, stock_list=slist)) if open_kline else None
-            with ui.grid(columns=2).classes("w-full gap-3"):
-                with ui.column().classes("gap-1"):
-                    ui.label("🔥 池 A：老主线休眠二波池（曾强主线 + 回踩收敛）").classes("text-xs font-bold text-slate-700")
-                    if pool_a.empty:
-                        ui.label("当日暂无命中标的（或尚未同步 dragon-engine Feed）。").classes("text-xs text-slate-400")
-                    else:
-                        render_stock_aggrid(pool_a.reset_index(drop=True), on_stock_click=click_fn, height=320, searchable=False)
-                with ui.column().classes("gap-1"):
-                    ui.label("⚡ 池 B：冰点逆势新破局池（1波破局/混沌 + 口袋支点/月反/新强）").classes("text-xs font-bold text-slate-700")
-                    if pool_b.empty:
-                        ui.label("当日暂无命中标的（或尚未同步 dragon-engine Feed）。").classes("text-xs text-slate-400")
-                    else:
-                        render_stock_aggrid(pool_b.reset_index(drop=True), on_stock_click=click_fn, height=320, searchable=False)
+
+            @ui.refreshable
+            def pioneer_panel() -> None:
+                if live_loop and not _load_dual_pioneer_pools.is_cached(con_id, db_path, sel_d):
+                    with ui.row().classes(
+                        "w-full h-[140px] items-center justify-center gap-2 text-slate-400 bg-slate-50/70 rounded-lg border border-dashed border-slate-200"
+                    ):
+                        ui.spinner(size="sm", color="primary")
+                        ui.label(f"正在后台检索 {sel_d} 新老双先手池...").classes("text-xs")
+                    return
+                pool_a, pool_b = _load_dual_pioneer_pools(con_id, db_path, sel_d)
+                click_fn = (lambda sym, nm, slist: open_kline(sym, nm, sel_d, stock_list=slist)) if open_kline else None
+                with ui.grid(columns=2).classes("w-full gap-3"):
+                    with ui.column().classes("gap-1"):
+                        ui.label("🔥 池 A：老主线休眠二波池（曾强主线 + 回踩收敛）").classes("text-xs font-bold text-slate-700")
+                        if pool_a.empty:
+                            ui.label("当日暂无命中标的（或尚未同步 dragon-engine Feed）。").classes("text-xs text-slate-400")
+                        else:
+                            render_stock_aggrid(pool_a.reset_index(drop=True), on_stock_click=click_fn, height=320, searchable=False)
+                    with ui.column().classes("gap-1"):
+                        ui.label("⚡ 池 B：冰点逆势新破局池（1波破局/混沌 + 口袋支点/月反/新强）").classes("text-xs font-bold text-slate-700")
+                        if pool_b.empty:
+                            ui.label("当日暂无命中标的（或尚未同步 dragon-engine Feed）。").classes("text-xs text-slate-400")
+                        else:
+                            render_stock_aggrid(pool_b.reset_index(drop=True), on_stock_click=click_fn, height=320, searchable=False)
+
+            pioneer_panel()
 
         # ── TRIN（阿姆斯指标）折叠区 ──────────────────────────────────────
         trin_df = load_trin_series(con_id, db_path, "ALL", sel_d, n_days=120)
@@ -593,6 +708,30 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
                             {"name": "涨跌比", "type": "line", "showSymbol": False, "data": _to_f(trin_df["涨跌比"]), "lineStyle": {"color": "#2563EB", "width": 1.8}},
                         ],
                     }, height=240)
+
+        if live_loop and not (gap_warm and pools_warm):
+            anchor = ui.element("div").classes("hidden")
+
+            async def _kickoff_deferred(target_d: str = sel_d) -> None:
+                from nicegui import run
+
+                try:
+                    if anchor.is_deleted or state["date"] != target_d:
+                        return
+                    if not _load_gap_stress_snapshot.is_cached(con_id, db_path, target_d):
+                        await run.io_bound(_load_gap_stress_snapshot, con_id, db_path, target_d)
+                        if anchor.is_deleted or state["date"] != target_d:
+                            return
+                        stress_panel.refresh()
+                    if not _load_dual_pioneer_pools.is_cached(con_id, db_path, target_d):
+                        await run.io_bound(_load_dual_pioneer_pools, con_id, db_path, target_d)
+                        if anchor.is_deleted or state["date"] != target_d:
+                            return
+                        pioneer_panel.refresh()
+                except Exception:
+                    pass
+
+            ui.timer(0.02, _kickoff_deferred, once=True)
 
     def _upd(**kw: Any) -> None:
         state.update(kw)
