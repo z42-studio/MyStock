@@ -1,34 +1,45 @@
-"""三线红榜单（长周期 strict/loose + 短周期 RPS5/10/20）页面。"""
+"""三线红榜单（长周期 strict/loose + 短周期 RPS5/10/20）NiceGUI 视图。"""
 from __future__ import annotations
 
-import pandas as pd
-import streamlit as st
+from typing import Any, Callable
 
+import pandas as pd
+from nicegui import ui
+
+from ui.components import (
+    render_date_nav,
+    render_dragon_filter_bar,
+    render_kpi_row,
+    render_stock_aggrid,
+)
 from ui.db_state import (
-    _COL_CFG,
     _attach_industry,
     _table_columns,
-    apply_dragon_tag_filter,
+    filter_dragon_tags,
     get_con,
     load_blocks,
     load_industry,
+    ttl_cache,
 )
-from ui.kline_modal import _extract_stock_list, _kline_dialog
-from ui.stock_table import render_stock_table
-from ui.theme import render_date_nav, render_page_header
 
-@st.cache_data(ttl=300)
+
+@ttl_cache(ttl=300)
 def load_dates(_con_id: int, db_path: str) -> list[str]:
-    con = get_con(db_path)
-    rows = con.execute(
-        "SELECT DISTINCT trade_date FROM sanxianhong_daily "
-        "WHERE formula_version IN ('strict', 'loose') "
-        "ORDER BY trade_date DESC LIMIT 120"
-    ).fetchall()
-    return [str(r[0]) for r in rows]
+    cur = get_con(db_path).cursor()
+    try:
+        rows = cur.execute(
+            "SELECT DISTINCT trade_date FROM sanxianhong_daily "
+            "WHERE formula_version IN ('strict', 'loose') "
+            "ORDER BY trade_date DESC LIMIT 120"
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+    except Exception:
+        return []
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_sanxianhong(
     _con_id: int,
     db_path: str,
@@ -36,8 +47,7 @@ def load_sanxianhong(
     version: str,
     block_filter: str | None,
 ) -> pd.DataFrame:
-    con = get_con(db_path)
-
+    cur = get_con(db_path).cursor()
     block_join = ""
     block_where = ""
     if block_filter and block_filter != "全部":
@@ -72,23 +82,21 @@ def load_sanxianhong(
         ORDER BY s.consecutive_days DESC, s.rps50 DESC
     """
     try:
-        df = con.execute(sql, [trade_date, version]).df()
-    except Exception as e:
-        st.error(f"查询失败: {e}")
+        df = cur.execute(sql, [trade_date, version]).df()
+    except Exception:
         df = pd.DataFrame()
-
+    finally:
+        cur.close()
     if block_filter and block_filter != "全部" and not df.empty:
         df = df.drop_duplicates(subset=["代码"])
-
     return df
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_new_entries(_con_id: int, db_path: str, trade_date: str, version: str) -> pd.DataFrame:
-    """Stocks entering the list today (consecutive_days = 1)."""
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     try:
-        df = con.execute("""
+        return cur.execute("""
             SELECT
                 s.symbol                        AS 代码,
                 s.name                          AS 名称,
@@ -107,25 +115,23 @@ def load_new_entries(_con_id: int, db_path: str, trade_date: str, version: str) 
             ORDER BY s.rps50 DESC
         """, [trade_date, version]).df()
     except Exception:
-        df = pd.DataFrame()
-    return df
+        return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_exits(_con_id: int, db_path: str, trade_date: str, version: str) -> pd.DataFrame:
-    """Stocks that were on the list the previous trading day but not today."""
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     try:
-        # Previous trading date that has sanxianhong data
-        row = con.execute("""
+        row = cur.execute("""
             SELECT MAX(trade_date) FROM sanxianhong_daily
             WHERE trade_date < $1 AND formula_version = $2
         """, [trade_date, version]).fetchone()
         prev_date = row[0] if row and row[0] else None
         if not prev_date:
             return pd.DataFrame()
-
-        df = con.execute("""
+        return cur.execute("""
             SELECT
                 p.symbol                        AS 代码,
                 p.name                          AS 名称,
@@ -147,15 +153,16 @@ def load_exits(_con_id: int, db_path: str, trade_date: str, version: str) -> pd.
             ORDER BY p.consecutive_days DESC
         """, [str(prev_date), version, trade_date]).df()
     except Exception:
-        df = pd.DataFrame()
-    return df
+        return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_short_dates(_con_id: int, db_path: str) -> list[str]:
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     try:
-        rows = con.execute(
+        rows = cur.execute(
             "SELECT DISTINCT trade_date FROM sanxianhong_daily "
             "WHERE formula_version = 'short' "
             "ORDER BY trade_date DESC LIMIT 120"
@@ -163,9 +170,11 @@ def load_short_dates(_con_id: int, db_path: str) -> list[str]:
         return [str(r[0]) for r in rows]
     except Exception:
         return []
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_short_sanxianhong(
     _con_id: int,
     db_path: str,
@@ -218,32 +227,30 @@ def load_short_sanxianhong(
           {block_where}
         ORDER BY s.consecutive_days DESC, RPS5 DESC
     """
+    cur = con.cursor()
     try:
-        df = con.execute(sql, [trade_date]).df()
-    except Exception as e:
-        st.error(f"查询失败: {e}")
+        df = cur.execute(sql, [trade_date]).df()
+    except Exception:
         df = pd.DataFrame()
-
+    finally:
+        cur.close()
     if block_filter and block_filter != "全部" and not df.empty:
         df = df.drop_duplicates(subset=["代码"])
-
     return df
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_short_new_entries(_con_id: int, db_path: str, trade_date: str) -> pd.DataFrame:
-    """Short-period stocks entering the list today (consecutive_days = 1)."""
     con = get_con(db_path)
     szh_cols = _table_columns(con, "sanxianhong_daily")
     rps_cols = _table_columns(con, "rps_stock_daily")
-
     rps5_expr = "COALESCE(s.rps5, r.rps5)" if "rps5" in szh_cols else "r.rps5"
     rps10_expr = "COALESCE(s.rps10, r.rps10)" if "rps10" in szh_cols else "r.rps10"
     rps20_expr = "COALESCE(s.rps20, r.rps20)" if "rps20" in szh_cols else "r.rps20"
     hhv60_expr = "COALESCE(r.h_div_hhv60, s.h_div_hhv150)" if "h_div_hhv60" in rps_cols else "s.h_div_hhv150"
-
+    cur = con.cursor()
     try:
-        df = con.execute(f"""
+        return cur.execute(f"""
             SELECT
                 s.symbol                        AS 代码,
                 s.name                          AS 名称,
@@ -266,32 +273,30 @@ def load_short_new_entries(_con_id: int, db_path: str, trade_date: str) -> pd.Da
             ORDER BY RPS5 DESC
         """, [trade_date]).df()
     except Exception:
-        df = pd.DataFrame()
-    return df
+        return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_short_exits(_con_id: int, db_path: str, trade_date: str) -> pd.DataFrame:
-    """Short-period stocks on the list the previous trading day but not today."""
     con = get_con(db_path)
     szh_cols = _table_columns(con, "sanxianhong_daily")
     rps_cols = _table_columns(con, "rps_stock_daily")
-
     rps5_expr = "COALESCE(p.rps5, r.rps5)" if "rps5" in szh_cols else "r.rps5"
     rps10_expr = "COALESCE(p.rps10, r.rps10)" if "rps10" in szh_cols else "r.rps10"
     rps20_expr = "COALESCE(p.rps20, r.rps20)" if "rps20" in szh_cols else "r.rps20"
     hhv60_expr = "COALESCE(r.h_div_hhv60, p.h_div_hhv150)" if "h_div_hhv60" in rps_cols else "p.h_div_hhv150"
-
+    cur = con.cursor()
     try:
-        row = con.execute("""
+        row = cur.execute("""
             SELECT MAX(trade_date) FROM sanxianhong_daily
             WHERE trade_date < $1 AND formula_version = 'short'
         """, [trade_date]).fetchone()
         prev_date = row[0] if row and row[0] else None
         if not prev_date:
             return pd.DataFrame()
-
-        df = con.execute(f"""
+        return cur.execute(f"""
             SELECT
                 p.symbol                        AS 代码,
                 p.name                          AS 名称,
@@ -317,245 +322,136 @@ def load_short_exits(_con_id: int, db_path: str, trade_date: str) -> pd.DataFram
             ORDER BY p.consecutive_days DESC
         """, [str(prev_date), trade_date]).df()
     except Exception:
-        df = pd.DataFrame()
-    return df
+        return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-def render_sanxianhong(con_id: int, db_path: str) -> None:
-    dates = load_dates(con_id, db_path)
+def _render_szh_common(
+    con_id: int,
+    db_path: str,
+    open_kline: Callable,
+    *,
+    is_short: bool,
+) -> None:
+    dates = load_short_dates(con_id, db_path) if is_short else load_dates(con_id, db_path)
     if not dates:
-        st.warning("sanxianhong_daily 暂无数据，请先运行 `--init-history`")
+        msg = "暂无短周期三线红数据，请先在「数据与更新管理」初始化或刷新数据。" if is_short else "sanxianhong_daily 暂无数据，请先初始化历史数据。"
+        ui.label(msg).classes("text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-4 w-full")
         return
 
-    # 顶部日期切换（统一前一日 / 后一日 / 下拉 / 最新）
-    selected_date = render_date_nav(dates, "szh_date", key_prefix="szh")
-
-    # 筛选与排序条
-    c2, c3, c4, c5 = st.columns([1.4, 2.2, 2.0, 0.9])
-    version = c2.selectbox("版本", ["strict", "loose"], index=0, key="szh_ver",
-                           help="strict: rps50/120/250 全部达标 + h_div_hhv150\nloose: 任一RPS ≥ 阈值 + h_div_hhv250")
-    blocks = load_blocks(con_id, db_path, selected_date, version)
-    selected_block = c3.selectbox("板块筛选", blocks, index=0, key="szh_block")
-    sort_col = c4.selectbox(
-        "排序列",
-        ["连续天数", "60日在榜", "上榜次数", "RPS50", "RPS120", "RPS250", "近高比", "流通市值亿", "涨跌幅", "换手率"],
-        index=0, key="szh_sort",
-    )
-    sort_asc = c5.checkbox("升序", value=False, key="szh_asc")
-
-    # Load data
-    df = load_sanxianhong(con_id, db_path, selected_date, version, selected_block)
-    df_new = load_new_entries(con_id, db_path, selected_date, version)
-    df_exit = load_exits(con_id, db_path, selected_date, version)
-    industry_df = load_industry(con_id, db_path)
-    df = _attach_industry(df, industry_df)
-    df_new = _attach_industry(df_new, industry_df)
-    df_exit = _attach_industry(df_exit, industry_df)
-
-    if df.empty:
-        st.info(f"{selected_date} 暂无三线红数据")
-        return
-
-    if sort_col in df.columns:
-        df = df.sort_values(sort_col, ascending=sort_asc)
-
-    # Summary metrics
-    col1, col2, col3, col4, col5, col6 = st.columns(6)
-    col1.metric("在榜股票数", len(df))
-    col2.metric("平均连续天数", f"{df['连续天数'].mean():.1f}")
-    col3.metric("平均RPS50", f"{df['RPS50'].mean():.1f}")
-    col4.metric("平均流通市值(亿)", f"{df['流通市值亿'].mean():.1f}" if df['流通市值亿'].notna().any() else "N/A")
-    col5.metric("今日新上榜", len(df_new))
-    col6.metric("今日退榜", len(df_exit))
-
-    st.divider()
-
-    view = df.reset_index(drop=True)
-    view = apply_dragon_tag_filter(
-        con_id, db_path, view, selected_date, key_prefix="szh", code_col="代码"
-    )
-    if view.empty:
-        st.info("当前主线过滤条件下无符合个股")
-        clicked = None
-        clicked_list: list[tuple[str, str]] = []
-    else:
-        clicked = render_stock_table(view, key="szh_tbl", height=600)
-        clicked_list = _extract_stock_list(view) if clicked else []
-
-    c_sp, c_dl = st.columns([4, 1])
-    csv = view.to_csv(index=False, encoding="utf-8-sig")
-    c_dl.download_button(
-        label="下载 CSV",
-        data=csv,
-        file_name=f"sanxianhong_{selected_date}.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-    st.divider()
-
-    with st.expander(f"🟢 今日新上榜 ({len(df_new)} 只)", expanded=True):
-        if df_new.empty:
-            st.info("今日无新上榜")
-        else:
-            new_tbl = df_new.reset_index(drop=True)
-            c_new = render_stock_table(
-                new_tbl, key="szh_new_tbl", height=360, searchable=False
-            )
-            if c_new and not clicked:
-                clicked, clicked_list = c_new, _extract_stock_list(new_tbl)
-
-    with st.expander(f"🔴 今日退榜 ({len(df_exit)} 只)", expanded=True):
-        if df_exit.empty:
-            st.info("今日无退榜")
-        else:
-            exit_tbl = df_exit.reset_index(drop=True)
-            c_exit = render_stock_table(
-                exit_tbl, key="szh_exit_tbl", height=360, searchable=False
-            )
-            if c_exit and not clicked:
-                clicked, clicked_list = c_exit, _extract_stock_list(exit_tbl)
-
-    if clicked:
-        _kline_dialog(
-            con_id, db_path, clicked[0], clicked[1], selected_date, stock_list=clicked_list
-        )
-
-
-def render_sanxianhong_short(con_id: int, db_path: str) -> None:
-    dates = load_short_dates(con_id, db_path)
-    if not dates:
-        st.warning(
-            "sanxianhong_daily 暂无短周期（`short`）数据。"
-            "请先到 ⚙️ 数据管理 执行日常刷新或初始化历史。"
-        )
-        return
-
-    # ── 顶部日期切换 + 板块 / 排序 ─────────────────────────────────────
-    selected_date = render_date_nav(dates, "szhs_date", key_prefix="szhs")
-
-    # 筛选与排序条（含近高比可选）
-    c1, c2, c3, c4, c5 = st.columns([2, 1.5, 1.3, 1.8, 0.9])
-    blocks = load_blocks(con_id, db_path, selected_date, "short")
-    selected_block = c1.selectbox("板块筛选", blocks, index=0, key="szhs_block")
-    hhv_opt = c2.selectbox(
-        "近高比筛选（可选）",
-        ["不限", "60日近高比", "150日近高比", "250日近高比"],
-        index=0,
-        key="szhs_hhv_opt",
-    )
-    hhv_min = c3.number_input(
-        "近高比 ≥",
-        min_value=0.0, max_value=1.0, value=0.85, step=0.01, format="%.2f",
-        disabled=(hhv_opt == "不限"),
-        key="szhs_hhv_min",
-    )
-    sort_col = c4.selectbox(
-        "排序列",
-        ["连续天数", "60日在榜", "上榜次数", "RPS5", "RPS10", "RPS20",
-         "近高比60", "近高比150", "流通市值亿", "涨跌幅", "换手率"],
-        index=0, key="szhs_sort",
-    )
-    sort_asc = c5.checkbox("升序", value=False, key="szhs_asc")
-
-    st.caption("入选条件：RPS5 > 90 且 RPS10 > 90 且 RPS20 > 90（已排除 ST/退）；近高比可在上方按需叠加过滤。")
-
-    # Load data
-    df = load_short_sanxianhong(con_id, db_path, selected_date, selected_block)
-    df_new = load_short_new_entries(con_id, db_path, selected_date)
-    df_exit = load_short_exits(con_id, db_path, selected_date)
-    industry_df = load_industry(con_id, db_path)
-    df = _attach_industry(df, industry_df)
-    df_new = _attach_industry(df_new, industry_df)
-    df_exit = _attach_industry(df_exit, industry_df)
-
-    # 可选近高比过滤（同时作用于主榜与今日新上榜）
-    _hhv_col_map = {
-        "60日近高比":  "近高比60",
-        "150日近高比": "近高比150",
-        "250日近高比": "近高比250",
+    state: dict[str, Any] = {
+        "date": dates[0],
+        "version": "short" if is_short else "strict",
+        "block": "全部",
+        "bucket": "全部",
+        "hide_veto": False,
+        "tab": "all",
     }
-    hhv_filter_col = _hhv_col_map.get(hhv_opt)
-    if hhv_filter_col:
-        if not df.empty and hhv_filter_col in df.columns:
-            df = df[df[hhv_filter_col] >= float(hhv_min)]
-        if not df_new.empty and hhv_filter_col in df_new.columns:
-            df_new = df_new[df_new[hhv_filter_col] >= float(hhv_min)]
+    ind_df = load_industry(con_id, db_path)
+    default_sub = "RPS_SHORT" if is_short else "RPS_LONG"
 
-    if df.empty:
-        st.info(f"{selected_date} 当前条件下暂无短周期三线红数据")
-        return
+    @ui.refreshable
+    def body() -> None:
+        sel_d = state["date"]
+        ver = state["version"]
+        blk = state["block"]
+        blocks = load_blocks(con_id, db_path, sel_d, ver)
+        if blk not in blocks:
+            blk = "全部"
+            state["block"] = blk
 
-    if sort_col in df.columns:
-        df = df.sort_values(sort_col, ascending=sort_asc, na_position="last")
-    df = df.reset_index(drop=True)
+        with ui.card().classes("ms-card w-full p-3 gap-2"):
+            with ui.row().classes("w-full items-center gap-4 flex-wrap"):
+                render_date_nav(dates, sel_d, lambda d: _update(date=d))
+                if not is_short:
+                    ui.toggle(
+                        {"strict": "严格版 (strict)", "loose": "宽松版 (loose)"},
+                        value=ver,
+                        on_change=lambda e: _update(version=e.value),
+                    ).props("dense no-caps unelevated toggle-color=primary")
+                ui.select(
+                    options=blocks,
+                    value=blk,
+                    label="板块筛选",
+                    with_input=True,
+                    on_change=lambda e: _update(block=e.value or "全部"),
+                ).props("dense outlined options-dense").classes("w-56")
 
-    # Summary metrics
-    col1, col2, col3, col4, col5, col6 = st.columns(6)
-    col1.metric("在榜股票数", len(df))
-    col2.metric("平均连续天数", f"{df['连续天数'].mean():.1f}")
-    col3.metric("平均RPS5", f"{df['RPS5'].mean():.1f}" if df["RPS5"].notna().any() else "N/A")
-    col4.metric("平均流通市值(亿)", f"{df['流通市值亿'].mean():.1f}" if df["流通市值亿"].notna().any() else "N/A")
-    col5.metric("今日新上榜", len(df_new))
-    col6.metric("今日退榜", len(df_exit))
-
-    st.divider()
-
-    # 若未选 250 日近高比，默认隐藏近高比250 以保持列宽紧凑
-    drop_cols = [] if hhv_opt == "250日近高比" else ["近高比250"]
-    view = df.drop(columns=[c for c in drop_cols if c in df.columns])
-    view = apply_dragon_tag_filter(
-        con_id, db_path, view, selected_date, key_prefix="szhs", code_col="代码"
-    )
-
-    if view.empty:
-        st.info("当前主线过滤条件下无符合个股")
-        clicked = None
-        clicked_list: list[tuple[str, str]] = []
-    else:
-        clicked = render_stock_table(view, key="szhs_tbl", height=600)
-        clicked_list = _extract_stock_list(view) if clicked else []
-
-    c_sp, c_dl = st.columns([4, 1])
-    csv = view.to_csv(index=False, encoding="utf-8-sig")
-    c_dl.download_button(
-        label="下载 CSV",
-        data=csv,
-        file_name=f"sanxianhong_short_{selected_date}.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-    st.divider()
-
-    new_view = df_new.drop(columns=[c for c in drop_cols if c in df_new.columns])
-    exit_view = df_exit.drop(columns=[c for c in drop_cols if c in df_exit.columns])
-
-    with st.expander(f"🟢 今日新上榜 ({len(new_view)} 只)", expanded=True):
-        if new_view.empty:
-            st.info("今日无新上榜")
-        else:
-            new_tbl = new_view.reset_index(drop=True)
-            c_new = render_stock_table(
-                new_tbl, key="szhs_new_tbl", height=360, searchable=False
+            render_dragon_filter_bar(
+                state["bucket"],
+                state["hide_veto"],
+                lambda b, h: _update(bucket=b, hide_veto=h),
             )
-            if c_new and not clicked:
-                clicked, clicked_list = c_new, _extract_stock_list(new_tbl)
 
-    with st.expander(f"🔴 今日退榜 ({len(exit_view)} 只)", expanded=True):
-        if exit_view.empty:
-            st.info("今日无退榜")
+        if is_short:
+            df_all = load_short_sanxianhong(con_id, db_path, sel_d, blk)
+            df_new = load_short_new_entries(con_id, db_path, sel_d)
+            df_exit = load_short_exits(con_id, db_path, sel_d)
         else:
-            exit_tbl = exit_view.reset_index(drop=True)
-            c_exit = render_stock_table(
-                exit_tbl, key="szhs_exit_tbl", height=360, searchable=False
-            )
-            if c_exit and not clicked:
-                clicked, clicked_list = c_exit, _extract_stock_list(exit_tbl)
+            df_all = load_sanxianhong(con_id, db_path, sel_d, ver, blk)
+            df_new = load_new_entries(con_id, db_path, sel_d, ver)
+            df_exit = load_exits(con_id, db_path, sel_d, ver)
 
-    if clicked:
-        _kline_dialog(
-            con_id, db_path, clicked[0], clicked[1], selected_date,
-            default_sub="RPS_SHORT", stock_list=clicked_list,
+        if not df_all.empty and not ind_df.empty:
+            df_all = _attach_industry(df_all, ind_df)
+        view_all = filter_dragon_tags(
+            con_id, db_path, df_all, sel_d,
+            bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
         )
+        avg_chg = f"{view_all['涨跌幅'].mean():+.2f}%" if (not view_all.empty and "涨跌幅" in view_all.columns) else "-"
+        render_kpi_row([
+            ("当前上榜", f"{len(view_all)} 只", f"原池 {len(df_all)} 只"),
+            ("今日新进", f"{len(df_new)} 只", "连续天数 = 1"),
+            ("今日离场", f"{len(df_exit)} 只", "较上交易日剔除"),
+            ("平均涨跌幅", avg_chg, sel_d),
+        ])
 
+        with ui.row().classes("w-full items-center gap-2 mt-1"):
+            ui.toggle(
+                {
+                    "all": f"📋 完整榜单 ({len(view_all)})",
+                    "new": f"🆕 今日新进 ({len(df_new)})",
+                    "exit": f"🚪 今日离场 ({len(df_exit)})",
+                },
+                value=state["tab"],
+                on_change=lambda e: _update(tab=e.value),
+            ).props("dense no-caps unelevated toggle-color=primary")
+
+        def _click(sym: str, nm: str, slist: list[tuple[str, str]]) -> None:
+            open_kline(sym, nm, sel_d, default_sub=default_sub, stock_list=slist)
+
+        with ui.card().classes("ms-card w-full p-3"):
+            if state["tab"] == "all":
+                render_stock_aggrid(
+                    view_all,
+                    on_stock_click=_click,
+                    height=540,
+                    csv_filename=f"sanxianhong_{ver}_{sel_d}.csv",
+                )
+            elif state["tab"] == "new":
+                v_new = filter_dragon_tags(
+                    con_id, db_path, df_new, sel_d,
+                    bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
+                )
+                render_stock_aggrid(v_new, on_stock_click=_click, height=500, csv_filename=f"szh_new_{ver}_{sel_d}.csv")
+            else:
+                v_exit = filter_dragon_tags(
+                    con_id, db_path, df_exit, sel_d,
+                    bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
+                )
+                render_stock_aggrid(v_exit, on_stock_click=_click, height=500, csv_filename=f"szh_exit_{ver}_{sel_d}.csv")
+
+    def _update(**kw: Any) -> None:
+        state.update(kw)
+        body.refresh()
+
+    body()
+
+
+def render_sanxianhong(con_id: int, db_path: str, open_kline: Callable) -> None:
+    _render_szh_common(con_id, db_path, open_kline, is_short=False)
+
+
+def render_sanxianhong_short(con_id: int, db_path: str, open_kline: Callable) -> None:
+    _render_szh_common(con_id, db_path, open_kline, is_short=True)

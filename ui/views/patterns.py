@@ -1,40 +1,29 @@
-"""Sequoia-X 形态选股信号与历史趋势页面。"""
+"""Sequoia-X 14 策略形态选股与趋势 NiceGUI 视图。"""
 from __future__ import annotations
 
+from typing import Any, Callable
+
 import pandas as pd
-import streamlit as st
+from nicegui import ui
 
 from core.pattern_strategies import STRATEGY_META as _PATTERN_META
+from ui.components import (
+    render_date_nav,
+    render_dragon_filter_bar,
+    render_echart,
+    render_kpi_row,
+    render_stock_aggrid,
+)
 from ui.db_state import (
-    _COL_CFG,
     _attach_industry,
     _table_columns,
-    apply_dragon_tag_filter,
+    filter_dragon_tags,
     get_con,
     load_industry,
+    ttl_cache,
 )
-from ui.kline_modal import _extract_stock_list, _kline_dialog
-from ui.stock_table import render_stock_table
-from ui.theme import (
-    apply_plotly_theme,
-    render_date_nav,
-    render_page_header,
-    render_strategy_chips,
-)
-
-_PATTERN_COL_CFG = {
-    **_COL_CFG,
-    "触发策略": st.column_config.TextColumn("触发策略", width="medium"),
-    "命中数":   st.column_config.NumberColumn("命中数", format="%d"),
-    "形态摘要": st.column_config.TextColumn("形态摘要", width="large"),
-    "成交额亿": st.column_config.NumberColumn("成交额(亿)", format="%.2f"),
-    "三线红":   st.column_config.CheckboxColumn("三线红"),
-    "放量":     st.column_config.CheckboxColumn("放量"),
-}
-
 
 _PATTERN_COLORS = {
-    # 西湖趋势买点（7）
     "stage2_trend":       "#2563EB",
     "pocket_pivot":       "#06B6D4",
     "rps_pullback":       "#14B8A6",
@@ -42,7 +31,6 @@ _PATTERN_COLORS = {
     "monthly_reversal":   "#F97316",
     "strong_new_entry":   "#E11D48",
     "vcp_contraction":    "#7C3AED",
-    # Sequoia-X 形态（7）
     "turtle":             "#3B82F6",
     "ma_volume":          "#F59E0B",
     "high_tight_flag":    "#8B5CF6",
@@ -53,46 +41,42 @@ _PATTERN_COLORS = {
 }
 
 
-@st.cache_data(ttl=1800)
+@ttl_cache(ttl=1800)
 def load_pattern_dates(_con_id: int, db_path: str) -> list[str]:
-    """返回 strategy_signals_daily 最近 120 个有数据的交易日（降序）。"""
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     try:
-        rows = con.execute("""
-            SELECT DISTINCT trade_date
-            FROM strategy_signals_daily
-            ORDER BY trade_date DESC
-            LIMIT 120
-        """).fetchall()
+        rows = cur.execute(
+            "SELECT DISTINCT trade_date FROM strategy_signals_daily ORDER BY trade_date DESC LIMIT 120"
+        ).fetchall()
         return [str(r[0]) for r in rows]
     except Exception:
         return []
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=1800)
+@ttl_cache(ttl=1800)
 def load_pattern_counts(_con_id: int, db_path: str, trade_date: str) -> dict[str, int]:
-    """当日各策略命中家数。"""
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     counts = {k: 0 for k in _PATTERN_META}
     try:
-        rows = con.execute("""
-            SELECT strategy, COUNT(*)
-            FROM strategy_signals_daily
-            WHERE trade_date = $1
-            GROUP BY strategy
-        """, [trade_date]).fetchall()
+        rows = cur.execute(
+            "SELECT strategy, COUNT(*) FROM strategy_signals_daily WHERE trade_date = $1 GROUP BY strategy",
+            [trade_date],
+        ).fetchall()
         for strat, cnt in rows:
             counts[str(strat)] = int(cnt)
     except Exception:
         pass
+    finally:
+        cur.close()
     return counts
 
 
-@st.cache_data(ttl=1800)
+@ttl_cache(ttl=1800)
 def load_pattern_signals(
     _con_id: int, db_path: str, trade_date: str, strategy: str | None = None
 ) -> pd.DataFrame:
-    """加载某日形态选股结果，叠加三线红(strict)与放量标记。"""
     con = get_con(db_path)
     rps_cols = _table_columns(con, "rps_stock_daily")
     if "is_volume_surge_tukey" in rps_cols:
@@ -104,8 +88,9 @@ def load_pattern_signals(
 
     strat_where = "AND p.strategy = $2" if strategy else ""
     params = [trade_date, strategy] if strategy else [trade_date]
+    cur = con.cursor()
     try:
-        return con.execute(f"""
+        return cur.execute(f"""
             SELECT
                 p.strategy                                   AS strategy_key,
                 p.symbol                                     AS 代码,
@@ -135,17 +120,18 @@ def load_pattern_signals(
         """, params).df()
     except Exception:
         return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=1800)
+@ttl_cache(ttl=1800)
 def load_pattern_trend(
     _con_id: int, db_path: str, end_date: str, n_days: int = 60
 ) -> pd.DataFrame:
-    """近 N 个交易日各形态策略每日命中家数走势。"""
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     lookback_days = max(int(n_days) * 3, 180)
     try:
-        return con.execute(f"""
+        return cur.execute(f"""
             WITH dates AS (
                 SELECT DISTINCT trade_date
                 FROM strategy_signals_daily
@@ -164,219 +150,164 @@ def load_pattern_trend(
         """, [end_date, n_days]).df()
     except Exception:
         return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-def render_patterns(con_id: int, db_path: str) -> None:
-    import plotly.graph_objects as go
-
+def render_patterns(con_id: int, db_path: str, open_kline: Callable) -> None:
     dates = load_pattern_dates(con_id, db_path)
     if not dates:
-        st.warning(
-            "strategy_signals_daily 暂无形态选股数据。"
-            "请先到 ⚙️ 数据管理 点击「🎯 仅补算形态选股」或执行日常刷新 / 初始化历史。"
+        ui.label("strategy_signals_daily 暂无形态选股数据，请先到「数据与更新管理」执行日常刷新或初始化历史。").classes(
+            "text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-4 w-full"
         )
         return
 
-    # ── 顶部日期切换 ────────────────────────────────────────────────────
-    selected_date = render_date_nav(dates, "pt_date", key_prefix="pt")
+    ind_df = load_industry(con_id, db_path)
+    state: dict[str, Any] = {
+        "date": dates[0],
+        "strategy": "ALL",
+        "only_szh": False,
+        "only_surge": False,
+        "min_hits": 1,
+        "bucket": "全部",
+        "hide_veto": False,
+        "tab": "list",
+    }
 
-    xihu_keys = [k for k, v in _PATTERN_META.items() if v.get("group") == "xihu"]
-    seq_keys = [k for k, v in _PATTERN_META.items() if v.get("group") != "xihu"]
+    @ui.refreshable
+    def body() -> None:
+        sel_d = state["date"]
+        counts = load_pattern_counts(con_id, db_path, sel_d)
+        total_sigs = sum(counts.values())
 
-    st.caption(
-        f"共 {len(_PATTERN_META)} 个策略：西湖趋势买点（{len(xihu_keys)}）+ Sequoia-X 形态（{len(seq_keys)}），"
-        "基于前复权 OHLC，已剔除北交所、ST/退与停牌日。"
-    )
+        with ui.card().classes("ms-card w-full p-3 gap-2"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-3"):
+                render_date_nav(dates, sel_d, lambda d: _upd(date=d))
+                ui.toggle(
+                    {"list": "🎯 形态信号池", "trend": "📈 近 60 日触发趋势"},
+                    value=state["tab"],
+                    on_change=lambda e: _upd(tab=e.value),
+                ).props("dense no-caps unelevated toggle-color=primary")
 
-    # ── 当日各策略命中家数概览（按西湖 / Sequoia-X 分组卡片展示，不截断标签）──
-    counts = load_pattern_counts(con_id, db_path, selected_date)
-    render_strategy_chips(
-        f"西湖趋势买点（{len(xihu_keys)}）",
-        [(_PATTERN_META[k]["label"], counts.get(k, 0)) for k in xihu_keys],
-    )
-    render_strategy_chips(
-        f"Sequoia-X K线形态（{len(seq_keys)}）",
-        [(_PATTERN_META[k]["label"], counts.get(k, 0)) for k in seq_keys],
-    )
-
-    tab_list, tab_trend = st.tabs([
-        "📋 策略选股明细",
-        "📈 近60日命中走势",
-    ])
-
-    # ── Tab 1: 选股明细 + 分组多选 + 多策略共振 + K 线弹窗 ──────────────
-    with tab_list:
-        all_keys = list(_PATTERN_META.keys())
-        if "pt_selected_strats" not in st.session_state:
-            st.session_state["pt_selected_strats"] = list(xihu_keys)
-
-        p1, p2, p3, p4 = st.columns([1.2, 1.2, 1.3, 2.3])
-        if p1.button("🌊 西湖买点全选", use_container_width=True, key="pt_preset_xihu"):
-            st.session_state["pt_selected_strats"] = list(xihu_keys)
-            st.rerun()
-        if p2.button("⚡ 全部14策略", use_container_width=True, key="pt_preset_all"):
-            st.session_state["pt_selected_strats"] = list(all_keys)
-            st.rerun()
-        if p3.button("🌲 Sequoia-X全选", use_container_width=True, key="pt_preset_seq"):
-            st.session_state["pt_selected_strats"] = list(seq_keys)
-            st.rerun()
-        only_resonance = p4.checkbox(
-            "🔥 仅看多策略共振（命中 ≥ 2）", value=False, key="pt_only_resonance"
-        )
-
-        def _fmt_strat(k: str) -> str:
-            m = _PATTERN_META[k]
-            tag = "西湖" if m.get("group") == "xihu" else "形态"
-            return f"[{tag}] {m['label']} ({counts.get(k, 0)})"
-
-        selected_strats = st.multiselect(
-            "选择策略（支持跨组多选合并共振）",
-            options=all_keys,
-            format_func=_fmt_strat,
-            key="pt_selected_strats",
-        )
-
-        if not selected_strats:
-            st.info("请在上方至少勾选 1 个策略。")
-        else:
-            single_mode = len(selected_strats) == 1
-            raw_all = load_pattern_signals(
-                con_id, db_path, selected_date,
-                strategy=selected_strats[0] if single_mode else None,
-            )
-            raw = (
-                raw_all[raw_all["strategy_key"].isin(selected_strats)].copy()
-                if not raw_all.empty else raw_all
-            )
-            industry_df = load_industry(con_id, db_path)
-
-            if single_mode:
-                st.caption(f"策略说明：{_PATTERN_META[selected_strats[0]]['desc']}")
-
-            if raw.empty:
-                st.info(f"{selected_date} 当前所选策略无命中个股")
-            else:
-                raw["触发策略"] = raw["strategy_key"].map(
-                    lambda k: _PATTERN_META.get(k, {}).get("label", k)
-                )
-
-                if not single_mode:
-                    agg = (
-                        raw.groupby("代码", as_index=False)
-                        .agg({
-                            "名称": "first",
-                            "触发策略": lambda s: " / ".join(dict.fromkeys(s)),
-                            "strategy_key": "nunique",
-                            "形态摘要": lambda s: "；".join(dict.fromkeys(s.dropna().astype(str))),
-                            "现价": "first",
-                            "涨跌幅": "first",
-                            "成交额亿": "first",
-                            "换手率": "first",
-                            "流通市值亿": "first",
-                            "RPS50": "first",
-                            "RPS120": "first",
-                            "RPS250": "first",
-                            "三线红": "any",
-                            "放量": "any",
+        if state["tab"] == "trend":
+            tdf = load_pattern_trend(con_id, db_path, sel_d, n_days=60)
+            with ui.card().classes("ms-card w-full p-3"):
+                if tdf.empty:
+                    ui.label("暂无趋势数据").classes("text-slate-400")
+                else:
+                    piv = tdf.pivot(index="trade_date", columns="strategy", values="cnt").fillna(0).sort_index()
+                    x_d = [str(d)[:10] for d in piv.index]
+                    series = []
+                    for sk in piv.columns:
+                        lbl = _PATTERN_META.get(str(sk), {}).get("label", str(sk))
+                        series.append({
+                            "name": lbl,
+                            "type": "line",
+                            "showSymbol": False,
+                            "data": [int(v) for v in piv[sk]],
+                            "lineStyle": {"color": _PATTERN_COLORS.get(str(sk), "#64748B"), "width": 1.6},
                         })
-                        .rename(columns={"strategy_key": "命中数"})
-                    )
-                    df = _attach_industry(agg, industry_df)
-                    sort_opts = ["命中数", "成交额亿", "流通市值亿", "涨跌幅", "RPS250", "RPS120", "RPS50", "换手率"]
-                    default_sort = "命中数"
-                else:
-                    df = _attach_industry(raw.drop(columns=["strategy_key", "触发策略"]), industry_df)
-                    sort_opts = ["流通市值亿", "成交额亿", "涨跌幅", "RPS250", "RPS120", "RPS50", "换手率"]
-                    default_sort = _PATTERN_META[selected_strats[0]]["default_sort"]
+                    render_echart({
+                        "title": {"text": "近 60 日各形态策略每日触发家数", "textStyle": {"fontSize": 14}},
+                        "tooltip": {"trigger": "axis"},
+                        "legend": {"type": "scroll", "bottom": 0},
+                        "grid": {"left": 45, "right": 18, "top": 44, "bottom": 42},
+                        "xAxis": {"type": "category", "data": x_d},
+                        "yAxis": {"type": "value"},
+                        "series": series,
+                    }, height=440)
+            return
 
-                s2, s3, s4, s5 = st.columns([2.0, 1.6, 1.0, 1.0])
-                ind_opts = ["全部"] + sorted(
-                    {x for s in df["所属行业"].dropna().astype(str) for x in s.split(" / ") if x}
-                )
-                ind_filter = s2.selectbox("行业筛选", ind_opts, key="pt_ind")
-                sort_idx = sort_opts.index(default_sort) if default_sort in sort_opts else 0
-                sort_key = f"pt_sort_{'multi' if not single_mode else selected_strats[0]}"
-                sort_col = s3.selectbox("排序列", sort_opts, index=sort_idx, key=sort_key)
-                only_szh = s4.checkbox("仅三线红", value=False, key="pt_only_szh")
-                only_surge = s5.checkbox("仅放量", value=False, key="pt_only_surge")
+        # 策略筹码选择条
+        strat_opts = {"ALL": f"全部策略 ({total_sigs})"}
+        for k, meta in _PATTERN_META.items():
+            strat_opts[k] = f"{meta.get('label', k)} ({counts.get(k, 0)})"
 
-                view = df.copy()
-                if only_resonance:
-                    if "命中数" in view.columns:
-                        view = view[view["命中数"] >= 2]
-                    else:
-                        st.caption("提示：当前仅勾选了 1 个策略，「多策略共振（命中 ≥ 2）」需至少勾选 2 个策略才会生效。")
-                if ind_filter != "全部":
-                    view = view[view["所属行业"].fillna("").apply(
-                        lambda s: ind_filter in s.split(" / ")
-                    )]
-                if only_szh:
-                    view = view[view["三线红"] == True]
-                if only_surge:
-                    view = view[view["放量"] == True]
-                if sort_col in view.columns:
-                    secondary = "成交额亿" if sort_col != "成交额亿" else "流通市值亿"
-                    view = view.sort_values(
-                        [sort_col, secondary], ascending=[False, False], na_position="last"
-                    )
-                view = view.reset_index(drop=True)
-                view = apply_dragon_tag_filter(
-                    con_id, db_path, view, selected_date, key_prefix="pt", code_col="代码"
-                )
+        with ui.card().classes("ms-card w-full p-3 gap-2"):
+            with ui.row().classes("w-full items-center gap-3 flex-wrap"):
+                ui.select(
+                    options=strat_opts,
+                    value=state["strategy"],
+                    label="形态策略",
+                    on_change=lambda e: _upd(strategy=e.value or "ALL"),
+                ).props("dense outlined options-dense").classes("w-64")
+                ui.checkbox("仅看三线红", value=state["only_szh"],
+                            on_change=lambda e: _upd(only_szh=bool(e.value))).props("dense")
+                ui.checkbox("仅看放量", value=state["only_surge"],
+                            on_change=lambda e: _upd(only_surge=bool(e.value))).props("dense")
+                if state["strategy"] == "ALL":
+                    ui.number("最少共振策略数", value=state["min_hits"], min=1, max=14, step=1,
+                              on_change=lambda e: _upd(min_hits=int(e.value or 1))).props("dense outlined").classes("w-36")
+            render_dragon_filter_bar(
+                state["bucket"], state["hide_veto"],
+                lambda b, h: _upd(bucket=b, hide_veto=h),
+            )
 
-                if view.empty:
-                    st.info("当前筛选条件下无符合个股")
-                else:
-                    clicked = render_stock_table(view, key="pt_tbl", height=560)
+        raw = load_pattern_signals(
+            con_id, db_path, sel_d,
+            None if state["strategy"] == "ALL" else state["strategy"],
+        )
+        if raw.empty:
+            ui.label(f"{sel_d} 当前策略无命中信号。").classes("text-slate-400 text-sm py-4")
+            return
 
-                    c_sp, c_dl = st.columns([4, 1])
-                    csv = view.to_csv(index=False, encoding="utf-8-sig")
-                    fname_tag = selected_strats[0] if single_mode else f"multi_{len(selected_strats)}"
-                    c_dl.download_button(
-                        label="下载 CSV",
-                        data=csv,
-                        file_name=f"patterns_{fname_tag}_{selected_date}.csv",
-                        mime="text/csv",
-                        use_container_width=True,
-                    )
-
-                    if clicked:
-                        _kline_dialog(
-                            con_id, db_path, clicked[0], clicked[1], selected_date,
-                            stock_list=_extract_stock_list(view),
-                        )
-
-    # ── Tab 2: 近 60 日各策略命中走势 ──────────────────────────────────
-    with tab_trend:
-        trend = load_pattern_trend(con_id, db_path, selected_date, n_days=60)
-        if trend.empty:
-            st.info("暂无历史形态选股走势数据（请先执行历史回填或「🎯 仅补算形态选股」）")
+        if state["strategy"] == "ALL":
+            agg_rows = []
+            for sym, grp in raw.groupby("代码", sort=False):
+                first = grp.iloc[0]
+                labels = [_PATTERN_META.get(str(k), {}).get("label", str(k)) for k in grp["strategy_key"]]
+                notes = [str(n) for n in grp["形态摘要"] if pd.notna(n) and str(n).strip()]
+                agg_rows.append({
+                    "代码": sym,
+                    "名称": first["名称"],
+                    "命中数": len(labels),
+                    "触发策略": " / ".join(dict.fromkeys(labels)),
+                    "形态摘要": "；".join(notes[:3]),
+                    "现价": first["现价"],
+                    "涨跌幅": first["涨跌幅"],
+                    "成交额亿": first["成交额亿"],
+                    "换手率": first["换手率"],
+                    "流通市值亿": first["流通市值亿"],
+                    "RPS50": first["RPS50"],
+                    "RPS120": first["RPS120"],
+                    "RPS250": first["RPS250"],
+                    "三线红": bool(first["三线红"]),
+                    "放量": bool(first["放量"]),
+                })
+            view = pd.DataFrame(agg_rows).sort_values(["命中数", "成交额亿"], ascending=[False, False]).reset_index(drop=True)
+            if state["min_hits"] > 1:
+                view = view[view["命中数"] >= int(state["min_hits"])]
         else:
-            piv = (
-                trend.pivot(index="trade_date", columns="strategy", values="cnt")
-                .fillna(0)
-                .sort_index()
-            )
-            x_dates = piv.index.astype(str)
-            pfig = go.Figure()
-            for skey, meta in _PATTERN_META.items():
-                if skey in piv.columns:
-                    pfig.add_trace(go.Scatter(
-                        x=x_dates,
-                        y=piv[skey],
-                        name=meta["label"],
-                        mode="lines+markers",
-                        line=dict(color=_PATTERN_COLORS.get(skey, "#3B82F6"), width=2),
-                        marker=dict(size=4),
-                    ))
-            pfig.update_layout(
-                height=440,
-                margin=dict(l=10, r=10, t=30, b=10),
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-                yaxis_title="命中家数",
-                hovermode="x unified",
-            )
-            apply_plotly_theme(pfig)
-            st.plotly_chart(pfig, use_container_width=True)
-            st.caption("点击图例可单独隐藏/显示某一策略曲线，观察不同市场阶段各形态的信号密度。")
+            view = raw.drop(columns=["strategy_key"], errors="ignore").copy()
 
+        if state["only_szh"] and "三线红" in view.columns:
+            view = view[view["三线红"] == True]
+        if state["only_surge"] and "放量" in view.columns:
+            view = view[view["放量"] == True]
+        if not view.empty and not ind_df.empty:
+            view = _attach_industry(view, ind_df)
+        view = filter_dragon_tags(
+            con_id, db_path, view.reset_index(drop=True), sel_d,
+            bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
+        )
+
+        render_kpi_row([
+            ("命中标的家数", f"{len(view)} 只", sel_d),
+            ("当日总信号", f"{total_sigs} 条", "14 策略合计"),
+            ("叠加三线红", f"{int(view['三线红'].sum()) if (not view.empty and '三线红' in view.columns) else 0} 只", "趋势共振"),
+            ("叠加放量", f"{int(view['放量'].sum()) if (not view.empty and '放量' in view.columns) else 0} 只", "量价齐升"),
+        ])
+
+        with ui.card().classes("ms-card w-full p-3"):
+            render_stock_aggrid(
+                view,
+                on_stock_click=lambda sym, nm, slist: open_kline(sym, nm, sel_d, stock_list=slist),
+                height=540,
+                csv_filename=f"patterns_{state['strategy']}_{sel_d}.csv",
+            )
+
+    def _upd(**kw: Any) -> None:
+        state.update(kw)
+        body.refresh()
+
+    body()

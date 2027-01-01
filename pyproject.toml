@@ -7,8 +7,7 @@ dependencies = [
     "pandas>=2.0",
     "pyyaml>=6.0",
     "click>=8.0",
-    "streamlit>=1.30",
-    "plotly>=5.0",
+    "nicegui>=2.0",
 ]
 
 [project.optional-dependencies]

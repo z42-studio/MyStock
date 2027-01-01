@@ -36,6 +36,7 @@ _PRUNE_SUFFIXES = frozenset({
     ".cpp",
     ".pxd",
     ".pyx",
+    ".pyi",
 })
 
 _PIP_PREFIXES = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack")

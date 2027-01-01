@@ -22,8 +22,8 @@ set DB=%~dp0data\tdx.db
 REM 若嵌入式 python 不存在，回退到系统 python
 if not exist "%PY%" set PY=python
 
-echo 正在启动 MyStock 看板...
-"%PY%" -m streamlit run ui\streamlit_app.py -- --db "%DB%"
+echo 正在启动 MyStock 看板（NiceGUI）...
+"%PY%" ui\app.py --db "%DB%" --port 8501
 
 pause
 endlocal

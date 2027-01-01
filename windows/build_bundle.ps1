@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     One-click Windows portable bundle builder for MyStock.
 .DESCRIPTION
@@ -55,7 +55,7 @@ function Test-EmbeddedPythonReady {
     $prevPref = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        & $PythonExe -c "import duckdb, pandas, yaml, click, streamlit, plotly" 2>$null | Out-Null
+        & $PythonExe -c "import duckdb, pandas, yaml, click, nicegui" 2>$null | Out-Null
         return ($LASTEXITCODE -eq 0)
     } catch {
         return $false
@@ -160,9 +160,9 @@ if ($canReusePython) {
     & $PyExe @pipArgs
     Assert-LastExit "install pip"
 
-    # Install slim runtime dependencies (no matplotlib, no akshare)
+    # Install slim runtime dependencies (NiceGUI, no streamlit/pyarrow/plotly/matplotlib/akshare)
     Write-Host "[DEPS]  Installing slim dependencies..."
-    $deps = @("duckdb>=0.10", "pandas>=2.0", "pyyaml>=6.0", "click>=8.0", "streamlit>=1.30", "plotly>=5.0")
+    $deps = @("duckdb>=0.10", "pandas>=2.0", "pyyaml>=6.0", "click>=8.0", "nicegui>=2.0")
     $installArgs = @("-m", "pip", "install", "--no-cache-dir", "--no-warn-script-location")
     if (-not [string]::IsNullOrWhiteSpace($PipIndex)) {
         $installArgs += @("-i", $PipIndex)
@@ -185,7 +185,7 @@ if ($canReusePython) {
 # Step 2: Sync project code & launcher
 # ------------------------------------------------------------------
 Write-Host "[COPY]  Syncing project directories..."
-foreach ($dirName in @("cli", "core", "ui", "sql", "config", ".streamlit")) {
+foreach ($dirName in @("cli", "core", "ui", "sql", "config")) {
     $src = Join-Path $RepoRoot $dirName
     $dst = Join-Path $OutDir $dirName
     Copy-CleanTree -Src $src -Dst $dst
@@ -223,7 +223,7 @@ if (-not [string]::IsNullOrWhiteSpace($Tdx2dbPath) -and (Test-Path $Tdx2dbPath))
 # Step 3: Smoke test embedded Python imports
 # ------------------------------------------------------------------
 Write-Host "[CHECK] Verifying embedded Python imports..."
-& $PyExe -c "import duckdb, pandas, yaml, click, streamlit, plotly; from core.sentiment_sync import _parse_zt_pool; from core.sw_sync import fetch_industry_boards; print('[CHECK] OK - pandas', pandas.__version__, 'duckdb', duckdb.__version__)"
+& $PyExe -c "import duckdb, pandas, yaml, click, nicegui; from ui.app import build_app; from core.sentiment_sync import _parse_zt_pool; from core.sw_sync import fetch_industry_boards; print('[CHECK] OK - pandas', pandas.__version__, 'duckdb', duckdb.__version__, 'nicegui', nicegui.__version__)"
 Assert-LastExit "import smoke test"
 
 $totalBytes = (Get-ChildItem -Path $OutDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum

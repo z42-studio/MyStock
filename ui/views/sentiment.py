@@ -1,19 +1,26 @@
-"""A股情绪周期页面（涨停/跌停/炸板池及连板高度）。"""
+"""A股情绪周期 NiceGUI 视图（涨停/跌停/炸板四联 ECharts 图 + 三池 AG Grid 明细）。"""
 from __future__ import annotations
 
+from typing import Any, Callable
+
 import pandas as pd
-import streamlit as st
+from nicegui import ui
 
-from ui.db_state import filter_dragon_tags, get_con, render_dragon_filter_bar
-from ui.kline_modal import _extract_stock_list, _kline_dialog
-from ui.stock_table import render_stock_table
-from ui.theme import apply_plotly_theme, render_date_nav, render_page_header
+from ui.components import (
+    render_date_nav,
+    render_dragon_filter_bar,
+    render_echart,
+    render_kpi_row,
+    render_stock_aggrid,
+)
+from ui.db_state import filter_dragon_tags, get_con, ttl_cache
 
-@st.cache_data(ttl=300)
+
+@ttl_cache(ttl=300)
 def load_sentiment_series(_con_id: int, db_path: str, days: int = 120) -> pd.DataFrame:
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     try:
-        return con.execute(f"""
+        return cur.execute(f"""
             SELECT trade_date AS 日期,
                    zt_count, dt_count, zbgc_count,
                    ROUND(zt_seal_rate * 100, 1)  AS zt_seal_pct,
@@ -25,19 +32,20 @@ def load_sentiment_series(_con_id: int, db_path: str, days: int = 120) -> pd.Dat
                    break_count, break_risk_count,
                    ROUND(break_risk_ratio * 100, 1) AS break_risk_pct
             FROM sentiment_daily
-            ORDER BY trade_date DESC LIMIT {days}
+            ORDER BY trade_date DESC LIMIT {int(days)}
         """).df().iloc[::-1].reset_index(drop=True)
     except Exception:
         return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_pool_detail(_con_id: int, db_path: str, trade_date: str, pool: str) -> pd.DataFrame:
-    con = get_con(db_path)
-    table = {"涨停": "zt_pool_daily", "跌停": "dt_pool_daily", "炸板": "zbgc_pool_daily"}[pool]
+    cur = get_con(db_path).cursor()
     try:
         if pool == "涨停":
-            return con.execute("""
+            return cur.execute("""
                 SELECT symbol AS 代码, name AS 名称, close AS 现价,
                        ROUND(pct_change,2) AS 涨跌幅,
                        consecutive AS 连板数,
@@ -50,7 +58,7 @@ def load_pool_detail(_con_id: int, db_path: str, trade_date: str, pool: str) -> 
                 ORDER BY consecutive DESC, seal_amount DESC
             """, [trade_date]).df()
         if pool == "跌停":
-            return con.execute("""
+            return cur.execute("""
                 SELECT symbol AS 代码, name AS 名称, close AS 现价,
                        ROUND(pct_change,2) AS 涨跌幅,
                        consecutive_dt AS 连续跌停,
@@ -61,8 +69,7 @@ def load_pool_detail(_con_id: int, db_path: str, trade_date: str, pool: str) -> 
                 FROM dt_pool_daily WHERE trade_date=$1
                 ORDER BY consecutive_dt DESC, seal_amount DESC
             """, [trade_date]).df()
-        # 炸板
-        return con.execute("""
+        return cur.execute("""
             SELECT symbol AS 代码, name AS 名称, close AS 现价,
                    ROUND(pct_change,2) AS 涨跌幅,
                    open_count AS 炸板次数,
@@ -74,164 +81,143 @@ def load_pool_detail(_con_id: int, db_path: str, trade_date: str, pool: str) -> 
         """, [trade_date]).df()
     except Exception:
         return pd.DataFrame()
+    finally:
+        cur.close()
 
 
-@st.cache_data(ttl=300)
+@ttl_cache(ttl=300)
 def load_sentiment_dates(_con_id: int, db_path: str) -> list[str]:
-    con = get_con(db_path)
+    cur = get_con(db_path).cursor()
     try:
-        rows = con.execute(
+        rows = cur.execute(
             "SELECT DISTINCT trade_date FROM sentiment_daily ORDER BY trade_date DESC LIMIT 250"
         ).fetchall()
         return [str(r[0]) for r in rows]
     except Exception:
         return []
+    finally:
+        cur.close()
 
 
-def render_sentiment(con_id: int, db_path: str) -> None:
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
+def _to_list(s: pd.Series) -> list[Any]:
+    return [None if pd.isna(v) else float(v) for v in s]
 
+
+def render_sentiment(con_id: int, db_path: str, open_kline: Callable) -> None:
     dates = load_sentiment_dates(con_id, db_path)
     if not dates:
-        st.warning("sentiment_daily 暂无数据，请先同步股池并运行计算")
+        ui.label("sentiment_daily 暂无数据，请先同步股池并运行计算。").classes(
+            "text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-4 w-full"
+        )
         return
-
-    # 顶部日期选择（用于池详情）
-    import datetime
-    all_pool_dates = sorted({d for d in dates})
-    tc1, tc2 = st.columns([2, 5])
-    picked = tc1.date_input("查看日期（股池详情）", value=datetime.date.fromisoformat(dates[0]),
-                             min_value=datetime.date.fromisoformat(dates[-1]),
-                             max_value=datetime.date.fromisoformat(dates[0]), key="sent_date")
-    selected_date = picked.isoformat()
-    if selected_date not in {d for d in dates}:
-        valid = [d for d in sorted(dates) if d <= selected_date]
-        selected_date = valid[-1] if valid else dates[0]
 
     df = load_sentiment_series(con_id, db_path)
     if df.empty:
-        st.info("暂无情绪数据")
+        ui.label("暂无情绪数据").classes("text-slate-400")
         return
 
-    df["日期"] = pd.to_datetime(df["日期"])
+    x_dates = [str(d)[:10] for d in df["日期"]]
+    state: dict[str, Any] = {
+        "date": dates[0],
+        "bucket": "全部",
+        "hide_veto": False,
+        "pool": "涨停",
+    }
 
-    # ── 统计概览（选中日当日）──────────────────────────────────────────
-    row = df[df["日期"].dt.date.astype(str) == selected_date]
-    if not row.empty:
-        r = row.iloc[0]
-        m1,m2,m3,m4,m5,m6,m7 = st.columns(7)
-        m1.metric("涨停", int(r["zt_count"]) if pd.notna(r["zt_count"]) else "-")
-        m2.metric("跌停", int(r["dt_count"]) if pd.notna(r["dt_count"]) else "-")
-        m3.metric("炸板", int(r["zbgc_count"]) if pd.notna(r["zbgc_count"]) else "-")
-        m4.metric("涨停封板率", f"{r['zt_seal_pct']:.1f}%" if pd.notna(r["zt_seal_pct"]) else "-")
-        m5.metric("最高连板", int(r["max_consecutive"]) if pd.notna(r["max_consecutive"]) else "-")
-        m6.metric("昨涨停今收益", f"{r['prev_zt_ret']:.2f}%" if pd.notna(r["prev_zt_ret"]) else "-")
-        m7.metric("断板风险率", f"{r['break_risk_pct']:.1f}%" if pd.notna(r["break_risk_pct"]) else "-")
+    # ── 时序四联图（仅渲染一次，切换下方股池日期/过滤时不重绘图表）──
+    with ui.card().classes("ms-card w-full p-3 gap-2"):
+        ui.label("近 120 交易日市场情绪四联图").classes("text-sm font-bold text-slate-700")
+        with ui.grid(columns=2).classes("w-full gap-3"):
+            render_echart({
+                "title": {"text": "涨跌停与炸板家数", "textStyle": {"fontSize": 13}},
+                "tooltip": {"trigger": "axis"},
+                "legend": {"right": 10, "top": 2, "textStyle": {"fontSize": 11}},
+                "grid": {"left": 45, "right": 16, "top": 54, "bottom": 28},
+                "xAxis": {"type": "category", "data": x_dates},
+                "yAxis": {"type": "value"},
+                "series": [
+                    {"name": "涨停", "type": "bar", "stack": "zt", "data": _to_list(df["zt_count"]), "itemStyle": {"color": "#DC2626"}},
+                    {"name": "跌停", "type": "bar", "stack": "zt", "data": [-v if v is not None else None for v in _to_list(df["dt_count"])], "itemStyle": {"color": "#16A34A"}},
+                    {"name": "炸板", "type": "line", "showSymbol": False, "data": _to_list(df["zbgc_count"]), "lineStyle": {"color": "#F59E0B", "width": 1.6}},
+                ],
+            }, height=250)
+            render_echart({
+                "title": {"text": "封板率 %", "textStyle": {"fontSize": 13}},
+                "tooltip": {"trigger": "axis"},
+                "legend": {"right": 10, "top": 2, "textStyle": {"fontSize": 11}},
+                "grid": {"left": 45, "right": 16, "top": 54, "bottom": 28},
+                "xAxis": {"type": "category", "data": x_dates},
+                "yAxis": {"type": "value"},
+                "series": [
+                    {"name": "涨停封板率", "type": "line", "showSymbol": False, "data": _to_list(df["zt_seal_pct"]), "lineStyle": {"color": "#DC2626", "width": 1.8}},
+                    {"name": "跌停封板率", "type": "line", "showSymbol": False, "data": _to_list(df["dt_seal_pct"]), "lineStyle": {"color": "#2563EB", "width": 1.5, "type": "dashed"}},
+                ],
+            }, height=250)
+            render_echart({
+                "title": {"text": "T+1 溢价收益 %", "textStyle": {"fontSize": 13}},
+                "tooltip": {"trigger": "axis"},
+                "legend": {"right": 10, "top": 2, "textStyle": {"fontSize": 11}},
+                "grid": {"left": 45, "right": 16, "top": 54, "bottom": 28},
+                "xAxis": {"type": "category", "data": x_dates},
+                "yAxis": {"type": "value"},
+                "series": [
+                    {"name": "昨涨停今收益", "type": "line", "showSymbol": False, "data": _to_list(df["prev_zt_ret"]), "lineStyle": {"color": "#DC2626", "width": 1.6}},
+                    {"name": "昨连板今收益", "type": "line", "showSymbol": False, "data": _to_list(df["prev_lb_ret"]), "lineStyle": {"color": "#7C3AED", "width": 1.6}},
+                    {"name": "昨炸板今收益", "type": "line", "showSymbol": False, "data": _to_list(df["prev_zb_ret"]), "lineStyle": {"color": "#F59E0B", "width": 1.5}},
+                ],
+            }, height=250)
+            render_echart({
+                "title": {"text": "断板风险 %", "textStyle": {"fontSize": 13}},
+                "tooltip": {"trigger": "axis"},
+                "grid": {"left": 45, "right": 16, "top": 42, "bottom": 28},
+                "xAxis": {"type": "category", "data": x_dates},
+                "yAxis": {"type": "value"},
+                "series": [
+                    {"name": "断板风险%", "type": "line", "showSymbol": False, "areaStyle": {"color": "rgba(220,38,38,0.12)"}, "data": _to_list(df["break_risk_pct"]), "lineStyle": {"color": "#DC2626", "width": 1.8}},
+                ],
+            }, height=250)
 
-    st.divider()
+    @ui.refreshable
+    def pool_section() -> None:
+        sel_d = state["date"]
+        row = df[df["日期"].astype(str).str[:10] == sel_d]
+        with ui.card().classes("ms-card w-full p-3 gap-2"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-3"):
+                render_date_nav(dates, sel_d, lambda d: (state.__setitem__("date", d), pool_section.refresh()), label="股池日期")
+                render_dragon_filter_bar(
+                    state["bucket"], state["hide_veto"],
+                    lambda b, h: (state.update(bucket=b, hide_veto=h), pool_section.refresh()),
+                )
 
-    # ── 时序图 ─────────────────────────────────────────────────────────
-    fig = make_subplots(
-        rows=4, cols=1, shared_xaxes=True,
-        subplot_titles=("涨跌停家数", "封板率 %", "T+1 收益 %", "断板风险 %"),
-        vertical_spacing=0.07,
-        row_heights=[0.3, 0.2, 0.25, 0.25],
-    )
-    x = df["日期"]
+        if not row.empty:
+            r = row.iloc[0]
+            render_kpi_row([
+                ("涨停", int(r["zt_count"]) if pd.notna(r["zt_count"]) else "-", None),
+                ("跌停", int(r["dt_count"]) if pd.notna(r["dt_count"]) else "-", None),
+                ("炸板", int(r["zbgc_count"]) if pd.notna(r["zbgc_count"]) else "-", None),
+                ("涨停封板率", f"{r['zt_seal_pct']:.1f}%" if pd.notna(r["zt_seal_pct"]) else "-", None),
+                ("最高连板", int(r["max_consecutive"]) if pd.notna(r["max_consecutive"]) else "-", None),
+                ("昨涨停今收益", f"{r['prev_zt_ret']:.2f}%" if pd.notna(r["prev_zt_ret"]) else "-", None),
+                ("断板风险率", f"{r['break_risk_pct']:.1f}%" if pd.notna(r["break_risk_pct"]) else "-", None),
+            ])
 
-    # 1. 涨跌停家数
-    fig.add_trace(go.Bar(x=x, y=df["zt_count"],  name="涨停", marker_color="#d62728"), row=1, col=1)
-    fig.add_trace(go.Bar(x=x, y=-df["dt_count"], name="跌停", marker_color="#1f77b4"), row=1, col=1)
-    fig.add_trace(go.Scatter(x=x, y=df["zbgc_count"], name="炸板",
-                             mode="lines", line=dict(color="orange", width=1.5)), row=1, col=1)
+        ui.toggle(
+            {"涨停": "📈 涨停池", "跌停": "📉 跌停池", "炸板": "💥 炸板池"},
+            value=state["pool"],
+            on_change=lambda e: (state.__setitem__("pool", e.value), pool_section.refresh()),
+        ).props("dense no-caps unelevated toggle-color=primary")
 
-    # 2. 封板率
-    fig.add_trace(go.Scatter(x=x, y=df["zt_seal_pct"], name="涨停封板率",
-                             mode="lines", line=dict(color="#d62728", width=1.5)), row=2, col=1)
-    fig.add_trace(go.Scatter(x=x, y=df["dt_seal_pct"], name="跌停封板率",
-                             mode="lines", line=dict(color="#1f77b4", width=1.5, dash="dot")), row=2, col=1)
-
-    # 3. T+1 收益
-    fig.add_trace(go.Scatter(x=x, y=df["prev_zt_ret"], name="昨涨停今收益",
-                             mode="lines", line=dict(color="#d62728", width=1.5)), row=3, col=1)
-    fig.add_trace(go.Scatter(x=x, y=df["prev_lb_ret"], name="昨连板今收益",
-                             mode="lines", line=dict(color="purple", width=1.5)), row=3, col=1)
-    fig.add_trace(go.Scatter(x=x, y=df["prev_zb_ret"], name="昨炸板今收益",
-                             mode="lines", line=dict(color="orange", width=1.5)), row=3, col=1)
-    fig.add_hline(y=0, line_dash="dash", line_color="gray", row=3, col=1)
-
-    # 4. 断板风险
-    fig.add_trace(go.Scatter(x=x, y=df["break_risk_pct"], name="断板风险%",
-                             mode="lines", fill="tozeroy",
-                             line=dict(color="crimson", width=1.5)), row=4, col=1)
-
-    fig.update_layout(height=700, showlegend=True,
-                      legend=dict(orientation="h", y=-0.05),
-                      margin=dict(l=40, r=20, t=40, b=40),
-                      barmode="relative")
-    apply_plotly_theme(fig)
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.divider()
-
-    # ── 当日股池详情 ──────────────────────────────────────────────────
-    st.subheader(f"股池详情 — {selected_date}")
-    bucket_mode, hide_vetoed = render_dragon_filter_bar("sent")
-    tab_zt, tab_dt, tab_zb = st.tabs(["📈 涨停池", "📉 跌停池", "💥 炸板池"])
-    sent_clicked = None
-    sent_list: list[tuple[str, str]] = []
-
-    with tab_zt:
-        d = load_pool_detail(con_id, db_path, selected_date, "涨停")
-        if d.empty:
-            st.info("当日无涨停数据（需先同步股池）")
-        else:
-            d_view = filter_dragon_tags(
-                con_id, db_path, d, selected_date,
-                bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="代码",
-            )
-            if d_view.empty:
-                st.info("当前主线过滤条件下无符合个股")
-            else:
-                c_zt = render_stock_table(d_view, key="sent_zt_tbl", height=500)
-                if c_zt and not sent_clicked:
-                    sent_clicked, sent_list = c_zt, _extract_stock_list(d_view)
-
-    with tab_dt:
-        d = load_pool_detail(con_id, db_path, selected_date, "跌停")
-        if d.empty:
-            st.info("当日无跌停数据")
-        else:
-            d_view = filter_dragon_tags(
-                con_id, db_path, d, selected_date,
-                bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="代码",
-            )
-            if d_view.empty:
-                st.info("当前主线过滤条件下无符合个股")
-            else:
-                c_dt = render_stock_table(d_view, key="sent_dt_tbl", height=500)
-                if c_dt and not sent_clicked:
-                    sent_clicked, sent_list = c_dt, _extract_stock_list(d_view)
-
-    with tab_zb:
-        d = load_pool_detail(con_id, db_path, selected_date, "炸板")
-        if d.empty:
-            st.info("当日无炸板数据")
-        else:
-            d_view = filter_dragon_tags(
-                con_id, db_path, d, selected_date,
-                bucket_mode=bucket_mode, hide_vetoed=hide_vetoed, code_col="代码",
-            )
-            if d_view.empty:
-                st.info("当前主线过滤条件下无符合个股")
-            else:
-                c_zb = render_stock_table(d_view, key="sent_zb_tbl", height=500)
-                if c_zb and not sent_clicked:
-                    sent_clicked, sent_list = c_zb, _extract_stock_list(d_view)
-
-    if sent_clicked:
-        _kline_dialog(
-            con_id, db_path, sent_clicked[0], sent_clicked[1], selected_date, stock_list=sent_list
+        d = load_pool_detail(con_id, db_path, sel_d, state["pool"])
+        d_view = filter_dragon_tags(
+            con_id, db_path, d, sel_d,
+            bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
         )
+        with ui.card().classes("ms-card w-full p-3"):
+            render_stock_aggrid(
+                d_view,
+                on_stock_click=lambda sym, nm, slist: open_kline(sym, nm, sel_d, stock_list=slist),
+                height=500,
+                csv_filename=f"sentiment_{state['pool']}_{sel_d}.csv",
+            )
 
+    pool_section()
