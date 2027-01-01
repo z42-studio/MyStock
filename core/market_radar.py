@@ -853,6 +853,7 @@ def load_dual_pioneer_pools(
             FROM dragon_stock_home_themes
             WHERE trade_date = CAST($1 AS DATE)
               AND TRIM(COALESCE(home_theme, '')) != ''
+              AND COALESCE(home_share, 1.0) >= 0.35
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY RIGHT(CAST(symbol AS VARCHAR), 6)
                 ORDER BY home_theme ASC

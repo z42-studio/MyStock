@@ -391,6 +391,7 @@ WITH home_one AS (
         home_theme
     FROM dragon_stock_home_themes
     WHERE TRIM(COALESCE(home_theme, '')) != ''
+      AND COALESCE(home_share, 1.0) >= 0.35
     QUALIFY ROW_NUMBER() OVER (
         PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
         ORDER BY home_theme ASC
@@ -571,6 +572,7 @@ def load_dragon_tag_lookup(
                     FROM dragon_stock_home_themes
                     WHERE trade_date = CAST($1 AS DATE)
                       AND TRIM(COALESCE(home_theme, '')) != ''
+                      AND COALESCE(home_share, 1.0) >= 0.35
                     QUALIFY ROW_NUMBER() OVER (
                         PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
                         ORDER BY home_theme ASC

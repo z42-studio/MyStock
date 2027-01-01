@@ -125,6 +125,12 @@ def _load_concept_series(
     )
 
 
+@ttl_cache(ttl=600)
+def _load_concept_members(_con_id: int, db_path: str, theme: str, trade_date: str) -> pd.DataFrame:
+    from core.concept_breadth import load_concept_members_detail
+    return load_concept_members_detail(get_con(db_path), theme, trade_date, db_path=db_path)
+
+
 @ttl_cache(ttl=300)
 def load_breadth_dates(_con_id: int, db_path: str) -> list[str]:
     cur = get_con(db_path).cursor()
@@ -740,7 +746,7 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
     radar_body()
 
 
-def _render_concept_breadth_tab(con_id: int, db_path: str) -> None:
+def _render_concept_breadth_tab(con_id: int, db_path: str, open_kline: Callable | None = None) -> None:
     if not _has_dragon_feed_cached(con_id, db_path):
         ui.label(
             "本地尚未同步 dragon_feed 概念主线数据。请前往左侧「⚙️ 数据与更新管理 → 同步 Dragon Feed」拉取最新 Feed。"
@@ -785,46 +791,63 @@ def _render_concept_breadth_tab(con_id: int, db_path: str) -> None:
             ser, used_backfill = _load_concept_series(con_id, db_path, th, sel_d, lookback_days=60)
             if ser.empty:
                 ui.label(f"概念「{th}」暂无近 60 日走势数据。").classes("text-slate-400 text-sm")
-                return
-            xd = [str(d)[:10] for d in ser["日期"]]
-            with ui.grid(columns=3).classes("w-full gap-3"):
-                render_echart({
-                    "title": {"text": "MA20% / MA50% 趋势宽度", "textStyle": {"fontSize": 12}},
-                    "tooltip": {"trigger": "axis"},
-                    "legend": {"right": 8, "top": 2, "textStyle": {"fontSize": 10.5}},
-                    "grid": {"left": 40, "right": 12, "top": 38, "bottom": 24},
-                    "xAxis": {"type": "category", "data": xd},
-                    "yAxis": {"type": "value", "min": 0, "max": 100},
-                    "series": [
-                        {"name": "MA20%", "type": "line", "showSymbol": False, "data": _to_f(ser["MA20占比%"]), "lineStyle": {"color": "#EF4444", "width": 2}},
-                        {"name": "MA50%", "type": "line", "showSymbol": False, "data": _to_f(ser["MA50占比%"]), "lineStyle": {"color": "#3B82F6", "width": 2}},
-                    ],
-                }, height=280)
-                render_echart({
-                    "title": {"text": "成交额占比% 与 MA5", "textStyle": {"fontSize": 12}},
-                    "tooltip": {"trigger": "axis"},
-                    "legend": {"right": 8, "top": 2, "textStyle": {"fontSize": 10.5}},
-                    "grid": {"left": 40, "right": 12, "top": 38, "bottom": 24},
-                    "xAxis": {"type": "category", "data": xd},
-                    "yAxis": {"type": "value"},
-                    "series": [
-                        {"name": "占比%", "type": "line", "showSymbol": False, "data": _to_f(ser["成交额占比%"]), "lineStyle": {"color": "#F59E0B", "width": 1.6}},
-                        {"name": "MA5%", "type": "line", "showSymbol": False, "data": _to_f(ser["成交额占比MA5%"]), "lineStyle": {"color": "#7C3AED", "width": 2.2}},
-                    ],
-                }, height=280)
-                render_echart({
-                    "title": {"text": "趋势信号堆积数", "textStyle": {"fontSize": 12}},
-                    "tooltip": {"trigger": "axis"},
-                    "grid": {"left": 38, "right": 12, "top": 38, "bottom": 24},
-                    "xAxis": {"type": "category", "data": xd},
-                    "yAxis": {"type": "value"},
-                    "series": [
-                        {"name": "信号数", "type": "bar", "data": [_safe_int(v) for v in ser["趋势信号数"]], "itemStyle": {"color": "#10B981"}},
-                    ],
-                }, height=280)
-            if used_backfill:
-                ui.label("注：历史区间未覆盖部分采用最新成分股口径回溯，仅用于趋势观察，不参与 PIT 回测。").classes(
-                    "text-xs text-slate-400"
+            else:
+                xd = [str(d)[:10] for d in ser["日期"]]
+                with ui.grid(columns=3).classes("w-full gap-3"):
+                    render_echart({
+                        "title": {"text": "MA20% / MA50% 趋势宽度", "textStyle": {"fontSize": 12}},
+                        "tooltip": {"trigger": "axis"},
+                        "legend": {"right": 8, "top": 2, "textStyle": {"fontSize": 10.5}},
+                        "grid": {"left": 40, "right": 12, "top": 38, "bottom": 24},
+                        "xAxis": {"type": "category", "data": xd},
+                        "yAxis": {"type": "value", "min": 0, "max": 100},
+                        "series": [
+                            {"name": "MA20%", "type": "line", "showSymbol": False, "data": _to_f(ser["MA20占比%"]), "lineStyle": {"color": "#EF4444", "width": 2}},
+                            {"name": "MA50%", "type": "line", "showSymbol": False, "data": _to_f(ser["MA50占比%"]), "lineStyle": {"color": "#3B82F6", "width": 2}},
+                        ],
+                    }, height=280)
+                    render_echart({
+                        "title": {"text": "成交额占比% 与 MA5", "textStyle": {"fontSize": 12}},
+                        "tooltip": {"trigger": "axis"},
+                        "legend": {"right": 8, "top": 2, "textStyle": {"fontSize": 10.5}},
+                        "grid": {"left": 40, "right": 12, "top": 38, "bottom": 24},
+                        "xAxis": {"type": "category", "data": xd},
+                        "yAxis": {"type": "value"},
+                        "series": [
+                            {"name": "占比%", "type": "line", "showSymbol": False, "data": _to_f(ser["成交额占比%"]), "lineStyle": {"color": "#F59E0B", "width": 1.6}},
+                            {"name": "MA5%", "type": "line", "showSymbol": False, "data": _to_f(ser["成交额占比MA5%"]), "lineStyle": {"color": "#7C3AED", "width": 2.2}},
+                        ],
+                    }, height=280)
+                    render_echart({
+                        "title": {"text": "趋势信号堆积数", "textStyle": {"fontSize": 12}},
+                        "tooltip": {"trigger": "axis"},
+                        "grid": {"left": 38, "right": 12, "top": 38, "bottom": 24},
+                        "xAxis": {"type": "category", "data": xd},
+                        "yAxis": {"type": "value"},
+                        "series": [
+                            {"name": "信号数", "type": "bar", "data": [_safe_int(v) for v in ser["趋势信号数"]], "itemStyle": {"color": "#10B981"}},
+                        ],
+                    }, height=280)
+                if used_backfill:
+                    ui.label("注：历史区间未覆盖部分采用最新成分股口径回溯，仅用于趋势观察，不参与 PIT 回测。").classes(
+                        "text-xs text-slate-400"
+                    )
+
+            mem_df = _load_concept_members(con_id, db_path, th, sel_d)
+            ui.label(f"🔍 「{th}」当日成分股明细（{sel_d} · 按成交额降序，核验来源与单票权重）").classes(
+                "text-xs font-bold text-slate-700 pt-2"
+            )
+            if mem_df.empty:
+                ui.label(f"{sel_d} 暂无「{th}」有效成分股明细。").classes("text-xs text-slate-400")
+            else:
+                click_fn = (lambda sym, nm, slist: open_kline(sym, nm, sel_d, stock_list=slist)) if open_kline else None
+                safe_th = str(th).replace("/", "_").replace("\\", "_")
+                render_stock_aggrid(
+                    mem_df,
+                    on_stock_click=click_fn,
+                    height=340,
+                    searchable=True,
+                    csv_filename=f"concept_members_{safe_th}_{sel_d}.csv",
                 )
 
         with ui.card().classes("ms-card w-full p-3 gap-2"):
@@ -876,7 +899,7 @@ def render_breadth(con_id: int, db_path: str, open_kline: Callable | None = None
         if state["view"] == "radar":
             _render_market_radar_tab(con_id, db_path, open_kline=open_kline)
         elif state["view"] == "concept":
-            _render_concept_breadth_tab(con_id, db_path)
+            _render_concept_breadth_tab(con_id, db_path, open_kline=open_kline)
         else:
             _render_industry_breadth_tab(con_id, db_path)
 

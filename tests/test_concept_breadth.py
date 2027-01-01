@@ -280,3 +280,28 @@ def test_concept_breadth_excludes_index_etf_from_market_amount_denominator(tmp_p
     finally:
         con.close()
 
+
+def test_load_concept_members_detail(tmp_path: Path):
+    """验证 load_concept_members_detail 返回概念全部有效成分股的来源、角色、成交额占比及空 Feed 降级。"""
+    from core.concept_breadth import MEMBER_DETAIL_COLUMNS, load_concept_members_detail
+
+    con, dates = _make_minimal_market_db()
+    feed_dir = tmp_path / "dragon_feed"
+    _write_concept_feed(feed_dir, dates)
+    last_d = dates[-1].isoformat()
+    try:
+        df = load_concept_members_detail(con, "商业航天", last_d, feed_dir=feed_dir)
+        assert list(df.columns) == MEMBER_DETAIL_COLUMNS
+        assert len(df) == 5
+        # 5 只有效成分股成交额各 200 -> 概念内占比各 20.0%
+        assert df["概念内占比%"].sum() == pytest.approx(100.0)
+        assert "当日梯队" in set(df["来源"])
+        assert "历史归属" in set(df["来源"])
+
+        empty_df = load_concept_members_detail(con, "商业航天", last_d, feed_dir=tmp_path / "missing")
+        assert empty_df.empty
+        assert list(empty_df.columns) == MEMBER_DETAIL_COLUMNS
+    finally:
+        con.close()
+
+

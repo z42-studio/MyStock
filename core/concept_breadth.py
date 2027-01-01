@@ -620,6 +620,214 @@ def load_concept_breadth_series(
         return pd.DataFrame(columns=SERIES_COLUMNS), False
 
 
+MEMBER_DETAIL_COLUMNS = [
+    "代码",
+    "名称",
+    "来源",
+    "角色",
+    "归属纯度%",
+    "成交额亿",
+    "概念内占比%",
+    "涨跌幅%",
+    "站上MA20",
+    "站上MA50",
+    "所属行业",
+]
+
+
+def load_concept_members_detail(
+    con: duckdb.DuckDBPyConnection,
+    theme: str,
+    trade_date: str,
+    *,
+    db_path: str | Path | None = None,
+    feed_dir: str | Path | None = None,
+) -> pd.DataFrame:
+    """加载指定概念题材在指定交易日的全部有效成分股明细（按成交额降序，用于核验成分纯度与大盘股占比）。"""
+    from core.dragon_feed import DRAGON_ROLE_CN
+
+    th_str = str(theme or "").strip()
+    td_str = str(trade_date or "").strip()[:10]
+    if not th_str or not td_str:
+        return pd.DataFrame(columns=MEMBER_DETAIL_COLUMNS)
+
+    try:
+        with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
+            if not _table_exists(cur, "raw_kline_daily") or not _table_exists(cur, "v_stock_qfq"):
+                return pd.DataFrame(columns=MEMBER_DETAIL_COLUMNS)
+
+            has_pool = False
+            if _table_exists(cur, "stock_pool"):
+                try:
+                    has_pool = cur.execute("SELECT 1 FROM stock_pool LIMIT 1").fetchone() is not None
+                except Exception:
+                    has_pool = False
+            has_name = _table_exists(cur, "raw_symbol_name")
+            has_basic = _table_exists(cur, "raw_basic_daily")
+            has_ind = _table_exists(cur, "raw_tdx_blocks_member") and _table_exists(cur, "raw_tdx_blocks_info")
+
+            if has_pool:
+                excl_cte = """
+                excluded_codes AS (
+                    SELECT DISTINCT RIGHT(CAST(symbol AS VARCHAR), 6) AS code6
+                    FROM stock_pool
+                    WHERE name IS NULL OR name LIKE '%ST%' OR name LIKE '%退%'
+                )"""
+                pool_join = "JOIN stock_pool sp ON sp.symbol = k.symbol"
+                name_expr = "COALESCE(sp.name, m_name, k.symbol)"
+            elif has_name:
+                excl_cte = """
+                excluded_codes AS (
+                    SELECT DISTINCT RIGHT(CAST(symbol AS VARCHAR), 6) AS code6
+                    FROM raw_symbol_name
+                    WHERE name IS NULL OR name LIKE '%ST%' OR name LIKE '%退%'
+                )"""
+                pool_join = "LEFT JOIN raw_symbol_name sn ON sn.symbol = k.symbol"
+                name_expr = "COALESCE(sn.name, m_name, k.symbol)"
+            else:
+                excl_cte = "excluded_codes AS (SELECT CAST(NULL AS VARCHAR) AS code6 WHERE 1 = 0)"
+                pool_join = ""
+                name_expr = "COALESCE(m_name, k.symbol)"
+
+            chg_join = (
+                "LEFT JOIN raw_basic_daily bd ON bd.symbol = k.symbol AND CAST(bd.date AS DATE) = CAST($2 AS DATE)"
+                if has_basic
+                else ""
+            )
+            chg_expr = "ROUND(CAST(bd.change_pct AS DOUBLE), 2)" if has_basic else "NULL::DOUBLE"
+
+            if has_ind:
+                ind_cte = """
+                ind_map AS (
+                    SELECT
+                        RIGHT(CAST(bm.stock_symbol AS VARCHAR), 6) AS code6,
+                        STRING_AGG(i.block_name, ' / ' ORDER BY i.block_name) AS ind_name
+                    FROM raw_tdx_blocks_member bm
+                    JOIN raw_tdx_blocks_info i ON i.block_code = bm.block_code
+                    WHERE i.block_type = 'tdx_research' AND i.block_level = 2
+                    GROUP BY RIGHT(CAST(bm.stock_symbol AS VARCHAR), 6)
+                )"""
+                ind_join = "LEFT JOIN ind_map im ON im.code6 = k.code6"
+                ind_expr = "COALESCE(im.ind_name, '')"
+            else:
+                ind_cte = "ind_map AS (SELECT CAST(NULL AS VARCHAR) AS code6, CAST('' AS VARCHAR) AS ind_name WHERE 1 = 0)"
+                ind_join = "LEFT JOIN ind_map im ON im.code6 = k.code6"
+                ind_expr = "''"
+
+            sql = f"""
+            WITH {excl_cte},
+            {ind_cte},
+            m_day AS (
+                SELECT
+                    RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
+                    COALESCE(name, '') AS m_name,
+                    COALESCE(role, '') AS role,
+                    action_score,
+                    COALESCE(is_vetoed, FALSE) AS is_vetoed,
+                    COALESCE(veto_code, '') AS veto_code
+                FROM dragon_theme_members
+                WHERE trade_date = CAST($2 AS DATE)
+                  AND TRIM(CAST(theme AS VARCHAR)) = $1
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY RIGHT(CAST(symbol AS VARCHAR), 6)
+                    ORDER BY COALESCE(action_score, -1.0) DESC
+                ) = 1
+            ),
+            h_day AS (
+                SELECT
+                    RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
+                    home_share
+                FROM dragon_stock_home_themes
+                WHERE trade_date = CAST($2 AS DATE)
+                  AND TRIM(CAST(home_theme AS VARCHAR)) = $1
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY RIGHT(CAST(symbol AS VARCHAR), 6)
+                    ORDER BY COALESCE(home_share, -1.0) DESC
+                ) = 1
+            ),
+            u_codes AS (
+                SELECT code6 FROM m_day
+                UNION
+                SELECT code6 FROM h_day
+            ),
+            active_k AS (
+                SELECT
+                    k.symbol,
+                    RIGHT(CAST(k.symbol AS VARCHAR), 6) AS code6,
+                    CAST(k.amount AS DOUBLE) AS amount,
+                    {name_expr} AS stock_name,
+                    {chg_expr} AS chg_pct
+                FROM raw_kline_daily k
+                {pool_join}
+                LEFT JOIN (SELECT code6, m_name FROM m_day) mn ON mn.code6 = RIGHT(CAST(k.symbol AS VARCHAR), 6)
+                {chg_join}
+                WHERE k.date = CAST($2 AS DATE)
+                  AND k.volume > 0
+                  AND k.amount > 0
+                  AND RIGHT(CAST(k.symbol AS VARCHAR), 6) NOT IN (SELECT code6 FROM excluded_codes)
+                  AND RIGHT(CAST(k.symbol AS VARCHAR), 6) IN (SELECT code6 FROM u_codes)
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY RIGHT(CAST(k.symbol AS VARCHAR), 6) ORDER BY k.amount DESC, k.symbol ASC) = 1
+            ),
+            qfq_win AS (
+                SELECT
+                    q.symbol,
+                    CAST(q.date AS DATE) AS d,
+                    CAST(q.close AS DOUBLE) AS close,
+                    AVG(CAST(q.close AS DOUBLE)) OVER (PARTITION BY q.symbol ORDER BY q.date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20,
+                    COUNT(*) OVER (PARTITION BY q.symbol ORDER BY q.date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS cnt20,
+                    AVG(CAST(q.close AS DOUBLE)) OVER (PARTITION BY q.symbol ORDER BY q.date ROWS BETWEEN 49 PRECEDING AND CURRENT ROW) AS ma50,
+                    COUNT(*) OVER (PARTITION BY q.symbol ORDER BY q.date ROWS BETWEEN 49 PRECEDING AND CURRENT ROW) AS cnt50
+                FROM v_stock_qfq q
+                WHERE q.symbol IN (SELECT symbol FROM active_k)
+                  AND q.date <= CAST($2 AS DATE)
+                  AND q.date >= CAST($2 AS DATE) - INTERVAL '180 DAY'
+                  AND q.close > 0
+            ),
+            qfq_td AS (
+                SELECT symbol, close, ma20, cnt20, ma50, cnt50
+                FROM qfq_win
+                WHERE d = CAST($2 AS DATE)
+            ),
+            tot AS (
+                SELECT SUM(amount) AS sum_amt FROM active_k
+            )
+            SELECT
+                k.symbol AS "代码",
+                k.stock_name AS "名称",
+                CASE
+                    WHEN m.code6 IS NOT NULL AND (
+                        TRIM(COALESCE(m.role, '')) != ''
+                        OR m.action_score IS NOT NULL
+                        OR m.is_vetoed = TRUE
+                        OR TRIM(COALESCE(m.veto_code, '')) != ''
+                    ) THEN '当日梯队'
+                    WHEN m.code6 IS NOT NULL THEN '广义扩边'
+                    ELSE '历史归属'
+                END AS "来源",
+                COALESCE(m.role, '') AS _role_raw,
+                ROUND(h.home_share * 100.0, 0) AS "归属纯度%",
+                ROUND(k.amount / 1e8, 2) AS "成交额亿",
+                ROUND(k.amount * 100.0 / NULLIF((SELECT sum_amt FROM tot), 0), 1) AS "概念内占比%",
+                k.chg_pct AS "涨跌幅%",
+                CASE WHEN q.cnt20 >= 20 AND q.close > q.ma20 THEN '是' WHEN q.cnt20 >= 20 THEN '否' ELSE '—' END AS "站上MA20",
+                CASE WHEN q.cnt50 >= 50 AND q.close > q.ma50 THEN '是' WHEN q.cnt50 >= 50 THEN '否' ELSE '—' END AS "站上MA50",
+                {ind_expr} AS "所属行业"
+            FROM active_k k
+            LEFT JOIN m_day m ON m.code6 = k.code6
+            LEFT JOIN h_day h ON h.code6 = k.code6
+            LEFT JOIN qfq_td q ON q.symbol = k.symbol
+            {ind_join}
+            ORDER BY k.amount DESC, k.symbol ASC
+            """
+            df = cur.execute(sql, [th_str, td_str]).df()
+            if df.empty:
+                return pd.DataFrame(columns=MEMBER_DETAIL_COLUMNS)
+            df["角色"] = [DRAGON_ROLE_CN.get(str(r or "").strip().upper(), "") for r in df["_role_raw"]]
+            return df[MEMBER_DETAIL_COLUMNS].reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame(columns=MEMBER_DETAIL_COLUMNS)
+
+
 def load_volume_surge_concepts(
     con: duckdb.DuckDBPyConnection,
     trade_date: str,

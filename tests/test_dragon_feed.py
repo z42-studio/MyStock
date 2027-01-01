@@ -569,5 +569,41 @@ def test_load_stock_theme_provenance(tmp_path: Path):
         con.close()
 
 
+def test_low_purity_home_theme_filtered_from_stock_tagging(tmp_path: Path):
+    """home_share < 0.35 的散概念兜底股不应强挂主线题材。"""
+    from core.dragon_feed import enrich_df_with_dragon_tags
+
+    feed_dir = tmp_path / "dragon_feed"
+    _write_mock_feed(feed_dir)
+    mem = duckdb.connect(":memory:")
+    try:
+        mem.execute(
+            f"CREATE TABLE h AS SELECT * FROM read_parquet('{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}')"
+        )
+        mem.execute(
+            """
+            INSERT INTO h VALUES
+                ('2026-12-05', '002777', '商业航天', 0.28, '商业航天(28%)/消费(26%)/汽车(24%)/化工(22%)', '2026-12-04', '杂毛'),
+                ('2026-12-05', '002778', '商业航天', 0.40, '商业航天(40%)/汽车(30%)/化工(30%)', '2026-12-04', '商业航天')
+            """
+        )
+        mem.execute(
+            f"COPY h TO '{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+    finally:
+        mem.close()
+
+    con = _make_base_db(":memory:")
+    try:
+        in_df = pd.DataFrame([{"代码": "sz002777", "名称": "低纯度"}, {"代码": "sz002778", "名称": "达标纯度"}])
+        out = enrich_df_with_dragon_tags(con, in_df, "2026-12-05", feed_dir=feed_dir, code_col="代码")
+        by_c = {r["代码"]: r for _, r in out.iterrows()}
+        assert by_c["sz002777"]["主线题材"] == ""
+        assert by_c["sz002778"]["主线题材"] == "商业航天"
+    finally:
+        con.close()
+
+
+
 
 
