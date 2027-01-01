@@ -139,12 +139,16 @@ def render_data_mgmt(
             ui.button("📂 浏览...", on_click=lambda: (browse_body.refresh(), browse_dlg.open())).props("outline dense")
 
     # ── 2. 本项目数据刷新 & Dragon Feed 同步 ──────────────────────────────
-    log_box = ui.log(max_lines=400).classes("w-full h-56 bg-slate-900 text-slate-100 rounded-lg p-2 font-mono text-xs")
+    log_ref: dict[str, Any] = {"box": None}
+
+    def _log(msg: str) -> None:
+        if log_ref["box"] is not None:
+            log_ref["box"].push(msg)
 
     async def _run_subproc(cmd: list[str]) -> int:
         env = dict(os.environ)
         env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
-        log_box.push("$ " + " ".join(cmd))
+        _log("$ " + " ".join(cmd))
 
         def _exec_sync() -> tuple[int, list[str]]:
             out_lines: list[str] = []
@@ -160,7 +164,7 @@ def render_data_mgmt(
 
         rc, lines = await run.io_bound(_exec_sync)
         for ln in lines[-200:]:
-            log_box.push(ln)
+            _log(ln)
         return rc
 
     async def _do_refresh(mode: str) -> None:
@@ -222,10 +226,10 @@ def render_data_mgmt(
                 )
             )
             sev, msg = format_feed_sync_notice(res)
-            log_box.push(f"[dragon_feed] {msg}")
+            _log(f"[dragon_feed] {msg}")
             ui.notify(msg, type=sev, timeout=6000)
         except Exception as exc:
-            log_box.push(f"[dragon_feed] 同步异常: {exc}")
+            _log(f"[dragon_feed] 同步异常: {exc}")
             ui.notify(f"Dragon Feed 同步异常：{exc}", type="warning")
         finally:
             clear_all_caches()
@@ -283,7 +287,7 @@ def render_data_mgmt(
                 _release_db_connections(cur_db)
                 bak = await run.io_bound(lambda: backup_vault(cur_db))
                 ui.notify(f"沉淀库已备份至：{bak}", type="positive")
-                log_box.push(f"[vault] backup -> {bak}")
+                _log(f"[vault] backup -> {bak}")
             except Exception as exc:
                 ui.notify(f"备份失败：{exc}", type="negative")
 
@@ -293,10 +297,15 @@ def render_data_mgmt(
                 _release_db_connections(cur_db)
                 res = await run.io_bound(lambda: export_vault_archive(cur_db))
                 ui.notify(f"已导出沉淀迁移包：{res.get('out_dir')}", type="positive")
-                log_box.push(f"[vault] export -> {res.get('out_dir')}")
+                _log(f"[vault] export -> {res.get('out_dir')}")
             except Exception as exc:
                 ui.notify(f"导出失败：{exc}", type="negative")
 
         with ui.row().classes("gap-3 flex-wrap"):
             ui.button("💾 一键备份沉淀库", on_click=_do_backup).props("outline dense color=primary")
             ui.button("📦 导出 Parquet+JSON 迁移包", on_click=_do_export).props("outline dense")
+
+    with ui.expansion("📜 任务执行日志终端", value=False).classes("ms-card w-full"):
+        log_ref["box"] = ui.log(max_lines=400).classes(
+            "w-full h-52 bg-slate-900 text-slate-100 rounded-lg p-2.5 font-mono text-xs"
+        )

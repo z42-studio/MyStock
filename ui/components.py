@@ -107,76 +107,152 @@ MODULE_META: dict[str, dict[str, str]] = {
 _GLOBAL_CSS = """
 <style>
 :root {
-  --ms-bg: #F8FAFC;
+  --ms-bg: #F6F8FB;
   --ms-surface: #FFFFFF;
-  --ms-border: #E2E8F0;
+  --ms-border: #E5E9F0;
   --ms-text: #0F172A;
   --ms-muted: #64748B;
   --ms-primary: #2563EB;
+  --ms-primary-soft: #EFF6FF;
   --ms-up: #DC2626;
   --ms-down: #16A34A;
 }
 body {
-  background: var(--ms-bg);
+  background: var(--ms-bg) !important;
   color: var(--ms-text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
 }
-.ms-card {
-  background: var(--ms-surface);
-  border: 1px solid var(--ms-border);
-  border-radius: 10px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+/* 纤细滚动条 */
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
+
+/* 覆盖 Quasar 默认 Material 大写与厚重阴影 */
+.q-btn {
+  text-transform: none !important;
+  font-weight: 500 !important;
+  border-radius: 8px !important;
+  letter-spacing: 0 !important;
 }
+.q-card.ms-card, .ms-card {
+  background: var(--ms-surface) !important;
+  border: 1px solid var(--ms-border) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03) !important;
+}
+.q-expansion-item.ms-card {
+  overflow: hidden;
+}
+/* 现代胶囊分段切换条 */
+.q-btn-toggle {
+  background: #F1F5F9 !important;
+  padding: 3px !important;
+  border-radius: 9px !important;
+  border: 1px solid #E2E8F0 !important;
+  box-shadow: none !important;
+}
+.q-btn-toggle .q-btn {
+  border-radius: 6px !important;
+  font-size: 12.5px !important;
+  padding: 3px 12px !important;
+  min-height: 28px !important;
+  color: #475569 !important;
+}
+.q-btn-toggle .q-btn.bg-primary {
+  background: #FFFFFF !important;
+  color: #1D4ED8 !important;
+  font-weight: 600 !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08) !important;
+}
+/* 侧边栏导航项 */
+.ms-nav-group {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #94A3B8;
+  letter-spacing: 0.08em;
+  padding: 8px 10px 2px 10px;
+  user-select: none;
+}
+.ms-nav-btn {
+  width: 100%;
+  justify-content: flex-start !important;
+  font-size: 13px !important;
+  padding: 4px 10px !important;
+  min-height: 32px !important;
+  border-radius: 8px !important;
+  color: #334155 !important;
+  transition: background 0.12s ease;
+}
+.ms-nav-btn:hover {
+  background: #F1F5F9 !important;
+}
+.ms-nav-btn-active {
+  background: var(--ms-primary-soft) !important;
+  color: #1D4ED8 !important;
+  font-weight: 600 !important;
+  box-shadow: inset 3px 0 0 #2563EB;
+}
+/* KPI 指标卡 */
 .ms-kpi {
   background: var(--ms-surface);
   border: 1px solid var(--ms-border);
-  border-radius: 10px;
-  padding: 12px 16px;
+  border-radius: 11px;
+  padding: 11px 15px;
   min-width: 130px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
 }
 .ms-kpi-label {
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--ms-muted);
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 .ms-kpi-val {
   font-size: 20px;
   font-weight: 700;
   color: var(--ms-text);
   font-variant-numeric: tabular-nums;
+  line-height: 1.25;
 }
 .ms-kpi-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--ms-muted);
   margin-top: 2px;
-}
-.ms-nav-group {
-  font-size: 11px;
-  font-weight: 700;
-  color: #94A3B8;
-  letter-spacing: 0.06em;
-  padding: 10px 8px 4px 8px;
+  font-variant-numeric: tabular-nums;
 }
 .ms-cell-up { color: #DC2626 !important; font-weight: 600; }
 .ms-cell-down { color: #16A34A !important; font-weight: 600; }
 .ms-cell-link { color: #2563EB !important; font-weight: 600; cursor: pointer; }
 .ag-theme-quartz {
   --ag-font-size: 12.5px;
-  --ag-row-height: 34px;
-  --ag-header-height: 36px;
-  --ag-border-color: #E2E8F0;
+  --ag-row-height: 33px;
+  --ag-header-height: 35px;
+  --ag-header-background-color: #F8FAFC;
+  --ag-border-color: #E5E9F0;
+  --ag-row-hover-color: #EFF6FF;
 }
 </style>
 """
 
 
 def inject_global_css() -> None:
+    ui.colors(
+        primary="#2563EB",
+        secondary="#475569",
+        accent="#7C3AED",
+        positive="#16A34A",
+        negative="#DC2626",
+        warning="#D97706",
+        info="#0284C7",
+    )
     ui.add_head_html(_GLOBAL_CSS)
 
 
 def render_kpi_row(items: list[tuple[str, str, str | None]]) -> None:
     """渲染一行等宽 KPI 指标卡片：[(label, value, subtext_or_None), ...]。"""
-    with ui.row().classes("w-full gap-3 flex-wrap"):
+    with ui.row().classes("w-full gap-3 flex-wrap items-stretch"):
         for label, value, sub in items:
             with ui.column().classes("ms-kpi flex-1 gap-0"):
                 ui.label(label).classes("ms-kpi-label")

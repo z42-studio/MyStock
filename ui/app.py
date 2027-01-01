@@ -92,44 +92,45 @@ def build_app(db_path: str) -> None:
 
         # ── 左侧导航抽屉 ──────────────────────────────────────────────────
         with ui.left_drawer(value=True, fixed=True).classes(
-            "bg-white border-r border-slate-200 px-3 py-3"
-        ).props("width=236"):
-            with ui.row().classes("items-center gap-2 pb-3 mb-2 border-b border-slate-200"):
+            "bg-white border-r border-slate-200 px-2.5 py-2.5"
+        ).props("width=228"):
+            with ui.row().classes("items-center gap-2 pb-2.5 mb-1 border-b border-slate-100"):
                 ui.label("MS").classes(
-                    "bg-slate-900 text-white font-bold text-xs px-2 py-1.5 rounded-lg"
+                    "bg-slate-900 text-white font-bold text-xs px-2 py-1 rounded-lg tracking-tight"
                 )
                 with ui.column().classes("gap-0"):
                     ui.label("MyStock").classes("text-sm font-bold text-slate-900 leading-tight")
-                    ui.label("A股动量与择时工作台").classes("text-[11px] text-slate-400")
+                    ui.label("A股动量与择时工作台").classes("text-[10.5px] text-slate-400 leading-tight")
 
             @ui.refreshable
             def sidebar_nav() -> None:
                 locked = bool(app_state["dm_running"] or app_state["sw_running"])
-                if locked:
-                    ui.label(f"🔒 {app_state['lock_reason'] or '任务执行中'}").classes(
-                        "text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 w-full mb-2"
-                    )
-                cur_mod = app_state["module"]
-                for grp in NAV_GROUPS:
-                    ui.label(grp["label"]).classes("ms-nav-group")
-                    for mod in grp["modules"]:
-                        mkey = mod["key"]
-                        active = (cur_mod == mkey)
-                        btn_props = "unelevated color=primary align=left no-caps dense" if active else "flat color=dark align=left no-caps dense"
-                        ui.button(
-                            f"{mod['emoji']}  {mod['label']}",
-                            on_click=lambda k=mkey: _switch_module(k),
-                        ).props(btn_props).classes("w-full text-[13px] px-2 py-1 rounded-lg").set_enabled(not locked)
+                with ui.column().classes("w-full gap-0.5"):
+                    if locked:
+                        ui.label(f"🔒 {app_state['lock_reason'] or '任务执行中'}").classes(
+                            "text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 w-full mb-1"
+                        )
+                    cur_mod = app_state["module"]
+                    for grp in NAV_GROUPS:
+                        ui.label(grp["label"]).classes("ms-nav-group")
+                        for mod in grp["modules"]:
+                            mkey = mod["key"]
+                            active = (cur_mod == mkey)
+                            cls = "ms-nav-btn ms-nav-btn-active" if active else "ms-nav-btn"
+                            ui.button(
+                                f"{mod['emoji']}  {mod['label']}",
+                                on_click=lambda k=mkey: _switch_module(k),
+                            ).props("flat align=left no-caps dense").classes(cls).set_enabled(not locked)
 
-                # 底部数据库状态卡
-                _, _, ld = _get_con_info()
-                exists_now = os.path.exists(resolved_db)
-                with ui.column().classes("w-full mt-4 p-2.5 bg-slate-50 border border-slate-200 rounded-lg gap-0.5"):
-                    dot = "🟢" if exists_now else "🟠"
-                    ui.label(f"{dot} DuckDB {'已就绪' if exists_now else '待初始化'}").classes("text-xs font-semibold text-slate-700")
-                    if ld:
-                        ui.label(f"最新交易日：{ld}").classes("text-[11px] text-slate-500 font-mono")
-                    ui.label(Path(resolved_db).name).classes("text-[11px] text-slate-400 font-mono truncate w-full")
+                    # 底部数据库状态卡
+                    _, _, ld = _get_con_info()
+                    exists_now = os.path.exists(resolved_db)
+                    with ui.column().classes("w-full mt-3 p-2.5 bg-slate-50 border border-slate-200/80 rounded-lg gap-0.5"):
+                        dot = "🟢" if exists_now else "🟠"
+                        ui.label(f"{dot} DuckDB {'已就绪' if exists_now else '待初始化'}").classes("text-xs font-semibold text-slate-700")
+                        if ld:
+                            ui.label(f"最新交易日：{ld}").classes("text-[11px] text-slate-500 font-mono")
+                        ui.label(Path(resolved_db).name).classes("text-[10.5px] text-slate-400 font-mono truncate w-full")
 
             sidebar_nav()
 
