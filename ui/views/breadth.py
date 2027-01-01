@@ -209,24 +209,26 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
             state["date"] = sel_d
 
         # ── 顶部控制条 ────────────────────────────────────────────────────
-        with ui.card().classes("ms-card w-full p-3"):
+        with ui.card().classes("ms-card w-full px-3.5 py-2.5"):
             with ui.row().classes("w-full items-center gap-3 flex-wrap"):
                 render_date_nav(dates_desc, sel_d, lambda d: _upd(date=d), label="择时日期")
                 ui.button("最新", on_click=lambda: _upd(date=dates_desc[0])).props(
                     "outline dense size=sm"
-                ).set_enabled(sel_d != dates_desc[0])
-                ui.select(
-                    options=["近1年 (250日)", "近2年 (500日)", "近3年 (750日)", "全部历史"],
-                    value=state["span"],
-                    label="全景窗口",
-                    on_change=lambda e: _upd(span=e.value),
-                ).props("dense outlined options-dense").classes("w-36")
-                ui.select(
-                    options=["2015-07 至今（现代口径）", "2005 至今（含2008极值）"],
-                    value=state["scope"],
-                    label="统计基准期",
-                    on_change=lambda e: _upd(scope=e.value),
-                ).props("dense outlined options-dense").classes("w-52")
+                ).classes("px-2.5").set_enabled(sel_d != dates_desc[0])
+                with ui.row().classes("items-center gap-1.5"):
+                    ui.label("全景窗口").classes("text-xs font-medium text-slate-500")
+                    ui.select(
+                        options=["近1年 (250日)", "近2年 (500日)", "近3年 (750日)", "全部历史"],
+                        value=state["span"],
+                        on_change=lambda e: _upd(span=e.value),
+                    ).props("dense outlined options-dense").classes("w-36")
+                with ui.row().classes("items-center gap-1.5"):
+                    ui.label("统计基准期").classes("text-xs font-medium text-slate-500")
+                    ui.select(
+                        options=["2015-07 至今（现代口径）", "2005 至今（含2008极值）"],
+                        value=state["scope"],
+                        on_change=lambda e: _upd(scope=e.value),
+                    ).props("dense outlined options-dense").classes("w-56")
 
         if state["scope"].startswith("2015-07") and sel_d >= "2015-07-01":
             _sub = df_all[df_all["trade_date"] >= "2015-07-01"].reset_index(drop=True)
@@ -311,7 +313,7 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
         if rank_parts:
             ui.label("📍 历史排位：" + " ｜ ".join(rank_parts)).classes("text-xs text-slate-600 px-1")
 
-        # ── 全景四联 ECharts 图 ───────────────────────────────────────────
+        # ── 全景四联同步堆叠 ECharts 图（共享 X 轴准星与缩放）────────────
         span_map = {"近1年 (250日)": 250, "近2年 (500日)": 500, "近3年 (750日)": 750, "全部历史": None}
         n_show = span_map[state["span"]]
         plot_df = df_upto.tail(n_show).reset_index(drop=True) if n_show else df_upto.copy()
@@ -325,122 +327,126 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
         ma50_val = float(radar_cfg.get("ma50_value_zone", 10.0))
         ma50_hot = float(radar_cfg.get("ma50_overheat", 80.0))
 
-        with ui.card().classes("ms-card w-full p-3 gap-2"):
-            with ui.grid(columns=2).classes("w-full gap-3"):
-                # ① 基准走势
-                if plot_df["close"].notna().any():
-                    render_echart({
-                        "title": {"text": f"① 基准走势：{bench_label}", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
-                        "tooltip": {"trigger": "axis"},
-                        "grid": {"left": 50, "right": 16, "top": 38, "bottom": 24},
-                        "xAxis": {"type": "category", "data": xd},
-                        "yAxis": {"type": "value", "scale": True},
-                        "series": [{
-                            "name": bench_label, "type": "line", "showSymbol": False,
-                            "data": _to_f(plot_df["close"]), "lineStyle": {"color": "#1E293B", "width": 1.8},
-                        }],
-                    }, height=220)
-                else:
-                    with ui.column().classes("items-center justify-center h-[220px] text-xs text-slate-400"):
-                        ui.label(f"① 基准走势：{bench_label}（暂无基准指数日线）")
+        has_bench = bool(plot_df["close"].notna().any())
+        has_s2 = "strong_250_pct" in plot_df.columns and "stage2_pct" in plot_df.columns
+        nh_series_data = [
+            {
+                "value": None if pd.isna(v) else round(float(v), 2),
+                "itemStyle": {"color": "#EF4444" if (pd.notna(v) and float(v) >= 0) else "#10B981"},
+            }
+            for v in plot_df["nh_nl_250_pct"]
+        ]
+        db_pts_data = [
+            round(float(r["nh_nl_250_pct"]), 2)
+            if (
+                (_safe_int(r.get("is_double_break_same")) == 1 or _safe_int(r.get("is_double_break_3d")) == 1)
+                and pd.notna(r.get("nh_nl_250_pct"))
+            )
+            else None
+            for _, r in plot_df.iterrows()
+        ]
 
-                # ② 强势股占比 & 二阶段占比
-                has_s2 = "strong_250_pct" in plot_df.columns and "stage2_pct" in plot_df.columns
-                render_echart({
-                    "title": {"text": "② 强势股占比 & 二阶段占比 (%)", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
-                    "tooltip": {"trigger": "axis"},
-                    "legend": {"right": 8, "top": 2, "textStyle": {"fontSize": 11}},
-                    "grid": {"left": 42, "right": 16, "top": 38, "bottom": 24},
-                    "xAxis": {"type": "category", "data": xd},
-                    "yAxis": {"type": "value"},
-                    "series": [
-                        {
-                            "name": "强势股%", "type": "line", "showSymbol": False,
-                            "data": _to_f(plot_df["strong_250_pct"]) if has_s2 else [],
-                            "lineStyle": {"color": "#EF4444", "width": 1.7},
-                            "markLine": {"silent": True, "symbol": "none", "label": {"fontSize": 10}, "data": [
-                                {"yAxis": 6.0, "lineStyle": {"type": "dashed", "color": "#16A34A"}},
-                                {"yAxis": 20.0, "lineStyle": {"type": "dashed", "color": "#DC2626"}},
-                            ]},
-                        },
-                        {
-                            "name": "二阶段%", "type": "line", "showSymbol": False,
-                            "data": _to_f(plot_df["stage2_pct"]) if has_s2 else [],
-                            "lineStyle": {"color": "#8B5CF6", "width": 1.5},
-                        },
-                    ],
-                }, height=220)
+        _axis_lbl = {"color": "#64748B", "fontSize": 10.5}
+        _split_ln = {"lineStyle": {"color": "#F1F5F9"}}
+        _axis_ln = {"lineStyle": {"color": "#E2E8F0"}}
 
-                # ③ 250日 NH-NL% + 双破共振标记
-                nh_series_data = [
-                    {
-                        "value": None if pd.isna(v) else round(float(v), 2),
-                        "itemStyle": {"color": "#EF4444" if (pd.notna(v) and float(v) >= 0) else "#10B981"},
+        panorama_series: list[dict[str, Any]] = [
+            {
+                "name": bench_label, "type": "line", "xAxisIndex": 0, "yAxisIndex": 0,
+                "showSymbol": False, "data": _to_f(plot_df["close"]) if has_bench else [],
+                "lineStyle": {"color": "#0F172A", "width": 1.8},
+                "areaStyle": {"color": "rgba(15, 23, 42, 0.04)"},
+            },
+            {
+                "name": "强势股%", "type": "line", "xAxisIndex": 1, "yAxisIndex": 1,
+                "showSymbol": False, "data": _to_f(plot_df["strong_250_pct"]) if has_s2 else [],
+                "lineStyle": {"color": "#EF4444", "width": 1.7},
+                "markLine": {"silent": True, "symbol": "none", "label": {"fontSize": 10, "position": "insideEndTop"}, "data": [
+                    {"yAxis": 6.0, "lineStyle": {"type": "dashed", "color": "#16A34A"}},
+                    {"yAxis": 20.0, "lineStyle": {"type": "dashed", "color": "#DC2626"}},
+                ]},
+            },
+            {
+                "name": "二阶段%", "type": "line", "xAxisIndex": 1, "yAxisIndex": 1,
+                "showSymbol": False, "data": _to_f(plot_df["stage2_pct"]) if has_s2 else [],
+                "lineStyle": {"color": "#8B5CF6", "width": 1.5},
+            },
+            {
+                "name": "NH-NL%", "type": "bar", "xAxisIndex": 2, "yAxisIndex": 2,
+                "data": nh_series_data,
+                "markLine": {"silent": True, "symbol": "none", "label": {"fontSize": 10, "position": "insideEndTop"}, "data": [
+                    {"yAxis": nh_low, "lineStyle": {"type": "dashed", "color": "#DC2626"}},
+                ]},
+            },
+            {
+                "name": "双破共振", "type": "scatter", "xAxisIndex": 2, "yAxisIndex": 2,
+                "symbol": "diamond", "symbolSize": 9, "data": db_pts_data,
+                "itemStyle": {"color": "#F59E0B", "borderColor": "#78350F"},
+            },
+        ]
+        for col_name, lbl, clr, w in (
+            ("pct_above_ma20", "MA20%", "#94A3B8", 1.2),
+            ("pct_above_ma50", "MA50%", "#2563EB", 2.0),
+            ("pct_above_ma120", "MA120%", "#F59E0B", 1.4),
+            ("pct_above_ma250", "MA250%", "#10B981", 1.4),
+        ):
+            if col_name in plot_df.columns:
+                s_cfg: dict[str, Any] = {
+                    "name": lbl, "type": "line", "xAxisIndex": 3, "yAxisIndex": 3,
+                    "showSymbol": False, "data": _to_f(plot_df[col_name]),
+                    "lineStyle": {"color": clr, "width": w},
+                }
+                if col_name == "pct_above_ma50":
+                    s_cfg["markLine"] = {
+                        "silent": True, "symbol": "none", "label": {"fontSize": 10, "position": "insideEndTop"},
+                        "data": [
+                            {"yAxis": ma50_val, "lineStyle": {"type": "dashed", "color": "#16A34A"}},
+                            {"yAxis": 25.0, "lineStyle": {"type": "dotted", "color": "#64748B"}},
+                            {"yAxis": ma50_hot, "lineStyle": {"type": "dashed", "color": "#DC2626"}},
+                        ],
                     }
-                    for v in plot_df["nh_nl_250_pct"]
-                ]
-                db_pts_data = [
-                    round(float(r["nh_nl_250_pct"]), 2)
-                    if (
-                        (_safe_int(r.get("is_double_break_same")) == 1 or _safe_int(r.get("is_double_break_3d")) == 1)
-                        and pd.notna(r.get("nh_nl_250_pct"))
-                    )
-                    else None
-                    for _, r in plot_df.iterrows()
-                ]
-                render_echart({
-                    "title": {"text": f"③ 250日净新高 NH-NL%（极值线 {nh_low:g}%）", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
-                    "tooltip": {"trigger": "axis"},
-                    "legend": {"right": 8, "top": 2, "textStyle": {"fontSize": 11}},
-                    "grid": {"left": 42, "right": 16, "top": 38, "bottom": 24},
-                    "xAxis": {"type": "category", "data": xd},
-                    "yAxis": {"type": "value"},
-                    "series": [
-                        {
-                            "name": "NH-NL%", "type": "bar", "data": nh_series_data,
-                            "markLine": {"silent": True, "symbol": "none", "label": {"fontSize": 10}, "data": [
-                                {"yAxis": nh_low, "lineStyle": {"type": "dashed", "color": "#DC2626"}},
-                            ]},
-                        },
-                        {
-                            "name": "双破共振", "type": "scatter", "symbol": "diamond", "symbolSize": 9,
-                            "data": db_pts_data, "itemStyle": {"color": "#F59E0B", "borderColor": "#78350F"},
-                        },
-                    ],
-                }, height=230)
+                panorama_series.append(s_cfg)
 
-                # ④ 四均线宽度：MA20 / MA50 / MA120 / MA250
-                ma_series = []
-                for col_name, lbl, clr, w in (
-                    ("pct_above_ma20", "MA20%", "#94A3B8", 1.2),
-                    ("pct_above_ma50", "MA50%", "#2563EB", 2.0),
-                    ("pct_above_ma120", "MA120%", "#F59E0B", 1.4),
-                    ("pct_above_ma250", "MA250%", "#10B981", 1.4),
-                ):
-                    if col_name in plot_df.columns:
-                        s_cfg: dict[str, Any] = {
-                            "name": lbl, "type": "line", "showSymbol": False,
-                            "data": _to_f(plot_df[col_name]), "lineStyle": {"color": clr, "width": w},
-                        }
-                        if col_name == "pct_above_ma50":
-                            s_cfg["markLine"] = {
-                                "silent": True, "symbol": "none", "label": {"fontSize": 10},
-                                "data": [
-                                    {"yAxis": ma50_val, "lineStyle": {"type": "dashed", "color": "#16A34A"}},
-                                    {"yAxis": 25.0, "lineStyle": {"type": "dotted", "color": "#64748B"}},
-                                    {"yAxis": ma50_hot, "lineStyle": {"type": "dashed", "color": "#DC2626"}},
-                                ],
-                            }
-                        ma_series.append(s_cfg)
-                render_echart({
-                    "title": {"text": "④ 四均线宽度：MA20 / MA50 / MA120 / MA250 (%)", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
-                    "tooltip": {"trigger": "axis"},
-                    "legend": {"right": 8, "top": 2, "textStyle": {"fontSize": 10.5}},
-                    "grid": {"left": 42, "right": 16, "top": 38, "bottom": 24},
-                    "xAxis": {"type": "category", "data": xd},
-                    "yAxis": {"type": "value", "min": 0, "max": 100},
-                    "series": ma_series,
-                }, height=230)
+        bench_title = f"① 基准走势：{bench_label}" if has_bench else f"① 基准走势：{bench_label}（暂无基准指数日线）"
+        with ui.card().classes("ms-card w-full p-3"):
+            render_echart({
+                "tooltip": {"trigger": "axis", "axisPointer": {"type": "line", "lineStyle": {"color": "#94A3B8", "type": "dashed"}}},
+                "axisPointer": {"link": [{"xAxisIndex": "all"}]},
+                "title": [
+                    {"text": bench_title, "left": 50, "top": 6, "textStyle": {"fontSize": 12.5, "fontWeight": 600, "color": "#1E293B"}},
+                    {"text": "② 强势股占比 & 二阶段占比 (%)", "left": 50, "top": 182, "textStyle": {"fontSize": 12.5, "fontWeight": 600, "color": "#1E293B"}},
+                    {"text": f"③ 250日净新高 NH-NL%（极值线 {nh_low:g}%）", "left": 50, "top": 344, "textStyle": {"fontSize": 12.5, "fontWeight": 600, "color": "#1E293B"}},
+                    {"text": "④ 四均线宽度：MA20 / MA50 / MA120 / MA250 (%)", "left": 50, "top": 516, "textStyle": {"fontSize": 12.5, "fontWeight": 600, "color": "#1E293B"}},
+                ],
+                "legend": [
+                    {"data": ["强势股%", "二阶段%"], "right": 18, "top": 180, "itemWidth": 14, "itemHeight": 8, "textStyle": {"fontSize": 11, "color": "#475569"}},
+                    {"data": ["NH-NL%", "双破共振"], "right": 18, "top": 342, "itemWidth": 14, "itemHeight": 8, "textStyle": {"fontSize": 11, "color": "#475569"}},
+                    {"data": ["MA20%", "MA50%", "MA120%", "MA250%"], "right": 18, "top": 514, "itemWidth": 14, "itemHeight": 8, "textStyle": {"fontSize": 11, "color": "#475569"}},
+                ],
+                "grid": [
+                    {"left": 54, "right": 20, "top": 30, "height": 136},
+                    {"left": 54, "right": 20, "top": 206, "height": 122},
+                    {"left": 54, "right": 20, "top": 368, "height": 132},
+                    {"left": 54, "right": 20, "top": 540, "height": 142},
+                ],
+                "xAxis": [
+                    {"type": "category", "gridIndex": 0, "data": xd, "axisLabel": {"show": False}, "axisTick": {"show": False}, "axisLine": _axis_ln},
+                    {"type": "category", "gridIndex": 1, "data": xd, "axisLabel": {"show": False}, "axisTick": {"show": False}, "axisLine": _axis_ln},
+                    {"type": "category", "gridIndex": 2, "data": xd, "axisLabel": {"show": False}, "axisTick": {"show": False}, "axisLine": _axis_ln},
+                    {"type": "category", "gridIndex": 3, "data": xd, "axisLabel": _axis_lbl, "axisLine": _axis_ln},
+                ],
+                "yAxis": [
+                    {"type": "value", "gridIndex": 0, "scale": True, "axisLabel": _axis_lbl, "splitLine": _split_ln},
+                    {"type": "value", "gridIndex": 1, "axisLabel": _axis_lbl, "splitLine": _split_ln},
+                    {"type": "value", "gridIndex": 2, "axisLabel": _axis_lbl, "splitLine": _split_ln},
+                    {"type": "value", "gridIndex": 3, "min": 0, "max": 100, "axisLabel": _axis_lbl, "splitLine": _split_ln},
+                ],
+                "dataZoom": [
+                    {"type": "inside", "xAxisIndex": [0, 1, 2, 3]},
+                    {"type": "slider", "xAxisIndex": [0, 1, 2, 3], "height": 16, "bottom": 6, "borderColor": "#E2E8F0"},
+                ],
+                "series": panorama_series,
+            }, height=725)
 
         # ── 中部左右双栏：历史赔率 & 相似日 | 次日低开缓冲压力推演 ────────
         with ui.grid(columns=2).classes("w-full gap-3"):

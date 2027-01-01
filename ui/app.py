@@ -125,32 +125,36 @@ def build_app(db_path: str) -> None:
                     # 底部数据库状态卡
                     _, _, ld = _get_con_info()
                     exists_now = os.path.exists(resolved_db)
-                    with ui.column().classes("w-full mt-3 p-2.5 bg-slate-50 border border-slate-200/80 rounded-lg gap-0.5"):
-                        dot = "🟢" if exists_now else "🟠"
-                        ui.label(f"{dot} DuckDB {'已就绪' if exists_now else '待初始化'}").classes("text-xs font-semibold text-slate-700")
+                    with ui.column().classes("w-full mt-3 p-2.5 bg-slate-50 border border-slate-200 rounded-lg gap-1"):
+                        with ui.row().classes("items-center gap-1.5"):
+                            dot_cls = "bg-emerald-600" if exists_now else "bg-amber-500"
+                            ui.element("span").classes(f"w-2 h-2 rounded-full inline-block {dot_cls}")
+                            ui.label("数据库已连接" if exists_now else "数据库未初始化").classes(
+                                "text-xs font-semibold text-slate-800"
+                            )
                         if ld:
-                            ui.label(f"最新交易日：{ld}").classes("text-[11px] text-slate-500 font-mono")
-                        ui.label(Path(resolved_db).name).classes("text-[10.5px] text-slate-400 font-mono truncate w-full")
+                            ui.label(f"最新行情：{ld}").classes("text-[11px] text-slate-500 font-mono leading-tight")
+                        ui.label(f"文件：{Path(resolved_db).name}").classes("text-[11px] text-slate-400 font-mono truncate w-full leading-tight")
 
             sidebar_nav()
 
         # ── 主内容区 ──────────────────────────────────────────────────────
-        with ui.column().classes("w-full max-w-[1600px] mx-auto px-5 py-4 gap-3"):
+        with ui.column().classes("w-full max-w-[1560px] mx-auto px-6 py-4 gap-3"):
             @ui.refreshable
             def main_content() -> None:
                 mod = app_state["module"]
                 con_id, con_err, latest_dt = _get_con_info()
                 meta = MODULE_META.get(mod, {"group": "MyStock", "title": mod, "subtitle": ""})
 
-                with ui.row().classes("w-full items-end justify-between pb-3 border-b border-slate-200"):
+                with ui.row().classes("w-full items-end justify-between pb-2.5 border-b border-slate-200"):
                     with ui.column().classes("gap-0.5"):
-                        ui.label(meta["group"]).classes("text-[11px] font-semibold text-blue-600")
-                        ui.label(meta["title"]).classes("text-xl font-bold text-slate-900")
+                        ui.label(meta["group"]).classes("text-[11.5px] font-semibold text-blue-600 tracking-wide")
+                        ui.label(meta["title"]).classes("text-[22px] font-bold text-slate-900 tracking-tight leading-tight")
                         if meta["subtitle"]:
                             ui.label(meta["subtitle"]).classes("text-xs text-slate-500")
                     if latest_dt:
-                        ui.label(f"📅 最新数据：{latest_dt}").classes(
-                            "text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-full px-3 py-1"
+                        ui.label(f"最新数据 · {latest_dt}").classes(
+                            "text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-full px-3 py-1 shadow-2xs"
                         )
 
                 if mod == "data_mgmt":

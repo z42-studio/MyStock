@@ -13,6 +13,7 @@ from ui.components import (
     render_echart,
     render_kpi_row,
     render_stock_aggrid,
+    render_strategy_chips,
 )
 from ui.db_state import (
     _attach_industry,
@@ -217,6 +218,18 @@ def render_patterns(con_id: int, db_path: str, open_kline: Callable) -> None:
                         "series": series,
                     }, height=440)
             return
+
+        # 策略筹码概览卡片网格（支持点击直达单策略筛选，再次点击恢复全部）
+        chip_items = [
+            (k, str(meta.get("label", k)), counts.get(k, 0))
+            for k, meta in _PATTERN_META.items()
+        ]
+        render_strategy_chips(
+            f"14 策略当日命中概览（{sel_d} · 点击卡片快捷切换策略）",
+            chip_items,
+            active_key=None if state["strategy"] == "ALL" else state["strategy"],
+            on_select=lambda k: _upd(strategy="ALL" if state["strategy"] == k else k),
+        )
 
         # 策略筹码选择条
         strat_opts = {"ALL": f"全部策略 ({total_sigs})"}

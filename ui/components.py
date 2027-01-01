@@ -107,20 +107,26 @@ MODULE_META: dict[str, dict[str, str]] = {
 _GLOBAL_CSS = """
 <style>
 :root {
-  --ms-bg: #F6F8FB;
+  --ms-bg: #F8FAFC;
   --ms-surface: #FFFFFF;
-  --ms-border: #E5E9F0;
+  --ms-surface-sub: #F1F5F9;
+  --ms-border: #E2E8F0;
+  --ms-border-strong: #CBD5E1;
   --ms-text: #0F172A;
+  --ms-text-sub: #475569;
   --ms-muted: #64748B;
   --ms-primary: #2563EB;
+  --ms-primary-hover: #1D4ED8;
   --ms-primary-soft: #EFF6FF;
   --ms-up: #DC2626;
   --ms-down: #16A34A;
+  --ms-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --ms-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 body {
   background: var(--ms-bg) !important;
   color: var(--ms-text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-family: var(--ms-font);
   -webkit-font-smoothing: antialiased;
 }
 /* 纤细滚动条 */
@@ -129,109 +135,259 @@ body {
 ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
 
-/* 覆盖 Quasar 默认 Material 大写与厚重阴影 */
-.q-btn {
+/* 按钮：去除 Material 大写与厚重阴影，贴近原版投研工作台 */
+body .q-btn {
   text-transform: none !important;
   font-weight: 500 !important;
-  border-radius: 8px !important;
+  border-radius: 7px !important;
   letter-spacing: 0 !important;
+  font-size: 13px !important;
 }
+body .q-btn--outline {
+  background: var(--ms-surface) !important;
+  color: var(--ms-text) !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
+}
+body .q-btn--outline:before {
+  border-color: var(--ms-border-strong) !important;
+}
+body .q-btn--outline:hover {
+  background: var(--ms-surface-sub) !important;
+}
+body .q-btn--outline.text-primary {
+  color: var(--ms-primary) !important;
+}
+body .q-btn--outline.text-warning {
+  color: #B45309 !important;
+}
+body .q-btn--outline.text-negative {
+  color: #DC2626 !important;
+}
+
+/* 卡片容器 */
 .q-card.ms-card, .ms-card {
   background: var(--ms-surface) !important;
   border: 1px solid var(--ms-border) !important;
-  border-radius: 12px !important;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035) !important;
 }
 .q-expansion-item.ms-card {
   overflow: hidden;
 }
-/* 现代胶囊分段切换条 */
-.q-btn-toggle {
-  background: #F1F5F9 !important;
+
+/* 输入框 / 下拉框：扁平精致，去 Material 厚重感 */
+body .q-field--outlined .q-field__control {
+  background: var(--ms-surface) !important;
+  border-radius: 7px !important;
+  min-height: 34px !important;
+}
+body .q-field--outlined .q-field__control:before {
+  border-color: var(--ms-border-strong) !important;
+}
+body .q-field--outlined:hover .q-field__control:before {
+  border-color: #94A3B8 !important;
+}
+body .q-field--outlined.q-field--focused .q-field__control:after {
+  border-width: 1.5px !important;
+  border-color: var(--ms-primary) !important;
+}
+body .q-field--dense .q-field__control,
+body .q-field--dense .q-field__marginal {
+  height: 34px !important;
+  min-height: 34px !important;
+}
+body .q-field--dense.q-field--labeled .q-field__control {
+  height: 38px !important;
+  min-height: 38px !important;
+}
+body .q-field__native, body .q-field__input {
+  font-size: 13px !important;
+  color: var(--ms-text) !important;
+}
+
+/* 现代分段胶囊切换条（高优先级覆盖 Quasar .bg-primary） */
+body .q-btn-toggle {
+  background: var(--ms-surface-sub) !important;
   padding: 3px !important;
   border-radius: 9px !important;
-  border: 1px solid #E2E8F0 !important;
+  border: 1px solid var(--ms-border) !important;
+  box-shadow: none !important;
+  gap: 2px;
+}
+body .q-btn-toggle .q-btn {
+  border-radius: 6px !important;
+  font-size: 13px !important;
+  padding: 3px 13px !important;
+  min-height: 30px !important;
+  color: var(--ms-text-sub) !important;
+  background: transparent !important;
   box-shadow: none !important;
 }
-.q-btn-toggle .q-btn {
-  border-radius: 6px !important;
-  font-size: 12.5px !important;
-  padding: 3px 12px !important;
-  min-height: 28px !important;
-  color: #475569 !important;
+body .q-btn-toggle .q-btn:hover {
+  color: var(--ms-text) !important;
+  background: rgba(255, 255, 255, 0.55) !important;
 }
-.q-btn-toggle .q-btn.bg-primary {
+body .q-btn-toggle .q-btn.bg-primary,
+body .q-btn-toggle .q-btn.q-btn--active,
+body .q-btn-toggle .q-btn[aria-pressed="true"] {
   background: #FFFFFF !important;
-  color: #1D4ED8 !important;
+  background-color: #FFFFFF !important;
+  color: var(--ms-primary-hover) !important;
   font-weight: 600 !important;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1) !important;
 }
+body .q-btn-toggle .q-btn[aria-pressed="true"] .q-btn__content,
+body .q-btn-toggle .q-btn.bg-primary .q-btn__content {
+  color: var(--ms-primary-hover) !important;
+}
+
 /* 侧边栏导航项 */
 .ms-nav-group {
   font-size: 10.5px;
-  font-weight: 700;
+  font-weight: 600;
   color: #94A3B8;
-  letter-spacing: 0.08em;
-  padding: 8px 10px 2px 10px;
+  letter-spacing: 0.07em;
+  padding: 9px 10px 2px 10px;
   user-select: none;
 }
-.ms-nav-btn {
+body .q-btn.ms-nav-btn,
+body .q-btn.ms-nav-btn.text-primary {
   width: 100%;
   justify-content: flex-start !important;
   font-size: 13px !important;
   padding: 4px 10px !important;
-  min-height: 32px !important;
+  min-height: 33px !important;
   border-radius: 8px !important;
-  color: #334155 !important;
-  transition: background 0.12s ease;
+  color: var(--ms-text-sub) !important;
+  border: 1px solid transparent !important;
+  transition: background-color 0.14s ease, color 0.14s ease !important;
 }
-.ms-nav-btn:hover {
-  background: #F1F5F9 !important;
+body .q-btn.ms-nav-btn:hover,
+body .q-btn.ms-nav-btn.text-primary:hover {
+  background: var(--ms-surface-sub) !important;
+  color: var(--ms-text) !important;
 }
-.ms-nav-btn-active {
+body .q-btn.ms-nav-btn.ms-nav-btn-active,
+body .q-btn.ms-nav-btn.ms-nav-btn-active.text-primary {
   background: var(--ms-primary-soft) !important;
-  color: #1D4ED8 !important;
+  border: 1px solid #DBEAFE !important;
+  border-left: 3px solid var(--ms-primary) !important;
+  color: var(--ms-primary-hover) !important;
   font-weight: 600 !important;
-  box-shadow: inset 3px 0 0 #2563EB;
 }
-/* KPI 指标卡 */
+
+/* KPI 指标卡（同行等高 + 悬停微高亮 + 涨跌色） */
 .ms-kpi {
   background: var(--ms-surface);
   border: 1px solid var(--ms-border);
-  border-radius: 11px;
+  border-radius: 10px;
   padding: 11px 15px;
   min-width: 130px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
+  min-height: 82px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035);
+  transition: border-color 0.15s ease;
+}
+.ms-kpi:hover {
+  border-color: var(--ms-border-strong);
 }
 .ms-kpi-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ms-muted);
-  margin-bottom: 3px;
+  margin-bottom: 4px;
 }
 .ms-kpi-val {
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 700;
   color: var(--ms-text);
   font-variant-numeric: tabular-nums;
-  line-height: 1.25;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
 }
 .ms-kpi-sub {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ms-muted);
-  margin-top: 2px;
+  margin-top: 3px;
   font-variant-numeric: tabular-nums;
 }
+.ms-kpi-sub-up { color: var(--ms-up) !important; font-weight: 500; }
+.ms-kpi-sub-down { color: var(--ms-down) !important; font-weight: 500; }
+
+/* 形态选股紧凑策略概览网格 */
+.ms-strat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 7px;
+  width: 100%;
+}
+.ms-strat-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--ms-bg);
+  border: 1px solid var(--ms-border);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.ms-strat-chip:hover {
+  border-color: var(--ms-border-strong);
+  background: #F1F5F9;
+}
+.ms-strat-chip.has-hit {
+  background: var(--ms-primary-soft);
+  border-color: #BFDBFE;
+}
+.ms-strat-chip.is-active {
+  background: #DBEAFE;
+  border-color: var(--ms-primary);
+}
+.ms-strat-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ms-text-sub);
+  white-space: nowrap;
+}
+.ms-strat-chip.has-hit .ms-strat-name {
+  color: #1E3A8A;
+  font-weight: 600;
+}
+.ms-strat-cnt {
+  font-size: 14px;
+  font-weight: 700;
+  font-family: var(--ms-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ms-muted);
+}
+.ms-strat-chip.has-hit .ms-strat-cnt {
+  color: var(--ms-primary);
+}
+
+/* AG Grid 金融表格精修 */
 .ms-cell-up { color: #DC2626 !important; font-weight: 600; }
 .ms-cell-down { color: #16A34A !important; font-weight: 600; }
 .ms-cell-link { color: #2563EB !important; font-weight: 600; cursor: pointer; }
 .ag-theme-quartz {
+  --ag-font-family: var(--ms-font);
   --ag-font-size: 12.5px;
-  --ag-row-height: 33px;
-  --ag-header-height: 35px;
+  --ag-row-height: 34px;
+  --ag-header-height: 36px;
   --ag-header-background-color: #F8FAFC;
-  --ag-border-color: #E5E9F0;
-  --ag-row-hover-color: #EFF6FF;
+  --ag-header-foreground-color: #334155;
+  --ag-border-color: #E2E8F0;
+  --ag-row-border-color: #F1F5F9;
+  --ag-row-hover-color: #F8FAFC;
+  --ag-selected-row-background-color: #EFF6FF;
+  --ag-wrapper-border-radius: 8px;
+}
+.ag-theme-quartz .ag-header-cell-label {
+  font-weight: 600;
+  font-size: 12px;
+}
+.ag-theme-quartz .ag-cell {
+  font-variant-numeric: tabular-nums;
 }
 </style>
 """
@@ -251,14 +407,49 @@ def inject_global_css() -> None:
 
 
 def render_kpi_row(items: list[tuple[str, str, str | None]]) -> None:
-    """渲染一行等宽 KPI 指标卡片：[(label, value, subtext_or_None), ...]。"""
+    """渲染一行等宽等高 KPI 指标卡片：[(label, value, subtext_or_None), ...]。"""
     with ui.row().classes("w-full gap-3 flex-wrap items-stretch"):
         for label, value, sub in items:
-            with ui.column().classes("ms-kpi flex-1 gap-0"):
+            with ui.column().classes("ms-kpi flex-1 gap-0 justify-between"):
                 ui.label(label).classes("ms-kpi-label")
                 ui.label(str(value)).classes("ms-kpi-val")
                 if sub:
-                    ui.label(str(sub)).classes("ms-kpi-sub")
+                    s_txt = str(sub)
+                    sub_cls = "ms-kpi-sub"
+                    if " +" in s_txt or s_txt.startswith("+"):
+                        sub_cls += " ms-kpi-sub-up"
+                    elif " -" in s_txt or s_txt.startswith("-"):
+                        sub_cls += " ms-kpi-sub-down"
+                    ui.label(s_txt).classes(sub_cls)
+
+
+def render_strategy_chips(
+    title: str,
+    items: list[tuple[str, str, int]],
+    *,
+    active_key: str | None = None,
+    on_select: Callable[[str], Any] | None = None,
+) -> None:
+    """渲染紧凑自适应策略命中概览卡片网格：items = [(key, label, count), ...]。"""
+    total_hits = sum(int(c or 0) for _, _, c in items)
+    with ui.card().classes("ms-card w-full p-3 gap-2"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label(title).classes("text-xs font-semibold text-slate-500")
+            ui.label(f"合计 {total_hits} 条信号").classes("text-xs text-slate-400 font-mono")
+        with ui.element("div").classes("ms-strat-grid"):
+            for key, lbl, cnt in items:
+                c = int(cnt or 0)
+                cls = "ms-strat-chip"
+                if c > 0:
+                    cls += " has-hit"
+                if active_key == key:
+                    cls += " is-active"
+                chip = ui.element("div").classes(cls)
+                if on_select is not None:
+                    chip.on("click", lambda _e, k=key: on_select(k))
+                with chip:
+                    ui.label(lbl).classes("ms-strat-name")
+                    ui.label(str(c)).classes("ms-strat-cnt")
 
 
 def render_date_nav(
@@ -282,19 +473,20 @@ def render_date_nav(
         if new_idx != idx:
             on_change(dates[new_idx])
 
-    with ui.row().classes("items-center gap-1"):
+    with ui.row().classes("items-center gap-1.5"):
+        if label:
+            ui.label(label).classes("text-xs font-medium text-slate-500 mr-0.5")
         ui.button(icon="chevron_left", on_click=lambda: _step(-1)).props(
-            "flat dense round size=sm"
-        ).set_enabled(idx < len(dates) - 1)
+            "outline dense size=sm"
+        ).classes("px-1.5").set_enabled(idx < len(dates) - 1)
         ui.select(
             options=dates,
             value=current,
-            label=label,
             on_change=lambda e: on_change(str(e.value)) if e.value else None,
-        ).props("dense outlined options-dense").classes("w-40")
+        ).props("dense outlined options-dense").classes("w-36")
         ui.button(icon="chevron_right", on_click=lambda: _step(1)).props(
-            "flat dense round size=sm"
-        ).set_enabled(idx > 0)
+            "outline dense size=sm"
+        ).classes("px-1.5").set_enabled(idx > 0)
 
 
 def render_dragon_filter_bar(
@@ -479,11 +671,24 @@ def render_stock_aggrid(
 
 
 def render_echart(option: dict[str, Any], height: int = 360) -> ui.echart:
-    """统一封装 ECharts 图表，自带响应式宽度与清晰字体。"""
+    """统一封装 ECharts 图表，自带响应式宽度、深色金融悬浮窗与清晰字体。"""
+    merged = dict(option)
+    tip = merged.get("tooltip")
+    if isinstance(tip, dict):
+        merged["tooltip"] = {
+            "backgroundColor": "rgba(15, 23, 42, 0.94)",
+            "borderColor": "#1E293B",
+            "borderWidth": 1,
+            "textStyle": {"color": "#F8FAFC", "fontSize": 12},
+            **tip,
+        }
     base_opt = {
         "backgroundColor": "transparent",
         "animation": False,
-        "textStyle": {"fontFamily": "-apple-system, PingFang SC, Microsoft YaHei, sans-serif"},
-        **option,
+        "textStyle": {
+            "fontFamily": '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+            "color": "#334155",
+        },
+        **merged,
     }
     return ui.echart(base_opt).classes("w-full").style(f"height: {int(height)}px;")
