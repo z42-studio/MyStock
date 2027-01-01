@@ -835,6 +835,23 @@ _SIGNED_COLS = frozenset({
 })
 _CODE_COLS = frozenset({"代码", "symbol"})
 _NAME_COLS = frozenset({"名称", "name"})
+_LEAD_ID_COLS: tuple[str, ...] = ("指令", "代码", "symbol", "名称", "name")
+_THEME_PRIORITY_COLS: tuple[str, ...] = ("主线题材", "题材阶段", "题材角色", "动作桶", "排雷标记")
+
+
+def _order_stock_columns(columns: list[str]) -> list[str]:
+    """对含个股代码与题材列的表格，自动将题材相关列前置到代码/名称之后。"""
+    col_strs = [str(c) for c in columns]
+    has_sym = any(c in _CODE_COLS for c in col_strs)
+    has_theme = any(c in _THEME_PRIORITY_COLS for c in col_strs)
+    if not (has_sym and has_theme):
+        return col_strs
+
+    lead = [c for c in _LEAD_ID_COLS if c in col_strs]
+    theme_cols = [c for c in _THEME_PRIORITY_COLS if c in col_strs]
+    front_set = set(lead) | set(theme_cols)
+    rest = [c for c in col_strs if c not in front_set]
+    return lead + theme_cols + rest
 
 
 def _build_col_defs(
@@ -905,6 +922,10 @@ def render_stock_aggrid(
     if df is None or df.empty:
         ui.label("暂无数据").classes("text-slate-400 text-sm py-4")
         return None
+
+    ordered_cols = _order_stock_columns(list(df.columns))
+    if ordered_cols != [str(c) for c in df.columns]:
+        df = df.loc[:, ordered_cols]
 
     sym_col = next((c for c in ("代码", "symbol") if c in df.columns), None)
     name_col = next((c for c in ("名称", "name") if c in df.columns), None)
