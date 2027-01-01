@@ -9,7 +9,9 @@ from nicegui import ui
 from ui.components import (
     render_date_nav,
     render_dragon_filter_bar,
+    render_pill_toggle,
     render_stock_aggrid,
+    render_view_tabs,
 )
 from ui.db_state import filter_dragon_tags, get_con, ttl_cache
 
@@ -156,11 +158,11 @@ def render_screen(con_id: int, db_path: str, open_kline: Callable) -> None:
     with ui.card().classes("ms-card w-full p-3 gap-3"):
         with ui.row().classes("w-full items-center gap-4 flex-wrap"):
             render_date_nav(dates, state["date"], lambda d: state.__setitem__("date", d))
-            ui.toggle(
-                {"strict": "strict", "loose": "loose"},
+            render_pill_toggle(
+                {"strict": "严格版 (strict)", "loose": "宽松版 (loose)"},
                 value=state["mode"],
-                on_change=lambda e: state.__setitem__("mode", e.value),
-            ).props("dense no-caps unelevated toggle-color=primary")
+                on_change=lambda v: state.__setitem__("mode", v),
+            )
 
         with ui.row().classes("w-full items-end gap-3 flex-wrap"):
             ui.number("RPS50 ≥", value=90.0, min=0, max=99, step=0.5, format="%.1f",
@@ -199,15 +201,15 @@ def render_screen(con_id: int, db_path: str, open_kline: Callable) -> None:
             sel_d, bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="symbol",
         )
 
-        ui.toggle(
+        render_view_tabs(
             {
-                "on": f"自选 ∩ 在榜 ({len(on_board)})",
-                "off": f"自选独有 ({len(off_board)})",
-                "bd": f"榜单独有 ({len(bd_tbl)})",
+                "on": f"📋 自选 ∩ 在榜 ({len(on_board)})",
+                "off": f"🔎 自选独有 ({len(off_board)})",
+                "bd": f"🏆 榜单独有 ({len(bd_tbl)})",
             },
             value=state["tab"],
-            on_change=lambda e: (state.__setitem__("tab", e.value), results.refresh()),
-        ).props("dense no-caps unelevated toggle-color=primary")
+            on_change=lambda v: (state.__setitem__("tab", v), results.refresh()),
+        )
 
         def _click(sym: str, nm: str, slist: list[tuple[str, str]]) -> None:
             open_kline(sym, nm, sel_d, default_sub="RPS_LONG", stock_list=slist)

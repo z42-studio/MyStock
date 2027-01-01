@@ -123,125 +123,149 @@ _GLOBAL_CSS = """
   --ms-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --ms-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
-body {
-  background: var(--ms-bg) !important;
-  color: var(--ms-text);
-  font-family: var(--ms-font);
-  -webkit-font-smoothing: antialiased;
+
+/* NiceGUI 在 <head> 声明了 @layer theme, ..., quasar_importants；
+   CSS Cascade Level 5 中，越靠前的 @layer 内的 !important 优先级越高，
+   因此将需覆盖 Quasar quasar.important.css 的规则放入 @layer theme。 */
+@layer theme {
+  body {
+    background: var(--ms-bg) !important;
+    color: var(--ms-text) !important;
+    font-family: var(--ms-font) !important;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 按钮：去除 Material 大写与厚重阴影 */
+  .q-btn {
+    text-transform: none !important;
+    font-weight: 500 !important;
+    border-radius: 7px !important;
+    letter-spacing: 0 !important;
+    font-size: 13px !important;
+  }
+  .q-btn--outline {
+    background: var(--ms-surface) !important;
+    color: var(--ms-text) !important;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
+  }
+  .q-btn--outline:before {
+    border-color: var(--ms-border-strong) !important;
+  }
+  .q-btn--outline:hover {
+    background: var(--ms-surface-sub) !important;
+  }
+  .q-btn--outline.text-primary {
+    color: var(--ms-primary) !important;
+  }
+  .q-btn--outline.text-warning {
+    color: #B45309 !important;
+  }
+  .q-btn--outline.text-negative {
+    color: #DC2626 !important;
+  }
+
+  /* 卡片容器 */
+  .q-card.ms-card, .ms-card {
+    background: var(--ms-surface) !important;
+    border: 1px solid var(--ms-border) !important;
+    border-radius: 10px !important;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035) !important;
+  }
+
+  /* 输入框 / 下拉框：扁平精致 */
+  .q-field--outlined .q-field__control {
+    background: var(--ms-surface) !important;
+    border-radius: 7px !important;
+    min-height: 34px !important;
+  }
+  .q-field--outlined .q-field__control:before {
+    border-color: var(--ms-border-strong) !important;
+  }
+  .q-field--outlined:hover .q-field__control:before {
+    border-color: #94A3B8 !important;
+  }
+  .q-field--outlined.q-field--focused .q-field__control:after {
+    border-width: 1.5px !important;
+    border-color: var(--ms-primary) !important;
+  }
+  .q-field--dense .q-field__control,
+  .q-field--dense .q-field__marginal {
+    height: 34px !important;
+    min-height: 34px !important;
+  }
+  .q-field--dense.q-field--labeled .q-field__control {
+    height: 38px !important;
+    min-height: 38px !important;
+  }
+  .q-field__native, .q-field__input {
+    font-size: 13px !important;
+    color: var(--ms-text) !important;
+  }
+
+  /* 兼容遗留 q-btn-toggle：白底胶囊激活态 */
+  .q-btn-toggle {
+    background: var(--ms-surface-sub) !important;
+    padding: 3px !important;
+    border-radius: 8px !important;
+    border: 1px solid var(--ms-border) !important;
+    box-shadow: none !important;
+    gap: 2px;
+  }
+  .q-btn-toggle .q-btn {
+    border-radius: 6px !important;
+    font-size: 12.5px !important;
+    padding: 3px 12px !important;
+    min-height: 28px !important;
+    color: var(--ms-text-sub) !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+  .q-btn-toggle .q-btn.bg-primary,
+  .q-btn-toggle .q-btn.text-white,
+  .q-btn-toggle .q-btn[aria-pressed="true"] {
+    background: #FFFFFF !important;
+    color: var(--ms-primary-hover) !important;
+    font-weight: 600 !important;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08) !important;
+  }
+
+  /* 侧边栏导航项（覆盖 Quasar flat 按钮默认的蓝色文字） */
+  .q-btn.ms-nav-btn {
+    width: 100% !important;
+    justify-content: flex-start !important;
+    font-size: 13px !important;
+    padding: 4px 10px !important;
+    min-height: 34px !important;
+    border-radius: 8px !important;
+    color: #475569 !important;
+    background: transparent !important;
+    border: 1px solid transparent !important;
+    font-weight: 500 !important;
+    transition: background-color 0.14s ease, color 0.14s ease !important;
+  }
+  .q-btn.ms-nav-btn:hover {
+    background: #F1F5F9 !important;
+    color: #0F172A !important;
+  }
+  .q-btn.ms-nav-btn.ms-nav-btn-active {
+    background: #EFF6FF !important;
+    border: 1px solid #DBEAFE !important;
+    border-left: 3px solid #2563EB !important;
+    color: #1D4ED8 !important;
+    font-weight: 600 !important;
+  }
 }
+
 /* 纤细滚动条 */
 ::-webkit-scrollbar { width: 5px; height: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
 
-/* 按钮：去除 Material 大写与厚重阴影，贴近原版投研工作台 */
-body .q-btn {
-  text-transform: none !important;
-  font-weight: 500 !important;
-  border-radius: 7px !important;
-  letter-spacing: 0 !important;
-  font-size: 13px !important;
-}
-body .q-btn--outline {
-  background: var(--ms-surface) !important;
-  color: var(--ms-text) !important;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
-}
-body .q-btn--outline:before {
-  border-color: var(--ms-border-strong) !important;
-}
-body .q-btn--outline:hover {
-  background: var(--ms-surface-sub) !important;
-}
-body .q-btn--outline.text-primary {
-  color: var(--ms-primary) !important;
-}
-body .q-btn--outline.text-warning {
-  color: #B45309 !important;
-}
-body .q-btn--outline.text-negative {
-  color: #DC2626 !important;
-}
-
-/* 卡片容器 */
-.q-card.ms-card, .ms-card {
-  background: var(--ms-surface) !important;
-  border: 1px solid var(--ms-border) !important;
-  border-radius: 10px !important;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035) !important;
-}
 .q-expansion-item.ms-card {
   overflow: hidden;
 }
 
-/* 输入框 / 下拉框：扁平精致，去 Material 厚重感 */
-body .q-field--outlined .q-field__control {
-  background: var(--ms-surface) !important;
-  border-radius: 7px !important;
-  min-height: 34px !important;
-}
-body .q-field--outlined .q-field__control:before {
-  border-color: var(--ms-border-strong) !important;
-}
-body .q-field--outlined:hover .q-field__control:before {
-  border-color: #94A3B8 !important;
-}
-body .q-field--outlined.q-field--focused .q-field__control:after {
-  border-width: 1.5px !important;
-  border-color: var(--ms-primary) !important;
-}
-body .q-field--dense .q-field__control,
-body .q-field--dense .q-field__marginal {
-  height: 34px !important;
-  min-height: 34px !important;
-}
-body .q-field--dense.q-field--labeled .q-field__control {
-  height: 38px !important;
-  min-height: 38px !important;
-}
-body .q-field__native, body .q-field__input {
-  font-size: 13px !important;
-  color: var(--ms-text) !important;
-}
-
-/* 现代分段胶囊切换条（高优先级覆盖 Quasar .bg-primary） */
-body .q-btn-toggle {
-  background: var(--ms-surface-sub) !important;
-  padding: 3px !important;
-  border-radius: 9px !important;
-  border: 1px solid var(--ms-border) !important;
-  box-shadow: none !important;
-  gap: 2px;
-}
-body .q-btn-toggle .q-btn {
-  border-radius: 6px !important;
-  font-size: 13px !important;
-  padding: 3px 13px !important;
-  min-height: 30px !important;
-  color: var(--ms-text-sub) !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-body .q-btn-toggle .q-btn:hover {
-  color: var(--ms-text) !important;
-  background: rgba(255, 255, 255, 0.55) !important;
-}
-body .q-btn-toggle .q-btn.bg-primary,
-body .q-btn-toggle .q-btn.q-btn--active,
-body .q-btn-toggle .q-btn[aria-pressed="true"] {
-  background: #FFFFFF !important;
-  background-color: #FFFFFF !important;
-  color: var(--ms-primary-hover) !important;
-  font-weight: 600 !important;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1) !important;
-}
-body .q-btn-toggle .q-btn[aria-pressed="true"] .q-btn__content,
-body .q-btn-toggle .q-btn.bg-primary .q-btn__content {
-  color: var(--ms-primary-hover) !important;
-}
-
-/* 侧边栏导航项 */
 .ms-nav-group {
   font-size: 10.5px;
   font-weight: 600;
@@ -250,45 +274,98 @@ body .q-btn-toggle .q-btn.bg-primary .q-btn__content {
   padding: 9px 10px 2px 10px;
   user-select: none;
 }
-body .q-btn.ms-nav-btn,
-body .q-btn.ms-nav-btn.text-primary {
+
+/* ── 一级视图导航 Tabs（现代投研下划线式，层次清爽不臃肿）─────────── */
+.ms-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   width: 100%;
-  justify-content: flex-start !important;
-  font-size: 13px !important;
-  padding: 4px 10px !important;
-  min-height: 33px !important;
-  border-radius: 8px !important;
-  color: var(--ms-text-sub) !important;
-  border: 1px solid transparent !important;
-  transition: background-color 0.14s ease, color 0.14s ease !important;
+  border-bottom: 1px solid var(--ms-border);
+  padding: 0 2px;
+  flex-wrap: wrap;
 }
-body .q-btn.ms-nav-btn:hover,
-body .q-btn.ms-nav-btn.text-primary:hover {
-  background: var(--ms-surface-sub) !important;
-  color: var(--ms-text) !important;
+.ms-tab-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 15px 9px 15px;
+  margin-bottom: -1px;
+  font-family: var(--ms-font);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ms-muted);
+  border-bottom: 2px solid transparent;
+  border-radius: 7px 7px 0 0;
+  cursor: pointer;
+  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+  user-select: none;
 }
-body .q-btn.ms-nav-btn.ms-nav-btn-active,
-body .q-btn.ms-nav-btn.ms-nav-btn-active.text-primary {
-  background: var(--ms-primary-soft) !important;
-  border: 1px solid #DBEAFE !important;
-  border-left: 3px solid var(--ms-primary) !important;
-  color: var(--ms-primary-hover) !important;
-  font-weight: 600 !important;
+.ms-tab-btn:hover {
+  color: var(--ms-text);
+  background: rgba(241, 245, 249, 0.7);
+}
+.ms-tab-btn.is-active {
+  color: var(--ms-primary-hover);
+  font-weight: 600;
+  border-bottom-color: var(--ms-primary);
+  background: linear-gradient(180deg, rgba(239, 246, 255, 0.65) 0%, rgba(239, 246, 255, 0.08) 100%);
 }
 
-/* KPI 指标卡（同行等高 + 悬停微高亮 + 涨跌色） */
+/* ── 二级筛选分段胶囊（白底微浮雕 Pill Segmented Control）─────────── */
+.ms-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: #F1F5F9;
+  border: 1px solid #E2E8F0;
+  border-radius: 8px;
+  flex-wrap: wrap;
+}
+.ms-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 4px 12px;
+  border-radius: 6px;
+  font-family: var(--ms-font);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: #475569;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  user-select: none;
+}
+.ms-seg-btn:hover {
+  color: #0F172A;
+}
+.ms-seg-btn.is-active {
+  background: #FFFFFF;
+  color: #1D4ED8;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.04);
+}
+
+/* KPI 指标卡（同行等高 + 顶边细微强调 + 涨跌色） */
 .ms-kpi {
   background: var(--ms-surface);
   border: 1px solid var(--ms-border);
   border-radius: 10px;
-  padding: 11px 15px;
+  padding: 12px 16px;
   min-width: 130px;
-  min-height: 82px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035);
-  transition: border-color 0.15s ease;
+  min-height: 84px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .ms-kpi:hover {
   border-color: var(--ms-border-strong);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.045);
 }
 .ms-kpi-label {
   font-size: 12px;
@@ -307,7 +384,7 @@ body .q-btn.ms-nav-btn.ms-nav-btn-active.text-primary {
 .ms-kpi-sub {
   font-size: 11.5px;
   color: var(--ms-muted);
-  margin-top: 3px;
+  margin-top: 4px;
   font-variant-numeric: tabular-nums;
 }
 .ms-kpi-sub-up { color: var(--ms-up) !important; font-weight: 500; }
@@ -369,16 +446,21 @@ body .q-btn.ms-nav-btn.ms-nav-btn-active.text-primary {
 .ms-cell-up { color: #DC2626 !important; font-weight: 600; }
 .ms-cell-down { color: #16A34A !important; font-weight: 600; }
 .ms-cell-link { color: #2563EB !important; font-weight: 600; cursor: pointer; }
+.ms-cell-theme { color: #1E40AF !important; font-weight: 600; }
+.ms-cell-offense { color: #B91C1C !important; font-weight: 600; }
+.ms-cell-veto { color: #94A3B8 !important; }
+.ms-cell-warn { color: #B45309 !important; font-weight: 600; }
 .ag-theme-quartz {
   --ag-font-family: var(--ms-font);
   --ag-font-size: 12.5px;
-  --ag-row-height: 34px;
-  --ag-header-height: 36px;
+  --ag-row-height: 35px;
+  --ag-header-height: 37px;
   --ag-header-background-color: #F8FAFC;
   --ag-header-foreground-color: #334155;
+  --ag-odd-row-background-color: #FCFDFE;
   --ag-border-color: #E2E8F0;
   --ag-row-border-color: #F1F5F9;
-  --ag-row-hover-color: #F8FAFC;
+  --ag-row-hover-color: #F0F7FF;
   --ag-selected-row-background-color: #EFF6FF;
   --ag-wrapper-border-radius: 8px;
 }
@@ -489,6 +571,74 @@ def render_date_nav(
         ).classes("px-1.5").set_enabled(idx > 0)
 
 
+def _normalize_opts(options: dict[str, str] | list[str]) -> list[tuple[str, str]]:
+    if isinstance(options, dict):
+        return [(str(k), str(v)) for k, v in options.items()]
+    return [(str(x), str(x)) for x in options]
+
+
+def render_view_tabs(
+    options: dict[str, str] | list[str],
+    value: str,
+    on_change: Callable[[str], Any],
+) -> None:
+    """渲染清爽下划线式一级视图导航 Tabs（区别于胶囊筛选器，建立清晰视觉层级）。"""
+    pairs = _normalize_opts(options)
+    cur = {"val": str(value)}
+    btns: dict[str, Any] = {}
+
+    def _pick(key: str) -> None:
+        if cur["val"] == key:
+            return
+        cur["val"] = key
+        for k, b in btns.items():
+            if k == key:
+                b.classes(add="is-active")
+            else:
+                b.classes(remove="is-active")
+        on_change(key)
+
+    with ui.element("div").classes("ms-tabs-bar"):
+        for key, label in pairs:
+            cls = "ms-tab-btn is-active" if key == cur["val"] else "ms-tab-btn"
+            btn = ui.element("button").props('type="button"').classes(cls)
+            btn.on("click", lambda _e, k=key: _pick(k))
+            with btn:
+                ui.label(label).classes("pointer-events-none")
+            btns[key] = btn
+
+
+def render_pill_toggle(
+    options: dict[str, str] | list[str],
+    value: str,
+    on_change: Callable[[str], Any],
+) -> None:
+    """渲染白底微浮雕二级分段胶囊控制器（彻底摆脱 Quasar 蓝色块状 q-btn-toggle）。"""
+    pairs = _normalize_opts(options)
+    cur = {"val": str(value)}
+    btns: dict[str, Any] = {}
+
+    def _pick(key: str) -> None:
+        if cur["val"] == key:
+            return
+        cur["val"] = key
+        for k, b in btns.items():
+            if k == key:
+                b.classes(add="is-active")
+            else:
+                b.classes(remove="is-active")
+        on_change(key)
+
+    with ui.element("div").classes("ms-seg"):
+        for key, label in pairs:
+            cls = "ms-seg-btn is-active" if key == cur["val"] else "ms-seg-btn"
+            btn = ui.element("button").props('type="button"').classes(cls)
+            btn.on("click", lambda _e, k=key: _pick(k))
+            with btn:
+                ui.label(label).classes("pointer-events-none")
+            btns[key] = btn
+
+
 def render_dragon_filter_bar(
     bucket_mode: str,
     hide_vetoed: bool,
@@ -507,11 +657,11 @@ def render_dragon_filter_bar(
 
     with ui.row().classes("items-center gap-4 py-1 flex-wrap"):
         ui.label("主线过滤:").classes("text-xs font-semibold text-slate-500")
-        ui.toggle(
+        render_pill_toggle(
             list(_DRAGON_FILTER_OPTIONS),
             value=bucket_mode,
-            on_change=lambda e: _set_bucket(e.value),
-        ).props("dense no-caps unelevated toggle-color=primary")
+            on_change=_set_bucket,
+        )
         ui.checkbox(
             "🛡️ 隐藏排雷股",
             value=hide_vetoed,
@@ -550,7 +700,9 @@ def _df_to_records(df: pd.DataFrame) -> list[dict[str, Any]]:
 
 
 _SIGNED_COLS = frozenset({
-    "涨跌幅", "实现盈亏(元)", "实现R", "期望R", "NH-NL%", "当日涨跌幅%",
+    "涨跌幅", "实现盈亏(元)", "实现R", "期望R", "expectancy_r",
+    "NH-NL%", "当日涨跌幅%", "预估250日NH-NL%", "昨涨停今收益",
+    "后5日%", "后20日%", "后60日%",
 })
 _CODE_COLS = frozenset({"代码", "symbol"})
 _NAME_COLS = frozenset({"名称", "name"})
@@ -574,15 +726,27 @@ def _build_col_defs(df: pd.DataFrame, clickable: bool = True) -> list[dict[str, 
             cd["cellClass"] = "ms-cell-link"
         elif clickable and c_str in _NAME_COLS:
             cd["pinned"] = "left"
-            cd["width"] = 100
+            cd["width"] = 102
             cd["cellClass"] = "ms-cell-link"
         elif c_str in _SIGNED_COLS:
-            cd["width"] = 96
+            cd["width"] = 98
             cd["cellClassRules"] = {
                 "ms-cell-up": "x != null && x > 0",
                 "ms-cell-down": "x != null && x < 0",
             }
-        elif c_str in ("主线题材", "所属行业", "二级行业", "行业", "形态摘要", "触发依据", "概念题材"):
+        elif c_str == "主线题材":
+            cd["minWidth"] = 120
+            cd["cellClassRules"] = {"ms-cell-theme": "x != null && x !== ''"}
+        elif c_str == "题材阶段":
+            cd["minWidth"] = 126
+            cd["cellClassRules"] = {
+                "ms-cell-offense": "typeof x === 'string' && x.includes('OFFENSE')",
+                "ms-cell-veto": "typeof x === 'string' && x.includes('VETO')",
+            }
+        elif c_str == "排雷标记":
+            cd["minWidth"] = 100
+            cd["cellClassRules"] = {"ms-cell-warn": "x != null && x !== ''"}
+        elif c_str in ("所属行业", "二级行业", "行业", "形态摘要", "触发依据", "概念题材"):
             cd["minWidth"] = 130
         col_defs.append(cd)
     return col_defs

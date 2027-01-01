@@ -10,7 +10,9 @@ from ui.components import (
     render_date_nav,
     render_dragon_filter_bar,
     render_kpi_row,
+    render_pill_toggle,
     render_stock_aggrid,
+    render_view_tabs,
 )
 from ui.db_state import (
     _attach_industry,
@@ -365,11 +367,11 @@ def _render_szh_common(
             with ui.row().classes("w-full items-center gap-4 flex-wrap"):
                 render_date_nav(dates, sel_d, lambda d: _update(date=d))
                 if not is_short:
-                    ui.toggle(
+                    render_pill_toggle(
                         {"strict": "严格版 (strict)", "loose": "宽松版 (loose)"},
                         value=ver,
-                        on_change=lambda e: _update(version=e.value),
-                    ).props("dense no-caps unelevated toggle-color=primary")
+                        on_change=lambda v: _update(version=v),
+                    )
                 ui.select(
                     options=blocks,
                     value=blk,
@@ -407,16 +409,15 @@ def _render_szh_common(
             ("平均涨跌幅", avg_chg, sel_d),
         ])
 
-        with ui.row().classes("w-full items-center gap-2 mt-1"):
-            ui.toggle(
-                {
-                    "all": f"📋 完整榜单 ({len(view_all)})",
-                    "new": f"🆕 今日新进 ({len(df_new)})",
-                    "exit": f"🚪 今日离场 ({len(df_exit)})",
-                },
-                value=state["tab"],
-                on_change=lambda e: _update(tab=e.value),
-            ).props("dense no-caps unelevated toggle-color=primary")
+        render_view_tabs(
+            {
+                "all": f"📋 完整榜单 ({len(view_all)})",
+                "new": f"🆕 今日新进 ({len(df_new)})",
+                "exit": f"🚪 今日离场 ({len(df_exit)})",
+            },
+            value=state["tab"],
+            on_change=lambda v: _update(tab=v),
+        )
 
         def _click(sym: str, nm: str, slist: list[tuple[str, str]]) -> None:
             open_kline(sym, nm, sel_d, default_sub=default_sub, stock_list=slist)

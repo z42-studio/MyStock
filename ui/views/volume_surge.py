@@ -11,7 +11,9 @@ from ui.components import (
     render_dragon_filter_bar,
     render_echart,
     render_kpi_row,
+    render_pill_toggle,
     render_stock_aggrid,
+    render_view_tabs,
 )
 from ui.db_state import (
     _L2_FILTER,
@@ -220,21 +222,20 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
         method = state["method"]
         excl = bool(state["exclude_st"])
 
-        with ui.card().classes("ms-card w-full p-3 gap-2"):
+        with ui.card().classes("ms-card w-full px-3.5 py-2.5"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-3"):
-                render_date_nav(dates, sel_d, lambda d: _upd(date=d))
-                ui.toggle(
-                    {"tukey": "Tukey 二分法", "linear": "线性插值 (R-7)"},
-                    value=method,
-                    on_change=lambda e: _upd(method=e.value),
-                ).props("dense no-caps unelevated toggle-color=primary")
-                ui.checkbox("剔除 ST/退市", value=excl, on_change=lambda e: _upd(exclude_st=bool(e.value))).props("dense")
-
-            ui.toggle(
-                {"list": "📋 放量个股池", "concept": "🔥 概念题材聚集", "trend": "📈 近 60 日放量趋势"},
-                value=state["tab"],
-                on_change=lambda e: _upd(tab=e.value),
-            ).props("dense no-caps unelevated toggle-color=primary")
+                with ui.row().classes("items-center gap-2"):
+                    render_date_nav(dates, sel_d, lambda d: _upd(date=d))
+                    ui.button("最新", on_click=lambda: _upd(date=dates[0])).props(
+                        "outline dense size=sm"
+                    ).classes("px-2.5").set_enabled(sel_d != dates[0])
+                with ui.row().classes("items-center gap-4"):
+                    render_pill_toggle(
+                        {"tukey": "Tukey 二分法", "linear": "线性插值 (R-7)"},
+                        value=method,
+                        on_change=lambda v: _upd(method=v),
+                    )
+                    ui.checkbox("剔除 ST/退市", value=excl, on_change=lambda e: _upd(exclude_st=bool(e.value))).props("dense")
 
         summary = load_volume_surge_summary(con_id, db_path, sel_d, exclude_st=excl, method=method)
         df = load_volume_surge_stocks(con_id, db_path, sel_d, exclude_st=excl, method=method)
@@ -247,14 +248,20 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
             ("放量下跌/平", f"{len(df) - up_cnt} 只", sel_d),
         ])
 
+        render_view_tabs(
+            {"list": f"📋 放量个股池 ({len(df)})", "concept": "🔥 概念题材聚集", "trend": "📈 近 60 日放量趋势"},
+            value=state["tab"],
+            on_change=lambda v: _upd(tab=v),
+        )
+
         if state["tab"] == "list":
             with ui.card().classes("ms-card w-full p-3 gap-2"):
                 with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-                    ui.toggle(
+                    render_pill_toggle(
                         ["全部", "放量上涨", "放量下跌"],
                         value=state["dir"],
-                        on_change=lambda e: _upd(dir=e.value),
-                    ).props("dense no-caps unelevated toggle-color=primary")
+                        on_change=lambda v: _upd(dir=v),
+                    )
                     ui.number("最小成交额(亿)", value=state["min_amt"], min=0, step=1.0,
                               on_change=lambda e: _upd(min_amt=float(e.value or 0.0))).props("dense outlined").classes("w-36")
                     ui.checkbox("仅看三线红", value=state["only_szh"],
@@ -296,8 +303,11 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
                     if cagg.empty:
                         ui.label(f"{sel_d} 暂无概念题材放量聚集数据。").classes("text-slate-400")
                     else:
-                        ui.toggle(["放量家数", "放量占比"], value=state["rank_by"],
-                                  on_change=lambda e: _upd(rank_by=e.value)).props("dense no-caps unelevated toggle-color=primary")
+                        render_pill_toggle(
+                            ["放量家数", "放量占比"],
+                            value=state["rank_by"],
+                            on_change=lambda v: _upd(rank_by=v),
+                        )
                         rk = state["rank_by"]
                         ranked = cagg.sort_values([rk, "放量家数", "概念题材"], ascending=[False, False, True]).reset_index(drop=True)
                         top = ranked.head(20).iloc[::-1]

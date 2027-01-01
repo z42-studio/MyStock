@@ -12,6 +12,7 @@ from ui.components import (
     render_echart,
     render_kpi_row,
     render_stock_aggrid,
+    render_view_tabs,
 )
 from ui.db_state import filter_dragon_tags, get_con, ttl_cache
 
@@ -129,59 +130,59 @@ def render_sentiment(con_id: int, db_path: str, open_kline: Callable) -> None:
         ui.label("近 120 交易日市场情绪四联图").classes("text-sm font-bold text-slate-700")
         with ui.grid(columns=2).classes("w-full gap-3"):
             render_echart({
-                "title": {"text": "涨跌停与炸板家数", "textStyle": {"fontSize": 13}},
+                "title": {"text": "涨跌停与炸板家数", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
                 "tooltip": {"trigger": "axis"},
                 "legend": {"right": 10, "top": 2, "textStyle": {"fontSize": 11}},
-                "grid": {"left": 45, "right": 16, "top": 54, "bottom": 28},
+                "grid": {"left": 45, "right": 16, "top": 38, "bottom": 26},
                 "xAxis": {"type": "category", "data": x_dates},
-                "yAxis": {"type": "value"},
+                "yAxis": {"type": "value", "splitLine": {"lineStyle": {"color": "#F1F5F9"}}},
                 "series": [
                     {"name": "涨停", "type": "bar", "stack": "zt", "data": _to_list(df["zt_count"]), "itemStyle": {"color": "#DC2626"}},
                     {"name": "跌停", "type": "bar", "stack": "zt", "data": [-v if v is not None else None for v in _to_list(df["dt_count"])], "itemStyle": {"color": "#16A34A"}},
                     {"name": "炸板", "type": "line", "showSymbol": False, "data": _to_list(df["zbgc_count"]), "lineStyle": {"color": "#F59E0B", "width": 1.6}},
                 ],
-            }, height=250)
+            }, height=240)
             render_echart({
-                "title": {"text": "封板率 %", "textStyle": {"fontSize": 13}},
+                "title": {"text": "封板率 %", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
                 "tooltip": {"trigger": "axis"},
                 "legend": {"right": 10, "top": 2, "textStyle": {"fontSize": 11}},
-                "grid": {"left": 45, "right": 16, "top": 54, "bottom": 28},
+                "grid": {"left": 45, "right": 16, "top": 38, "bottom": 26},
                 "xAxis": {"type": "category", "data": x_dates},
-                "yAxis": {"type": "value"},
+                "yAxis": {"type": "value", "splitLine": {"lineStyle": {"color": "#F1F5F9"}}},
                 "series": [
                     {"name": "涨停封板率", "type": "line", "showSymbol": False, "data": _to_list(df["zt_seal_pct"]), "lineStyle": {"color": "#DC2626", "width": 1.8}},
                     {"name": "跌停封板率", "type": "line", "showSymbol": False, "data": _to_list(df["dt_seal_pct"]), "lineStyle": {"color": "#2563EB", "width": 1.5, "type": "dashed"}},
                 ],
-            }, height=250)
+            }, height=240)
             render_echart({
-                "title": {"text": "T+1 溢价收益 %", "textStyle": {"fontSize": 13}},
+                "title": {"text": "T+1 溢价收益 %", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
                 "tooltip": {"trigger": "axis"},
                 "legend": {"right": 10, "top": 2, "textStyle": {"fontSize": 11}},
-                "grid": {"left": 45, "right": 16, "top": 54, "bottom": 28},
+                "grid": {"left": 45, "right": 16, "top": 38, "bottom": 26},
                 "xAxis": {"type": "category", "data": x_dates},
-                "yAxis": {"type": "value"},
+                "yAxis": {"type": "value", "splitLine": {"lineStyle": {"color": "#F1F5F9"}}},
                 "series": [
                     {"name": "昨涨停今收益", "type": "line", "showSymbol": False, "data": _to_list(df["prev_zt_ret"]), "lineStyle": {"color": "#DC2626", "width": 1.6}},
                     {"name": "昨连板今收益", "type": "line", "showSymbol": False, "data": _to_list(df["prev_lb_ret"]), "lineStyle": {"color": "#7C3AED", "width": 1.6}},
                     {"name": "昨炸板今收益", "type": "line", "showSymbol": False, "data": _to_list(df["prev_zb_ret"]), "lineStyle": {"color": "#F59E0B", "width": 1.5}},
                 ],
-            }, height=250)
+            }, height=240)
             render_echart({
-                "title": {"text": "断板风险 %", "textStyle": {"fontSize": 13}},
+                "title": {"text": "断板风险 %", "left": 4, "top": 2, "textStyle": {"fontSize": 12.5}},
                 "tooltip": {"trigger": "axis"},
-                "grid": {"left": 45, "right": 16, "top": 42, "bottom": 28},
+                "grid": {"left": 45, "right": 16, "top": 38, "bottom": 26},
                 "xAxis": {"type": "category", "data": x_dates},
-                "yAxis": {"type": "value"},
+                "yAxis": {"type": "value", "splitLine": {"lineStyle": {"color": "#F1F5F9"}}},
                 "series": [
                     {"name": "断板风险%", "type": "line", "showSymbol": False, "areaStyle": {"color": "rgba(220,38,38,0.12)"}, "data": _to_list(df["break_risk_pct"]), "lineStyle": {"color": "#DC2626", "width": 1.8}},
                 ],
-            }, height=250)
+            }, height=240)
 
     @ui.refreshable
     def pool_section() -> None:
         sel_d = state["date"]
         row = df[df["日期"].astype(str).str[:10] == sel_d]
-        with ui.card().classes("ms-card w-full p-3 gap-2"):
+        with ui.card().classes("ms-card w-full px-3.5 py-2.5"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-3"):
                 render_date_nav(dates, sel_d, lambda d: (state.__setitem__("date", d), pool_section.refresh()), label="股池日期")
                 render_dragon_filter_bar(
@@ -197,15 +198,15 @@ def render_sentiment(con_id: int, db_path: str, open_kline: Callable) -> None:
                 ("炸板", int(r["zbgc_count"]) if pd.notna(r["zbgc_count"]) else "-", None),
                 ("涨停封板率", f"{r['zt_seal_pct']:.1f}%" if pd.notna(r["zt_seal_pct"]) else "-", None),
                 ("最高连板", int(r["max_consecutive"]) if pd.notna(r["max_consecutive"]) else "-", None),
-                ("昨涨停今收益", f"{r['prev_zt_ret']:.2f}%" if pd.notna(r["prev_zt_ret"]) else "-", None),
+                ("昨涨停今收益", f"{r['prev_zt_ret']:+.2f}%" if pd.notna(r["prev_zt_ret"]) else "-", None),
                 ("断板风险率", f"{r['break_risk_pct']:.1f}%" if pd.notna(r["break_risk_pct"]) else "-", None),
             ])
 
-        ui.toggle(
+        render_view_tabs(
             {"涨停": "📈 涨停池", "跌停": "📉 跌停池", "炸板": "💥 炸板池"},
             value=state["pool"],
-            on_change=lambda e: (state.__setitem__("pool", e.value), pool_section.refresh()),
-        ).props("dense no-caps unelevated toggle-color=primary")
+            on_change=lambda v: (state.__setitem__("pool", v), pool_section.refresh()),
+        )
 
         d = load_pool_detail(con_id, db_path, sel_d, state["pool"])
         d_view = filter_dragon_tags(

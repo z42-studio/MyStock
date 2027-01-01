@@ -14,6 +14,7 @@ from ui.components import (
     render_kpi_row,
     render_stock_aggrid,
     render_strategy_chips,
+    render_view_tabs,
 )
 from ui.db_state import (
     _attach_industry,
@@ -181,14 +182,19 @@ def render_patterns(con_id: int, db_path: str, open_kline: Callable) -> None:
         counts = load_pattern_counts(con_id, db_path, sel_d)
         total_sigs = sum(counts.values())
 
-        with ui.card().classes("ms-card w-full p-3 gap-2"):
+        with ui.card().classes("ms-card w-full px-3.5 py-2.5"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-3"):
-                render_date_nav(dates, sel_d, lambda d: _upd(date=d))
-                ui.toggle(
-                    {"list": "🎯 形态信号池", "trend": "📈 近 60 日触发趋势"},
-                    value=state["tab"],
-                    on_change=lambda e: _upd(tab=e.value),
-                ).props("dense no-caps unelevated toggle-color=primary")
+                with ui.row().classes("items-center gap-2"):
+                    render_date_nav(dates, sel_d, lambda d: _upd(date=d))
+                    ui.button("最新", on_click=lambda: _upd(date=dates[0])).props(
+                        "outline dense size=sm"
+                    ).classes("px-2.5").set_enabled(sel_d != dates[0])
+
+        render_view_tabs(
+            {"list": "🎯 形态信号池", "trend": "📈 近 60 日触发趋势"},
+            value=state["tab"],
+            on_change=lambda v: _upd(tab=v),
+        )
 
         if state["tab"] == "trend":
             tdf = load_pattern_trend(con_id, db_path, sel_d, n_days=60)

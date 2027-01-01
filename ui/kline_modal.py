@@ -125,7 +125,7 @@ class KlineModal:
 
         self.dialog = ui.dialog().props("maximized=false")
         with self.dialog:
-            with ui.card().classes("w-[92vw] max-w-[1160px] p-3 gap-2"):
+            with ui.card().classes("ms-card w-[92vw] max-w-[1160px] p-3.5 gap-2.5"):
                 with ui.row().classes("w-full items-center justify-between gap-2"):
                     self.title_lbl = ui.label("K 线（前复权 · KLineChart）").classes(
                         "text-sm font-bold text-slate-800"
@@ -133,7 +133,7 @@ class KlineModal:
                     with ui.row().classes("items-center gap-2"):
                         self.prev_btn = ui.button(
                             "⬅️ 上一只", on_click=lambda: self.step(-1)
-                        ).props("flat dense size=sm")
+                        ).props("outline dense size=sm")
                         self.sel = ui.select(
                             options={},
                             value=None,
@@ -141,7 +141,7 @@ class KlineModal:
                         ).props("dense outlined options-dense").classes("w-64")
                         self.next_btn = ui.button(
                             "下一只 ➡️", on_click=lambda: self.step(1)
-                        ).props("flat dense size=sm")
+                        ).props("outline dense size=sm")
                         ui.button(icon="close", on_click=self.dialog.close).props("flat round dense size=sm")
 
                 self.iframe_container = ui.element("div").classes("w-full")

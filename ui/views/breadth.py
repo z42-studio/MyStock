@@ -12,6 +12,7 @@ from ui.components import (
     render_echart,
     render_kpi_row,
     render_stock_aggrid,
+    render_view_tabs,
 )
 from ui.db_state import (
     _L2_FILTER,
@@ -534,15 +535,15 @@ def _render_market_radar_tab(con_id: int, db_path: str, open_kline: Callable | N
                             ui.label("MA50 占比最低 Top-10").classes("text-xs font-bold text-slate-700")
                             render_stock_aggrid(ext_ma, height=260, searchable=False)
 
-            ui.toggle(
+            render_view_tabs(
                 {
                     "double_3d": "🔴 双破极值段（3日滚动共振）",
                     "ma50_low": f"🟡 单指标 MA50 < {radar_cfg['ma50_extreme_low']:g}% 极值段",
                     "top10": "🏆 历史最惨 Top-10 交易日",
                 },
                 value=state["ep_tab"],
-                on_change=lambda e: (state.__setitem__("ep_tab", e.value), ep_panel.refresh()),
-            ).props("dense no-caps unelevated")
+                on_change=lambda v: (state.__setitem__("ep_tab", v), ep_panel.refresh()),
+            )
             ep_panel()
 
         # ── 新老双先手池（支持点击弹 K 线）────────────────────────────────
@@ -740,9 +741,9 @@ def render_breadth(con_id: int, db_path: str, open_kline: Callable | None = None
         else:
             _render_industry_breadth_tab(con_id, db_path)
 
-    ui.toggle(
+    render_view_tabs(
         opts,
         value=state["view"],
-        on_change=lambda e: (state.__setitem__("view", e.value), view_body.refresh()),
-    ).props("dense no-caps unelevated")
+        on_change=lambda v: (state.__setitem__("view", v), view_body.refresh()),
+    )
     view_body()

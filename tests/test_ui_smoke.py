@@ -185,3 +185,38 @@ def test_kline_loader_and_html_builder(smoke_db: Path) -> None:
     html_str = build_kline_html(daily, "sh600001", "测试龙头", height=480)
     assert "klinecharts" in html_str.lower()
     assert "sh600001" in html_str
+
+
+def test_turnover_queries_fixed_zone_and_live_fallback(smoke_db: Path) -> None:
+    """Turnover view must query zone='fixed' (not 'pareto') without requiring raw_tdx_blocks_* tables."""
+    import duckdb
+    from ui.db_state import clear_all_caches, _release_db_connections
+    from ui.views.turnover import load_active_pool, load_top_turnover, load_turnover_dates
+
+    db_s = str(smoke_db)
+    con = get_con(db_s)
+    dts = load_turnover_dates(id(con), db_s)
+    assert dts
+    latest = dts[0]
+
+    # 1) Live fallback query works directly off raw_kline_daily
+    top_df = load_top_turnover(id(con), db_s, latest, min_amt_yi=0.01)
+    assert not top_df.empty
+    assert "代码" in top_df.columns and "成交额亿" in top_df.columns
+
+    # 2) Populate active_pool_daily (zone='fixed', matching core.active_pool) without raw_tdx_blocks_*
+    _release_db_connections(db_s)
+    wcon = duckdb.connect(db_s)
+    try:
+        from core.active_pool import calc_active
+        n = calc_active(wcon, latest, fixed_amt_yi=0.01)
+        assert n > 0
+    finally:
+        wcon.close()
+    clear_all_caches()
+
+    con2 = get_con(db_s)
+    pool_df = load_active_pool(id(con2), db_s, latest, "fixed")
+    assert not pool_df.empty
+    assert set(["代码", "名称", "成交额亿", "连续天数"]).issubset(pool_df.columns)
+

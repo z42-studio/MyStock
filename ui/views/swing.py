@@ -8,7 +8,7 @@ from typing import Any, Callable
 import pandas as pd
 from nicegui import run, ui
 
-from ui.components import render_kpi_row, render_stock_aggrid
+from ui.components import render_kpi_row, render_stock_aggrid, render_view_tabs
 from ui.db_state import (
     REPO_ROOT,
     _load_latest_trade_date,
@@ -262,15 +262,15 @@ def render_swing_workbench(
             "text-xs text-slate-500"
         )
 
-    ui.toggle(
+    render_view_tabs(
         {
             "orders": "📋 明日交易指令单",
             "pos": "💼 活跃持仓与半自动记账",
             "attr": "📊 实盘归因与回测成绩单",
         },
         value=state["tab"],
-        on_change=lambda e: (state.__setitem__("tab", e.value), body.refresh()),
-    ).props("dense no-caps unelevated toggle-color=primary")
+        on_change=lambda v: (state.__setitem__("tab", v), body.refresh()),
+    )
 
     @ui.refreshable
     def body() -> None:
