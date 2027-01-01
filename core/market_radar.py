@@ -857,6 +857,12 @@ def load_dual_pioneer_pools(
                 is_vetoed
             FROM dragon_theme_members
             WHERE trade_date = CAST($1 AS DATE)
+              AND (
+                  TRIM(COALESCE(role, '')) != ''
+                  OR action_score IS NOT NULL
+                  OR COALESCE(is_vetoed, FALSE) = TRUE
+                  OR TRIM(COALESCE(veto_code, '')) != ''
+              )
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY RIGHT(CAST(symbol AS VARCHAR), 6)
                 ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC

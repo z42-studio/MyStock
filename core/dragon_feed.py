@@ -395,6 +395,10 @@ WITH best_member AS (
         is_vetoed,
         veto_code
     FROM dragon_theme_members
+    WHERE TRIM(COALESCE(role, '')) != ''
+       OR action_score IS NOT NULL
+       OR COALESCE(is_vetoed, FALSE) = TRUE
+       OR TRIM(COALESCE(veto_code, '')) != ''
     QUALIFY ROW_NUMBER() OVER (
         PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
         ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC
@@ -551,6 +555,12 @@ def load_dragon_tag_lookup(
                         veto_code
                     FROM dragon_theme_members
                     WHERE trade_date = CAST($1 AS DATE)
+                      AND (
+                          TRIM(COALESCE(role, '')) != ''
+                          OR action_score IS NOT NULL
+                          OR COALESCE(is_vetoed, FALSE) = TRUE
+                          OR TRIM(COALESCE(veto_code, '')) != ''
+                      )
                     QUALIFY ROW_NUMBER() OVER (
                         PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
                         ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC
@@ -563,6 +573,7 @@ def load_dragon_tag_lookup(
                         home_theme
                     FROM dragon_stock_home_themes
                     WHERE trade_date = CAST($1 AS DATE)
+                      AND TRIM(COALESCE(home_theme, '')) != ''
                     QUALIFY ROW_NUMBER() OVER (
                         PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
                         ORDER BY home_theme ASC

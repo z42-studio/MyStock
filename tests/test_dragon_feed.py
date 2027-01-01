@@ -394,3 +394,88 @@ def test_enrich_df_with_dragon_tags_dedup_fallback_and_offline(tmp_path: Path):
     finally:
         con.close()
 
+
+def test_unscored_background_members_ignored_in_stock_tagging(tmp_path: Path):
+    """未进入梯队打分的广义扩边成员（role='' 且 action_score IS NULL）不应误挂主线或覆盖真实 home_theme。"""
+    from core.dragon_feed import enrich_df_with_dragon_tags
+
+    feed_dir = tmp_path / "dragon_feed"
+    _write_mock_feed(feed_dir)
+    mem = duckdb.connect(":memory:")
+    try:
+        mem.execute(
+            f"CREATE TABLE m AS SELECT * FROM read_parquet('{(feed_dir / 'dragon_theme_members.parquet').resolve()}')"
+        )
+        # 601899 (有真实 home_theme=可控核聚变) 与 001311 (无 home_theme) 均仅作为未打分扩边股出现在商业航天中
+        mem.execute(
+            """
+            INSERT INTO m VALUES
+                ('2026-12-05', '商业航天', '601899', '矿业龙头', '', 'BREAKOUT', 'OFFENSE', NULL, '', FALSE, ''),
+                ('2026-12-05', '商业航天', '001311', '汽配样本', '', 'BREAKOUT', 'OFFENSE', NULL, '', FALSE, '')
+            """
+        )
+        mem.execute(
+            f"COPY m TO '{(feed_dir / 'dragon_theme_members.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+        mem.execute(
+            f"CREATE TABLE h AS SELECT * FROM read_parquet('{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}')"
+        )
+        mem.execute(
+            """
+            INSERT INTO h VALUES
+                ('2026-12-05', '601899', '可控核聚变', 0.85, '可控核聚变(85%)', '2026-12-04', '可控核聚变')
+            """
+        )
+        mem.execute(
+            f"COPY h TO '{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+    finally:
+        mem.close()
+
+    con = _make_base_db(":memory:")
+    try:
+        in_df = pd.DataFrame(
+            [
+                {"代码": "sh601899", "名称": "矿业龙头"},
+                {"代码": "sz001311", "名称": "汽配样本"},
+                {"代码": "300308", "名称": "航天先锋"},  # 真正入围梯队的 PIONEER
+            ]
+        )
+        out = enrich_df_with_dragon_tags(
+            con, in_df, "2026-12-05", feed_dir=feed_dir, code_col="代码"
+        )
+        by_code = {r["代码"]: r for _, r in out.iterrows()}
+
+        # 601899 保留真实 home_theme（可控核聚变），不被未打分扩边股覆盖成商业航天
+        assert by_code["sh601899"]["主线题材"] == "可控核聚变"
+        assert by_code["sh601899"]["题材角色"] == ""
+        # 001311 无 home_theme 且未入围梯队 -> 保持空串，不被强挂商业航天
+        assert by_code["sz001311"]["主线题材"] == ""
+        assert by_code["sz001311"]["题材阶段"] == ""
+        assert by_code["sz001311"]["_action_bucket"] == ""
+        # 300308 入围梯队打分 -> 正常挂商业航天 + 日内先锋
+        assert by_code["300308"]["主线题材"] == "商业航天"
+        assert by_code["300308"]["题材角色"] == "日内先锋"
+
+        # v_strategy_signals_enriched 同样过滤未打分扩边股
+        register_dragon_views(con, feed_dir=feed_dir)
+        con.execute(
+            """
+            INSERT INTO strategy_signals_daily
+                (trade_date, strategy, symbol, name, close_bfq, change_pct, turnover, amount, floatmv, rps50, rps120, rps250, signal_note)
+            VALUES
+                ('2026-12-05', 'ma_volume', 'sh601899', '矿业龙头', 18.0, 2.0, 1.5, 5e8, 2e11, 90, 91, 92, 'test'),
+                ('2026-12-05', 'ma_volume', 'sz001311', '汽配样本', 25.0, 1.5, 2.0, 2e8, 5e9, 88, 89, 90, 'test')
+            """
+        )
+        enr = con.execute(
+            "SELECT symbol, primary_theme, action_bucket FROM v_strategy_signals_enriched ORDER BY symbol"
+        ).df()
+        by_s = {r["symbol"]: r for _, r in enr.iterrows()}
+        assert by_s["sh601899"]["primary_theme"] == "可控核聚变"
+        assert pd.isna(by_s["sz001311"]["primary_theme"])
+        assert by_s["sz001311"]["action_bucket"] == "UNMAPPED"
+    finally:
+        con.close()
+
+
