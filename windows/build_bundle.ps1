@@ -49,6 +49,16 @@ function Assert-LastExit {
     }
 }
 
+function Get-DirBytes {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return [int64]0 }
+    $sum = [int64]0
+    foreach ($f in @(Get-ChildItem -Path $Path -Recurse -File -ErrorAction SilentlyContinue)) {
+        $sum += [int64]$f.Length
+    }
+    return $sum
+}
+
 function Test-EmbeddedPythonReady {
     param([string]$PythonExe)
     if (-not (Test-Path $PythonExe)) { return $false }
@@ -224,9 +234,11 @@ $dataDir = Join-Path $OutDir "data"
 if (-not (Test-Path $dataDir)) {
     New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
 } else {
-    $dbFiles = Get-ChildItem -Path $dataDir -Filter "*.db*" -File -ErrorAction SilentlyContinue
-    if ($dbFiles) {
-        $dbMB = [math]::Round((($dbFiles | Measure-Object -Property Length -Sum).Sum) / 1MB, 1)
+    $dbFiles = @(Get-ChildItem -Path $dataDir -Filter "*.db*" -File -ErrorAction SilentlyContinue)
+    if ($dbFiles.Count -gt 0) {
+        $dbBytes = [int64]0
+        foreach ($df in $dbFiles) { $dbBytes += [int64]$df.Length }
+        $dbMB = [math]::Round($dbBytes / 1MB, 1)
         Write-Warning "Found database files in $dataDir ($dbMB MB) — remove them before zipping if you want a clean distribution!"
     }
 }
@@ -250,15 +262,15 @@ Write-Host "[CHECK] Verifying embedded Python imports..."
 & $PyExe -c "import duckdb, pandas, yaml, click, nicegui; from ui.app import build_app; from core.sentiment_sync import _parse_zt_pool; from core.sw_sync import fetch_industry_boards; print('[CHECK] OK - pandas', pandas.__version__, 'duckdb', duckdb.__version__, 'nicegui', nicegui.__version__)"
 Assert-LastExit "import smoke test"
 
-$totalBytes = (Get-ChildItem -Path $OutDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+$totalBytes = Get-DirBytes -Path $OutDir
 $totalMB = [math]::Round($totalBytes / 1MB, 1)
 Write-Host "[SIZE]  Uncompressed bundle size: $totalMB MB ($OutDir)"
 $spDir = Join-Path $PyDir "Lib\site-packages"
 if (Test-Path $spDir) {
-    $topPkgs = Get-ChildItem -Path $spDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-        $b = (Get-ChildItem -Path $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+    $topPkgs = @(Get-ChildItem -Path $spDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $b = Get-DirBytes -Path $_.FullName
         [PSCustomObject]@{ Name = $_.Name; MB = [math]::Round($b / 1MB, 1) }
-    } | Sort-Object -Property MB -Descending | Select-Object -First 8
+    } | Sort-Object -Property MB -Descending | Select-Object -First 8)
     Write-Host "[SIZE]  Top packages in site-packages:"
     foreach ($p in $topPkgs) {
         Write-Host ("        - {0,-22} {1,6:N1} MB" -f $p.Name, $p.MB)
@@ -274,8 +286,8 @@ if (-not $NoArchive) {
     $folderName = Split-Path -Leaf $OutDir
 
     $sevenZip = $null
-    $cmd7z = Get-Command "7z" -ErrorAction SilentlyContinue
-    if ($cmd7z) {
+    $cmd7z = Get-Command "7z.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cmd7z) {
         $sevenZip = $cmd7z.Source
     } elseif (Test-Path "C:\Program Files\7-Zip\7z.exe") {
         $sevenZip = "C:\Program Files\7-Zip\7z.exe"
