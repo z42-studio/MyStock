@@ -269,10 +269,25 @@ def build_app(db_path: str) -> None:
             _activate_module(app_state["module"])
 
 
+def _detect_lan_ip() -> str | None:
+    """探测本机局域网 IPv4（不发外网包），供启动时打印手机/其他设备访问地址。"""
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        return ip if ip and not ip.startswith("127.") else None
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="MyStock NiceGUI Web 看板")
     p.add_argument("--db", default="", help="DuckDB 数据库路径（默认 data/tdx.db）")
-    p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0，支持局域网其他设备访问；传 127.0.0.1 仅限本机）")
     p.add_argument("--port", type=int, default=8501, help="监听端口（默认 8501）")
     p.add_argument("--no-browser", action="store_true", help="启动时不自动打开浏览器")
     return p.parse_args(argv)
@@ -281,6 +296,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     build_app(args.db)
+    if args.host in ("0.0.0.0", "::"):
+        lan_ip = _detect_lan_ip()
+        print(f"[MyStock] 本机访问：http://localhost:{args.port}")
+        if lan_ip:
+            print(f"[MyStock] 局域网 / 手机访问：http://{lan_ip}:{args.port}")
     try:
         ui.run(
             host=args.host,
