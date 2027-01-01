@@ -39,6 +39,7 @@ DRAGON_ROLE_CN: dict[str, str] = {
     "TREND_CORE": "趋势核心",
     "PIONEER": "日内先锋",
     "FOLLOWER": "跟风",
+    "LONE_WOLF": "孤狼",
 }
 _DIGITS6_RE = re.compile(r"(\d{6})$")
 
@@ -383,25 +384,44 @@ WHERE 1 = 0
 
 _ENRICHED_SIGNALS_VIEW_SQL = """
 CREATE OR REPLACE TEMP VIEW v_strategy_signals_enriched AS
-WITH best_member AS (
+WITH home_one AS (
     SELECT
         trade_date,
         RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
-        theme,
-        role,
-        action_bucket AS member_bucket,
-        action_score,
-        buyability,
-        is_vetoed,
-        veto_code
-    FROM dragon_theme_members
-    WHERE TRIM(COALESCE(role, '')) != ''
-       OR action_score IS NOT NULL
-       OR COALESCE(is_vetoed, FALSE) = TRUE
-       OR TRIM(COALESCE(veto_code, '')) != ''
+        home_theme
+    FROM dragon_stock_home_themes
+    WHERE TRIM(COALESCE(home_theme, '')) != ''
     QUALIFY ROW_NUMBER() OVER (
         PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
-        ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC
+        ORDER BY home_theme ASC
+    ) = 1
+),
+best_member AS (
+    SELECT
+        m.trade_date,
+        RIGHT(CAST(m.symbol AS VARCHAR), 6) AS code6,
+        m.theme,
+        m.role,
+        m.action_bucket AS member_bucket,
+        m.action_score,
+        m.buyability,
+        m.is_vetoed,
+        m.veto_code
+    FROM dragon_theme_members m
+    LEFT JOIN home_one h
+           ON h.trade_date = m.trade_date
+          AND h.code6 = RIGHT(CAST(m.symbol AS VARCHAR), 6)
+    WHERE TRIM(COALESCE(m.role, '')) != ''
+       OR m.action_score IS NOT NULL
+       OR COALESCE(m.is_vetoed, FALSE) = TRUE
+       OR TRIM(COALESCE(m.veto_code, '')) != ''
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY m.trade_date, RIGHT(CAST(m.symbol AS VARCHAR), 6)
+        ORDER BY
+            CASE WHEN UPPER(COALESCE(m.role, '')) = 'LONE_WOLF' THEN 1 ELSE 0 END ASC,
+            CASE WHEN h.home_theme IS NOT NULL AND m.theme = h.home_theme THEN 0 ELSE 1 END ASC,
+            COALESCE(m.action_score, -1.0) DESC,
+            m.theme ASC
     ) = 1
 )
 SELECT
@@ -543,30 +563,7 @@ def load_dragon_tag_lookup(
         with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
             rows = cur.execute(
                 """
-                WITH best_member AS (
-                    SELECT
-                        trade_date,
-                        RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
-                        theme,
-                        role,
-                        action_bucket AS member_bucket,
-                        action_score,
-                        is_vetoed,
-                        veto_code
-                    FROM dragon_theme_members
-                    WHERE trade_date = CAST($1 AS DATE)
-                      AND (
-                          TRIM(COALESCE(role, '')) != ''
-                          OR action_score IS NOT NULL
-                          OR COALESCE(is_vetoed, FALSE) = TRUE
-                          OR TRIM(COALESCE(veto_code, '')) != ''
-                      )
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
-                        ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC
-                    ) = 1
-                ),
-                home_one AS (
+                WITH home_one AS (
                     SELECT
                         trade_date,
                         RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
@@ -577,6 +574,35 @@ def load_dragon_tag_lookup(
                     QUALIFY ROW_NUMBER() OVER (
                         PARTITION BY trade_date, RIGHT(CAST(symbol AS VARCHAR), 6)
                         ORDER BY home_theme ASC
+                    ) = 1
+                ),
+                best_member AS (
+                    SELECT
+                        m.trade_date,
+                        RIGHT(CAST(m.symbol AS VARCHAR), 6) AS code6,
+                        m.theme,
+                        m.role,
+                        m.action_bucket AS member_bucket,
+                        m.action_score,
+                        m.is_vetoed,
+                        m.veto_code
+                    FROM dragon_theme_members m
+                    LEFT JOIN home_one h
+                           ON h.code6 = RIGHT(CAST(m.symbol AS VARCHAR), 6)
+                    WHERE m.trade_date = CAST($1 AS DATE)
+                      AND (
+                          TRIM(COALESCE(m.role, '')) != ''
+                          OR m.action_score IS NOT NULL
+                          OR COALESCE(m.is_vetoed, FALSE) = TRUE
+                          OR TRIM(COALESCE(m.veto_code, '')) != ''
+                      )
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY m.trade_date, RIGHT(CAST(m.symbol AS VARCHAR), 6)
+                        ORDER BY
+                            CASE WHEN UPPER(COALESCE(m.role, '')) = 'LONE_WOLF' THEN 1 ELSE 0 END ASC,
+                            CASE WHEN h.home_theme IS NOT NULL AND m.theme = h.home_theme THEN 0 ELSE 1 END ASC,
+                            COALESCE(m.action_score, -1.0) DESC,
+                            m.theme ASC
                     ) = 1
                 ),
                 all_codes AS (
@@ -687,6 +713,201 @@ def enrich_df_with_dragon_tags(
     out["_action_bucket"] = buckets
     out["_is_vetoed"] = vetoed_flags
     return out
+
+
+def load_stock_theme_provenance(
+    con: duckdb.DuckDBPyConnection,
+    symbol: str,
+    trade_date: str,
+    *,
+    db_path: str | Path | None = None,
+    feed_dir: str | Path | None = None,
+) -> dict:
+    """查询单只股票在指定交易日的题材归属溯源信息（来源、评分、归属纯度、最近催化、同题材龙头与通达信二级行业）。"""
+    c6 = _normalize_code6(symbol)
+    td_str = str(trade_date or "").strip()[:10]
+    info: dict = {
+        "source": "none",
+        "primary_theme": "",
+        "stage_cn": "",
+        "action_bucket": "",
+        "role_cn": "",
+        "action_score": None,
+        "veto_code": "",
+        "home_theme": "",
+        "home_share": None,
+        "all_themes": "",
+        "latest_reason_date": "",
+        "latest_reason_type": "",
+        "anchors": "",
+        "tdx_industry": "",
+        "summary_text": "",
+    }
+    if not c6 or not td_str:
+        return info
+
+    try:
+        with open_dragon_cursor(con, db_path=db_path, feed_dir=feed_dir) as cur:
+            row = cur.execute(
+                """
+                WITH home_one AS (
+                    SELECT
+                        RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
+                        home_theme,
+                        home_share,
+                        COALESCE(all_themes, '') AS all_themes,
+                        CAST(latest_reason_date AS VARCHAR) AS latest_reason_date,
+                        COALESCE(latest_reason_type, '') AS latest_reason_type
+                    FROM dragon_stock_home_themes
+                    WHERE trade_date = CAST($1 AS DATE)
+                      AND RIGHT(CAST(symbol AS VARCHAR), 6) = $2
+                      AND TRIM(COALESCE(home_theme, '')) != ''
+                    QUALIFY ROW_NUMBER() OVER (ORDER BY home_theme ASC) = 1
+                ),
+                best_member AS (
+                    SELECT
+                        m.theme,
+                        m.role,
+                        m.action_bucket AS member_bucket,
+                        m.action_score,
+                        COALESCE(m.veto_code, '') AS veto_code
+                    FROM dragon_theme_members m
+                    LEFT JOIN home_one h ON h.code6 = $2
+                    WHERE m.trade_date = CAST($1 AS DATE)
+                      AND RIGHT(CAST(m.symbol AS VARCHAR), 6) = $2
+                      AND (
+                          TRIM(COALESCE(m.role, '')) != ''
+                          OR m.action_score IS NOT NULL
+                          OR COALESCE(m.is_vetoed, FALSE) = TRUE
+                          OR TRIM(COALESCE(m.veto_code, '')) != ''
+                      )
+                    QUALIFY ROW_NUMBER() OVER (
+                        ORDER BY
+                            CASE WHEN UPPER(COALESCE(m.role, '')) = 'LONE_WOLF' THEN 1 ELSE 0 END ASC,
+                            CASE WHEN h.home_theme IS NOT NULL AND m.theme = h.home_theme THEN 0 ELSE 1 END ASC,
+                            COALESCE(m.action_score, -1.0) DESC,
+                            m.theme ASC
+                    ) = 1
+                ),
+                picked AS (
+                    SELECT
+                        CASE
+                            WHEN m.theme IS NOT NULL THEN 'ladder'
+                            WHEN h.home_theme IS NOT NULL THEN 'home'
+                            ELSE 'none'
+                        END AS src,
+                        COALESCE(m.theme, h.home_theme, '') AS primary_theme,
+                        COALESCE(m.role, '') AS role,
+                        m.action_score,
+                        COALESCE(m.member_bucket, '') AS member_bucket,
+                        COALESCE(m.veto_code, '') AS veto_code,
+                        COALESCE(h.home_theme, '') AS home_theme,
+                        h.home_share,
+                        COALESCE(h.all_themes, '') AS all_themes,
+                        COALESCE(h.latest_reason_date, '') AS latest_reason_date,
+                        COALESCE(h.latest_reason_type, '') AS latest_reason_type
+                    FROM (SELECT 1 AS _one) dummy
+                    LEFT JOIN best_member m ON TRUE
+                    LEFT JOIN home_one h ON TRUE
+                )
+                SELECT
+                    p.src,
+                    p.primary_theme,
+                    COALESCE(c.stage_cn, '') AS stage_cn,
+                    COALESCE(c.action_bucket, p.member_bucket, '') AS action_bucket,
+                    p.role,
+                    p.action_score,
+                    p.veto_code,
+                    p.home_theme,
+                    p.home_share,
+                    p.all_themes,
+                    p.latest_reason_date,
+                    p.latest_reason_type,
+                    COALESCE(c.space_anchor_name, '') AS space_anchor_name,
+                    COALESCE(c.capacity_anchor_name, '') AS capacity_anchor_name
+                FROM picked p
+                LEFT JOIN dragon_theme_cycle c
+                       ON c.trade_date = CAST($1 AS DATE)
+                      AND c.theme = p.primary_theme
+                """,
+                [td_str, c6],
+            ).fetchone()
+
+            if row:
+                (
+                    src, p_th, st_cn, bucket, role, score, v_code,
+                    h_th, h_share, all_th, r_date, r_type, sp_anc, cap_anc,
+                ) = row
+                info["source"] = str(src or "none")
+                info["primary_theme"] = str(p_th or "").strip()
+                info["stage_cn"] = str(st_cn or "").strip()
+                info["action_bucket"] = str(bucket or "").strip().upper()
+                info["role_cn"] = DRAGON_ROLE_CN.get(str(role or "").strip().upper(), "")
+                info["action_score"] = None if score is None or pd.isna(score) else round(float(score), 2)
+                info["veto_code"] = str(v_code or "").strip()
+                info["home_theme"] = str(h_th or "").strip()
+                info["home_share"] = None if h_share is None or pd.isna(h_share) else round(float(h_share), 4)
+                info["all_themes"] = str(all_th or "").strip()
+                info["latest_reason_date"] = str(r_date or "")[:10]
+                info["latest_reason_type"] = str(r_type or "").strip()
+                anc_list = [x for x in dict.fromkeys([str(sp_anc or "").strip(), str(cap_anc or "").strip()]) if x]
+                info["anchors"] = " / ".join(anc_list)
+
+            # 补充本地通达信二级行业做交叉印证
+            if _table_exists(cur, "raw_tdx_blocks_member") and _table_exists(cur, "raw_tdx_blocks_info"):
+                ind_row = cur.execute(
+                    """
+                    SELECT STRING_AGG(i.block_name, ' / ' ORDER BY i.block_name)
+                    FROM raw_tdx_blocks_member bm
+                    JOIN raw_tdx_blocks_info i ON i.block_code = bm.block_code
+                    WHERE RIGHT(CAST(bm.stock_symbol AS VARCHAR), 6) = $1
+                      AND i.block_type = 'tdx_research' AND i.block_level = 2
+                    """,
+                    [c6],
+                ).fetchone()
+                if ind_row and ind_row[0]:
+                    info["tdx_industry"] = str(ind_row[0]).strip()
+    except Exception:
+        return info
+
+    # 拼装紧凑一行溯源文案
+    parts: list[str] = []
+    if info["source"] == "ladder":
+        sc_txt = f"({info['action_score']:.2f})" if info["action_score"] is not None else ""
+        head = f"当日梯队{sc_txt}：{info['primary_theme']}"
+        if info["role_cn"]:
+            head += f" · {info['role_cn']}"
+        if info["stage_cn"] or info["action_bucket"]:
+            st_disp = f"{info['stage_cn']}·{info['action_bucket']}" if (info["stage_cn"] and info["action_bucket"]) else (info["stage_cn"] or info["action_bucket"])
+            head += f" · {st_disp}"
+        parts.append(head)
+        if info["anchors"]:
+            parts.append(f"龙头：{info['anchors']}")
+        if info["home_theme"]:
+            sh_txt = f"({info['home_share'] * 100:.0f}%)" if info["home_share"] is not None else ""
+            parts.append(f"归属：{info['home_theme']}{sh_txt}")
+    elif info["source"] == "home":
+        sh_txt = f"纯度{info['home_share'] * 100:.0f}%" if info["home_share"] is not None else "历史归属"
+        head = f"历史归属({sh_txt})：{info['primary_theme']}"
+        if info["stage_cn"] or info["action_bucket"]:
+            st_disp = f"{info['stage_cn']}·{info['action_bucket']}" if (info["stage_cn"] and info["action_bucket"]) else (info["stage_cn"] or info["action_bucket"])
+            head += f" · {st_disp}"
+        parts.append(head)
+        if info["anchors"]:
+            parts.append(f"龙头：{info['anchors']}")
+
+    if info["latest_reason_type"]:
+        dt_pref = f"{info['latest_reason_date']} " if info["latest_reason_date"] else ""
+        parts.append(f"近期催化：{dt_pref}{info['latest_reason_type']}")
+    if info["all_themes"] and info["all_themes"].count("%") > 1:
+        parts.append(f"全部：{info['all_themes']}")
+    if info["veto_code"]:
+        parts.append(f"排雷：{info['veto_code']}")
+    if info["tdx_industry"]:
+        parts.append(f"行业：{info['tdx_industry']}")
+
+    info["summary_text"] = " ｜ ".join(parts)
+    return info
 
 
 _SQL_THEME_RPS_TMPL = """

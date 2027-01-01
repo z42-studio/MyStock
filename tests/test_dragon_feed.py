@@ -479,3 +479,95 @@ def test_unscored_background_members_ignored_in_stock_tagging(tmp_path: Path):
         con.close()
 
 
+def test_lone_wolf_demoted_and_home_theme_preferred(tmp_path: Path):
+    """同一股票多题材命中时：LONE_WOLF 降权、命中 home_theme 优先，且 LONE_WOLF 映射为「孤狼」。"""
+    from core.dragon_feed import enrich_df_with_dragon_tags
+
+    feed_dir = tmp_path / "dragon_feed"
+    _write_mock_feed(feed_dir)
+    mem = duckdb.connect(":memory:")
+    try:
+        mem.execute(
+            f"CREATE TABLE m AS SELECT * FROM read_parquet('{(feed_dir / 'dragon_theme_members.parquet').resolve()}')"
+        )
+        # 001311: 可控核聚变(home_theme, FOLLOWER, 0.28) vs 商业航天(LONE_WOLF, 0.55) -> 必须选可控核聚变
+        # 002888: 仅一条 LONE_WOLF 记录 -> 仍可正常挂标且角色显示「孤狼」
+        mem.execute(
+            """
+            INSERT INTO m VALUES
+                ('2026-12-05', '可控核聚变', '001311', '多利样本', 'FOLLOWER',  'CONSOLIDATION', 'VETO', 0.28, 'NON_ZT', TRUE,  'THEME_EBB_VETO'),
+                ('2026-12-05', '商业航天',   '001311', '多利样本', 'LONE_WOLF', 'BREAKOUT',      'VETO', 0.55, 'NON_ZT', FALSE, 'LONE_WOLF_RISK'),
+                ('2026-12-05', '商业航天',   '002888', '孤狼样本', 'LONE_WOLF', 'BREAKOUT',      'VETO', 0.50, 'NON_ZT', FALSE, 'LONE_WOLF_RISK')
+            """
+        )
+        mem.execute(
+            f"COPY m TO '{(feed_dir / 'dragon_theme_members.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+        mem.execute(
+            f"CREATE TABLE h AS SELECT * FROM read_parquet('{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}')"
+        )
+        mem.execute(
+            """
+            INSERT INTO h VALUES
+                ('2026-12-05', '001311', '可控核聚变', 0.68, '可控核聚变(68%)/商业航天(22%)', '2026-12-05', '可控核聚变')
+            """
+        )
+        mem.execute(
+            f"COPY h TO '{(feed_dir / 'dragon_stock_home_themes.parquet').resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+    finally:
+        mem.close()
+
+    con = _make_base_db(":memory:")
+    try:
+        in_df = pd.DataFrame(
+            [
+                {"代码": "sz001311", "名称": "多利样本"},
+                {"代码": "sz002888", "名称": "孤狼样本"},
+            ]
+        )
+        out = enrich_df_with_dragon_tags(
+            con, in_df, "2026-12-05", feed_dir=feed_dir, code_col="代码"
+        )
+        by_code = {r["代码"]: r for _, r in out.iterrows()}
+        assert by_code["sz001311"]["主线题材"] == "可控核聚变"
+        assert by_code["sz001311"]["题材角色"] == "跟风"
+        assert by_code["sz002888"]["主线题材"] == "商业航天"
+        assert by_code["sz002888"]["题材角色"] == "孤狼"
+    finally:
+        con.close()
+
+
+def test_load_stock_theme_provenance(tmp_path: Path):
+    """验证 load_stock_theme_provenance 返回当日梯队/历史归属/同题材龙头/通达信行业溯源文案。"""
+    from core.dragon_feed import load_stock_theme_provenance
+
+    feed_dir = tmp_path / "dragon_feed"
+    _write_mock_feed(feed_dir)
+    con = _make_base_db(":memory:")
+    try:
+        con.execute("CREATE TABLE raw_tdx_blocks_info (block_code VARCHAR, block_name VARCHAR, block_type VARCHAR, block_level INTEGER)")
+        con.execute("CREATE TABLE raw_tdx_blocks_member (block_code VARCHAR, stock_symbol VARCHAR)")
+        con.execute("INSERT INTO raw_tdx_blocks_info VALUES ('B1', '专用设备', 'tdx_research', 2)")
+        con.execute("INSERT INTO raw_tdx_blocks_member VALUES ('B1', 'sh603169')")
+
+        prov = load_stock_theme_provenance(con, "sh603169", "2026-12-05", feed_dir=feed_dir)
+        assert prov["source"] == "ladder"
+        assert prov["primary_theme"] == "可控核聚变"
+        assert prov["role_cn"] == "空间龙"
+        assert prov["tdx_industry"] == "专用设备"
+        assert "当日梯队(0.88)" in prov["summary_text"]
+        assert "龙头：兰石重装 / 平安测试" in prov["summary_text"]
+        assert "归属：可控核聚变(80%)" in prov["summary_text"]
+        assert "行业：专用设备" in prov["summary_text"]
+
+        # 无 Feed 匹配时优雅降级
+        prov_none = load_stock_theme_provenance(con, "sh600000", "2026-12-05", feed_dir=feed_dir)
+        assert prov_none["source"] == "none"
+        assert prov_none["summary_text"] == ""
+    finally:
+        con.close()
+
+
+
+

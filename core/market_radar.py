@@ -846,26 +846,44 @@ def load_dual_pioneer_pools(
         "角色", "触发形态", "RPS120", "涨幅%", "可买性", "说明",
     ]
     _day_enriched_cte = """
-        best_member_day AS (
+        home_day AS (
             SELECT
                 RIGHT(CAST(symbol AS VARCHAR), 6) AS code6,
-                theme,
-                role,
-                action_bucket AS member_bucket,
-                action_score,
-                buyability,
-                is_vetoed
-            FROM dragon_theme_members
+                home_theme
+            FROM dragon_stock_home_themes
             WHERE trade_date = CAST($1 AS DATE)
-              AND (
-                  TRIM(COALESCE(role, '')) != ''
-                  OR action_score IS NOT NULL
-                  OR COALESCE(is_vetoed, FALSE) = TRUE
-                  OR TRIM(COALESCE(veto_code, '')) != ''
-              )
+              AND TRIM(COALESCE(home_theme, '')) != ''
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY RIGHT(CAST(symbol AS VARCHAR), 6)
-                ORDER BY COALESCE(action_score, -1.0) DESC, theme ASC
+                ORDER BY home_theme ASC
+            ) = 1
+        ),
+        best_member_day AS (
+            SELECT
+                RIGHT(CAST(m.symbol AS VARCHAR), 6) AS code6,
+                m.theme,
+                m.role,
+                m.action_bucket AS member_bucket,
+                m.action_score,
+                m.buyability,
+                m.is_vetoed
+            FROM dragon_theme_members m
+            LEFT JOIN home_day h
+                   ON h.code6 = RIGHT(CAST(m.symbol AS VARCHAR), 6)
+            WHERE m.trade_date = CAST($1 AS DATE)
+              AND (
+                  TRIM(COALESCE(m.role, '')) != ''
+                  OR m.action_score IS NOT NULL
+                  OR COALESCE(m.is_vetoed, FALSE) = TRUE
+                  OR TRIM(COALESCE(m.veto_code, '')) != ''
+              )
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY RIGHT(CAST(m.symbol AS VARCHAR), 6)
+                ORDER BY
+                    CASE WHEN UPPER(COALESCE(m.role, '')) = 'LONE_WOLF' THEN 1 ELSE 0 END ASC,
+                    CASE WHEN h.home_theme IS NOT NULL AND m.theme = h.home_theme THEN 0 ELSE 1 END ASC,
+                    COALESCE(m.action_score, -1.0) DESC,
+                    m.theme ASC
             ) = 1
         ),
         day_enriched AS (

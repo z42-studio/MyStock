@@ -61,6 +61,13 @@ def load_kline(
         cur.close()
 
 
+@ttl_cache(ttl=300)
+def _load_kline_provenance(_con_id: int, db_path: str, symbol: str, end_date: str) -> dict:
+    from core.dragon_feed import load_stock_theme_provenance
+
+    return load_stock_theme_provenance(get_con(db_path), symbol, end_date, db_path=db_path)
+
+
 def _extract_stock_list(
     df: pd.DataFrame,
     symbol_col: str = "代码",
@@ -156,6 +163,12 @@ class KlineModal:
                             "flat round dense size=sm"
                         ).classes("ms-kline-close-desktop shrink-0")
 
+                self.prov_lbl = ui.label("").classes(
+                    "w-full shrink-0 text-[11.5px] text-slate-600 bg-slate-50 border border-slate-200 "
+                    "rounded-md px-2.5 py-1 overflow-x-auto whitespace-nowrap leading-snug"
+                )
+                self.prov_lbl.set_visibility(False)
+
                 self.iframe_container = ui.element("div").classes("ms-kline-iframe-wrap")
 
         ui.keyboard(on_key=self._on_key)
@@ -228,6 +241,20 @@ class KlineModal:
         self.title_lbl.set_text(f"📈 {sym} {nm}（{self.idx + 1}/{total} · 截止 {self.end_date}）")
         self.prev_btn.set_enabled(self.idx > 0)
         self.next_btn.set_enabled(self.idx < total - 1)
+
+        prov_txt = ""
+        try:
+            con = get_con(self.db_path)
+            prov = _load_kline_provenance(id(con), self.db_path, sym, self.end_date)
+            prov_txt = str(prov.get("summary_text") or "").strip()
+        except Exception:
+            prov_txt = ""
+        if prov_txt:
+            self.prov_lbl.set_text(f"🏷️ {prov_txt}")
+            self.prov_lbl.set_visibility(True)
+        else:
+            self.prov_lbl.set_visibility(False)
+
         qs = urllib.parse.urlencode({
             "symbol": sym,
             "name": nm,
