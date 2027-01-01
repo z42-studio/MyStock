@@ -1,16 +1,16 @@
 @echo off
 REM ============================================================
-REM  MyStock 一键启动脚本（Windows 绿色版）
+REM  MyStock һ�������ű���Windows ��ɫ�棩
 REM
-REM  目录结构（绿色文件夹，仓库本身即根目录）：
+REM  Ŀ¼�ṹ����ɫ�ļ��У��ֿⱾ������Ŀ¼����
 REM    MyStock\
-REM      python\              <- 嵌入式 Python 运行时（python.exe 在此）
-REM      cli\ core\ ui\ sql\ config\   <- 本项目代码
-REM      tdx2db.exe          <- 行情数据同步程序
-REM      data\tdx.db         <- DuckDB 数据库文件（首次初始化后生成）
-REM      启动.bat            <- 本脚本（放在仓库根目录）
+REM      python\              <- Ƕ��ʽ Python ����ʱ��python.exe �ڴˣ�
+REM      cli\ core\ ui\ sql\ config\   <- ����Ŀ����
+REM      tdx2db.exe          <- ��������ͬ������
+REM      data\tdx.db         <- DuckDB ���ݿ��ļ����״γ�ʼ�������ɣ�
+REM      ����.bat            <- ���ű������ڲֿ��Ŀ¼��
 REM
-REM  双击本脚本即可启动 Web 看板（浏览器自动打开 http://localhost:8501）
+REM  ˫�����ű��������� Web ���壨������Զ��� http://localhost:8501��
 REM ============================================================
 
 setlocal
@@ -19,10 +19,10 @@ cd /d "%~dp0"
 set PY=python\python.exe
 set DB=%~dp0data\tdx.db
 
-REM 若嵌入式 python 不存在，回退到系统 python
+REM ��Ƕ��ʽ python �����ڣ����˵�ϵͳ python
 if not exist "%PY%" set PY=python
 
-echo 正在启动 MyStock 看板（NiceGUI）...
+echo �������� MyStock ���壨NiceGUI��...
 "%PY%" ui\app.py --db "%DB%" --port 8501
 
 pause

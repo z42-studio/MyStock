@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     One-click Windows portable bundle builder for MyStock.
 .DESCRIPTION
@@ -52,6 +52,13 @@ function Assert-LastExit {
 function Test-EmbeddedPythonReady {
     param([string]$PythonExe)
     if (-not (Test-Path $PythonExe)) { return $false }
+    $sitePkgs = Join-Path (Split-Path -Parent $PythonExe) "Lib\site-packages"
+    foreach ($legacy in @("streamlit", "plotly", "pyarrow", "matplotlib")) {
+        if (Test-Path (Join-Path $sitePkgs $legacy)) {
+            Write-Host "[AUTO]  Detected legacy package '$legacy' in $sitePkgs -> rebuilding slim Python"
+            return $false
+        }
+    }
     $prevPref = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
@@ -191,20 +198,37 @@ foreach ($dirName in @("cli", "core", "ui", "sql", "config")) {
     Copy-CleanTree -Src $src -Dst $dst
 }
 
-# Launcher & packaging README
+# Launcher & packaging README (fail loudly if missing)
 $launcherSrc = Join-Path $RepoRoot "windows\启动.bat"
-if (Test-Path $launcherSrc) {
-    Copy-Item -Path $launcherSrc -Destination (Join-Path $OutDir "启动.bat") -Force
+if (-not (Test-Path $launcherSrc)) {
+    throw "Launcher script not found: $launcherSrc"
 }
+Copy-Item -Path $launcherSrc -Destination (Join-Path $OutDir "启动.bat") -Force
+Write-Host "[COPY]  Included 启动.bat"
+
 $readmeSrc = Join-Path $RepoRoot "windows\README_打包说明.md"
 if (Test-Path $readmeSrc) {
     Copy-Item -Path $readmeSrc -Destination (Join-Path $OutDir "README_打包说明.md") -Force
+    Write-Host "[COPY]  Included README_打包说明.md"
 }
+
+# Re-run slim_bundle.py even when reusing cached Python so new prune rules apply immediately
+Write-Host "[SLIM]  Ensuring embedded Python is slimmed..."
+$reSlimArgs = @($SlimScript, "--python-dir", $PyDir)
+if (-not $KeepPip) { $reSlimArgs += "--strip-pip" }
+& $PyExe @reSlimArgs
+Assert-LastExit "slim_bundle.py"
 
 # Ensure data/ directory exists
 $dataDir = Join-Path $OutDir "data"
 if (-not (Test-Path $dataDir)) {
     New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+} else {
+    $dbFiles = Get-ChildItem -Path $dataDir -Filter "*.db*" -File -ErrorAction SilentlyContinue
+    if ($dbFiles) {
+        $dbMB = [math]::Round((($dbFiles | Measure-Object -Property Length -Sum).Sum) / 1MB, 1)
+        Write-Warning "Found database files in $dataDir ($dbMB MB) — remove them before zipping if you want a clean distribution!"
+    }
 }
 
 # Copy tdx2db.exe if provided or found at repo root
@@ -229,6 +253,17 @@ Assert-LastExit "import smoke test"
 $totalBytes = (Get-ChildItem -Path $OutDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
 $totalMB = [math]::Round($totalBytes / 1MB, 1)
 Write-Host "[SIZE]  Uncompressed bundle size: $totalMB MB ($OutDir)"
+$spDir = Join-Path $PyDir "Lib\site-packages"
+if (Test-Path $spDir) {
+    $topPkgs = Get-ChildItem -Path $spDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $b = (Get-ChildItem -Path $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        [PSCustomObject]@{ Name = $_.Name; MB = [math]::Round($b / 1MB, 1) }
+    } | Sort-Object -Property MB -Descending | Select-Object -First 8
+    Write-Host "[SIZE]  Top packages in site-packages:"
+    foreach ($p in $topPkgs) {
+        Write-Host ("        - {0,-22} {1,6:N1} MB" -f $p.Name, $p.MB)
+    }
+}
 
 # ------------------------------------------------------------------
 # Step 4: Compress archive (.7z preferred, fallback .zip)

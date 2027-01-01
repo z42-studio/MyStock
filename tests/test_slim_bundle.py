@@ -76,9 +76,15 @@ def test_slim_bundle_script_dry_run_and_execute(tmp_path: Path):
     (sp / "pandas" / "testing" / "__init__.py").write_bytes(b"t" * 512)
     (sp / "pip").mkdir()
     (sp / "pip" / "main.py").write_bytes(b"p" * 4096)
+    (sp / "numpy" / "f2py").mkdir(parents=True)
+    (sp / "numpy" / "f2py" / "f2py2e.py").write_bytes(b"f" * 2048)
+    (sp / "nicegui" / "elements" / "plotly" / "dist").mkdir(parents=True)
+    (sp / "nicegui" / "elements" / "plotly" / "dist" / "index.js").write_bytes(b"j" * 4096)
+    (sp / "nicegui" / "elements" / "echart" / "dist").mkdir(parents=True)
+    (sp / "nicegui" / "elements" / "echart" / "dist" / "index.js").write_bytes(b"e" * 2048)
 
     dry = mod.slim_python_dir(tmp_path, strip_pip=True, dry_run=True)
-    assert dry["removed_dirs"] == 3
+    assert dry["removed_dirs"] == 5
     assert dry["removed_files"] == 0
     assert (sp / "pip" / "main.py").is_file()
 
@@ -88,8 +94,19 @@ def test_slim_bundle_script_dry_run_and_execute(tmp_path: Path):
     assert real["saved_mb"] == dry["saved_mb"]
     assert (sp / "duckdb" / "duckdb.pyd").is_file()
     assert (sp / "pandas" / "testing" / "__init__.py").is_file()
+    assert (sp / "nicegui" / "elements" / "echart" / "dist" / "index.js").is_file()
     assert not (sp / "pip").exists()
     assert not (sp / "duckdb" / "tests").exists()
+    assert not (sp / "numpy" / "f2py").exists()
+    assert not (sp / "nicegui" / "elements" / "plotly" / "dist").exists()
+
+
+def test_build_bundle_ps1_utf8_bom_and_launcher():
+    """Windows PowerShell 5.1 需要 UTF-8 BOM 才能正确解析脚本里的中文文件名（如 windows\\启动.bat）。"""
+    win_dir = Path(__file__).parent.parent / "windows"
+    ps1_bytes = (win_dir / "build_bundle.ps1").read_bytes()
+    assert ps1_bytes.startswith(b"\xef\xbb\xbf"), "build_bundle.ps1 must have UTF-8 BOM for PowerShell 5.1"
+    assert (win_dir / "启动.bat").is_file()
 
 
 def test_sw_sync_fetch_clist_paginates(monkeypatch):

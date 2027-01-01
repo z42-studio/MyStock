@@ -41,6 +41,24 @@ _PRUNE_SUFFIXES = frozenset({
 
 _PIP_PREFIXES = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack")
 
+# MyStock 仅使用 NiceGUI 的基础 Quasar 组件 + echart + aggrid，其余重型前端元素的静态 JS 包可安全裁剪（~12 MB）
+_NICEGUI_UNUSED_ELEMENTS = (
+    "plotly",
+    "mermaid",
+    "scene",
+    "json_editor",
+    "codemirror",
+    "leaflet",
+    "xterm",
+    "joystick",
+)
+
+# site-packages 下相对路径级安全裁剪目标（运行期不会触达）
+_PRUNE_REL_DIRS = (
+    "numpy/f2py",
+    *[f"nicegui/elements/{name}/dist" for name in _NICEGUI_UNUSED_ELEMENTS],
+)
+
 
 def _path_size(p: Path) -> int:
     if p.is_file() or p.is_symlink():
@@ -97,6 +115,19 @@ def slim_python_dir(
                     removed_files += 1
                     if not dry_run:
                         child.unlink(missing_ok=True)
+
+    # 1.5 清理已知运行期不使用的重型子目录（如 NiceGUI 未用元素的 dist/ JS 包与 numpy/f2py）
+    for rel in _PRUNE_REL_DIRS:
+        target = site_pkgs / rel
+        if not target.is_dir():
+            continue
+        if target in pruned_dirs or any(parent in pruned_dirs for parent in target.parents):
+            continue
+        removed_bytes += _path_size(target)
+        pruned_dirs.add(target)
+        removed_dirs += 1
+        if not dry_run:
+            shutil.rmtree(target, ignore_errors=True)
 
     # 2. 递归清理非必需目录（__pycache__ / tests / docs / examples）
     to_remove_dirs: list[Path] = []
