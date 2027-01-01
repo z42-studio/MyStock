@@ -760,7 +760,7 @@ def render_stock_aggrid(
     searchable: bool = True,
     csv_filename: str | None = None,
 ) -> ui.aggrid | None:
-    """渲染高性能 AG Grid 个股/数据表（支持浏览器本地秒搜、点击任意行弹 K 线、一键下载 CSV）。"""
+    """渲染高性能 AG Grid 个股/数据表（支持浏览器本地秒搜、点击代码/名称弹 K 线、一键下载 CSV）。"""
     if df is None or df.empty:
         ui.label("暂无数据").classes("text-slate-400 text-sm py-4")
         return None
@@ -768,6 +768,7 @@ def render_stock_aggrid(
     sym_col = next((c for c in ("代码", "symbol") if c in df.columns), None)
     name_col = next((c for c in ("名称", "name") if c in df.columns), None)
     clickable = bool(on_stock_click and sym_col)
+    trigger_cols = {c for c in (sym_col, name_col) if c}
 
     records = _df_to_records(df)
     col_defs = _build_col_defs(df, clickable=clickable)
@@ -799,7 +800,7 @@ def render_stock_aggrid(
                 ui.label(f"共 {len(records)} 条").classes("text-xs text-slate-500")
             with ui.row().classes("items-center gap-2"):
                 if clickable:
-                    ui.label("💡 点击任意行弹出 K 线").classes("text-xs text-slate-400")
+                    ui.label("💡 点击代码或名称弹出 K 线").classes("text-xs text-slate-400")
                 ui.label(f"{len(records)} 行").classes("text-xs text-slate-500")
                 if csv_filename:
                     csv_bytes = df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
@@ -823,7 +824,11 @@ def render_stock_aggrid(
 
     if clickable and on_stock_click and sym_col:
         def _on_click(e) -> None:
-            row = (e.args or {}).get("data") or {}
+            args = e.args or {}
+            col_id = str(args.get("colId") or (args.get("colDef") or {}).get("field") or "")
+            if col_id not in trigger_cols:
+                return
+            row = args.get("data") or {}
             sym = str(row.get(sym_col) or "").strip()
             nm = str(row.get(name_col) or "").strip() if name_col else ""
             if sym:
