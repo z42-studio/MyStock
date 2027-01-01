@@ -176,6 +176,13 @@ def build_app(db_path: str) -> None:
                 _render_module_into_current_slot(mod_key, con_id, con_err)
             mounted_meta[mod_key] = target_sig
 
+        def _toggle_drawer() -> None:
+            left_drawer.toggle()
+            try:
+                ui.run_javascript("setTimeout(() => window.dispatchEvent(new Event('resize')), 260)")
+            except Exception:
+                pass
+
         def _switch_module(mod_key: str) -> None:
             if app_state["dm_running"] or app_state["sw_running"]:
                 ui.notify(app_state["lock_reason"] or "任务执行中，暂不可切换页面", type="warning")
@@ -190,6 +197,12 @@ def build_app(db_path: str) -> None:
                 if next_btn is not None:
                     next_btn.classes(add="ms-nav-btn-active")
                 _activate_module(mod_key)
+            try:
+                ui.run_javascript(
+                    f"if (window.innerWidth < 1024) {{ const el = getElement({left_drawer.id}); if (el && el.hide) el.hide(); }}"
+                )
+            except Exception:
+                pass
 
         def _refresh_shell() -> None:
             sidebar_nav.refresh()
@@ -202,17 +215,22 @@ def build_app(db_path: str) -> None:
                 cid, _, _ = _get_con_info()
                 mounted_meta[cur_mod] = (get_cache_epoch(), None if cur_mod == "data_mgmt" else cid)
 
-        # ── 左侧导航抽屉 ──────────────────────────────────────────────────
-        with ui.left_drawer(value=True, fixed=True).classes(
+        # ── 左侧导航抽屉（桌面默认展开、移动端默认收起，支持随时开关）────
+        left_drawer = ui.left_drawer(value=None, fixed=True).classes(
             "bg-white border-r border-slate-200 px-2.5 py-2.5"
-        ).props("width=228"):
-            with ui.row().classes("items-center gap-2 pb-2.5 mb-1 border-b border-slate-100"):
-                ui.label("MS").classes(
-                    "bg-slate-900 text-white font-bold text-xs px-2 py-1 rounded-lg tracking-tight"
-                )
-                with ui.column().classes("gap-0"):
-                    ui.label("MyStock").classes("text-sm font-bold text-slate-900 leading-tight")
-                    ui.label("A股动量与择时工作台").classes("text-[10.5px] text-slate-400 leading-tight")
+        ).props("width=228")
+        with left_drawer:
+            with ui.row().classes("w-full items-center justify-between gap-2 pb-2.5 mb-1 border-b border-slate-100"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.label("MS").classes(
+                        "bg-slate-900 text-white font-bold text-xs px-2 py-1 rounded-lg tracking-tight"
+                    )
+                    with ui.column().classes("gap-0"):
+                        ui.label("MyStock").classes("text-sm font-bold text-slate-900 leading-tight")
+                        ui.label("A股动量与择时工作台").classes("text-[10.5px] text-slate-400 leading-tight")
+                ui.button(icon="chevron_left", on_click=_toggle_drawer).props(
+                    "flat round dense size=sm color=grey-7"
+                ).tooltip("收起侧边栏")
 
             @ui.refreshable
             def sidebar_nav() -> None:
@@ -255,14 +273,18 @@ def build_app(db_path: str) -> None:
             sidebar_nav()
 
         # ── 主内容区（页头原位更新 + Keep-Alive 懒加载模块插槽）──────────
-        with ui.column().classes("w-full max-w-[1560px] mx-auto px-6 py-4 gap-3"):
-            with ui.row().classes("w-full items-end justify-between pb-2.5 border-b border-slate-200"):
-                with ui.column().classes("gap-0.5"):
-                    hdr_group = ui.label("").classes("text-[11.5px] font-semibold text-blue-600 tracking-wide")
-                    hdr_title = ui.label("").classes("text-[22px] font-bold text-slate-900 tracking-tight leading-tight")
-                    hdr_sub = ui.label("").classes("text-xs text-slate-500")
+        with ui.column().classes("w-full max-w-[1560px] mx-auto px-4 sm:px-6 py-3 sm:py-4 gap-3"):
+            with ui.row().classes("w-full items-center justify-between gap-2 pb-2.5 border-b border-slate-200 flex-wrap"):
+                with ui.row().classes("items-start gap-2.5 min-w-0"):
+                    ui.button(icon="menu", on_click=_toggle_drawer).props(
+                        "outline dense size=sm"
+                    ).classes("mt-0.5 px-1.5 shrink-0").tooltip("展开 / 收起左侧边栏")
+                    with ui.column().classes("gap-0.5 min-w-0"):
+                        hdr_group = ui.label("").classes("text-[11.5px] font-semibold text-blue-600 tracking-wide")
+                        hdr_title = ui.label("").classes("text-[20px] sm:text-[22px] font-bold text-slate-900 tracking-tight leading-tight")
+                        hdr_sub = ui.label("").classes("text-xs text-slate-500")
                 hdr_date = ui.label("").classes(
-                    "text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-full px-3 py-1 shadow-2xs"
+                    "text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-full px-3 py-1 shadow-2xs shrink-0"
                 )
 
             views_host = ui.column().classes("w-full gap-3")

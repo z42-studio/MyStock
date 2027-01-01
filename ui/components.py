@@ -955,7 +955,12 @@ def render_stock_aggrid(
     grid_ref["grid"] = grid
 
     if clickable and on_stock_click and sym_col:
-        def _on_click(e) -> None:
+        import json as _json
+
+        sym_key_js = _json.dumps(sym_col, ensure_ascii=False)
+        name_expr_js = f"node.data[{_json.dumps(name_col, ensure_ascii=False)}]" if name_col else '""'
+
+        async def _on_click(e) -> None:
             args = e.args or {}
             col_id = str(args.get("colId") or (args.get("colDef") or {}).get("field") or "")
             if col_id not in trigger_cols:
@@ -963,8 +968,42 @@ def render_stock_aggrid(
             row = args.get("data") or {}
             sym = str(row.get(sym_col) or "").strip()
             nm = str(row.get(name_col) or "").strip() if name_col else ""
-            if sym:
-                on_stock_click(sym, nm, stock_list)
+            if not sym:
+                return
+
+            active_list = stock_list
+            try:
+                js_rows = await ui.run_javascript(
+                    f"""(() => {{
+                        const el = getElement({grid.id});
+                        const api = el && (el.api || (el.gridOptions && el.gridOptions.api));
+                        if (!api || !api.forEachNodeAfterFilterAndSort) return null;
+                        const out = [];
+                        api.forEachNodeAfterFilterAndSort((node) => {{
+                            if (node && node.data) {{
+                                out.push([node.data[{sym_key_js}], {name_expr_js}]);
+                            }}
+                        }});
+                        return out;
+                    }})()""",
+                    timeout=1.5,
+                )
+                if isinstance(js_rows, list) and js_rows:
+                    seen_cur: set[str] = set()
+                    cur_list: list[tuple[str, str]] = []
+                    for item in js_rows:
+                        if not isinstance(item, (list, tuple)) or not item:
+                            continue
+                        s_i = str(item[0] or "").strip()
+                        if s_i and s_i not in seen_cur:
+                            seen_cur.add(s_i)
+                            n_i = str(item[1] or "").strip() if len(item) > 1 else ""
+                            cur_list.append((s_i, n_i))
+                    if cur_list:
+                        active_list = cur_list
+            except Exception:
+                pass
+            on_stock_click(sym, nm, active_list)
 
         grid.on("cellClicked", _on_click)
 
