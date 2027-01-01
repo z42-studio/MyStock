@@ -188,14 +188,34 @@ _GLOBAL_CSS = """
     border-width: 1.5px !important;
     border-color: var(--ms-primary) !important;
   }
-  .q-field--dense .q-field__control,
+  .q-field--dense .q-field__control {
+    min-height: 34px !important;
+    height: auto !important;
+  }
   .q-field--dense .q-field__marginal {
     height: 34px !important;
-    min-height: 34px !important;
   }
   .q-field--dense.q-field--labeled .q-field__control {
-    height: 38px !important;
     min-height: 38px !important;
+    height: auto !important;
+  }
+  .q-select--multiple.q-field--labeled .q-field__native {
+    padding-top: 18px !important;
+    padding-bottom: 6px !important;
+    row-gap: 4px !important;
+  }
+  .q-select .q-chip {
+    background: #EFF6FF !important;
+    color: #1E40AF !important;
+    border: 1px solid #BFDBFE !important;
+    font-size: 12px !important;
+    font-weight: 500 !important;
+    height: 24px !important;
+    margin: 2px 4px 2px 0 !important;
+  }
+  .q-select .q-chip__icon--remove {
+    color: #60A5FA !important;
+    opacity: 0.9 !important;
   }
   .q-field__native, .q-field__input {
     font-size: 13px !important;
@@ -510,21 +530,25 @@ def render_strategy_chips(
     items: list[tuple[str, str, int]],
     *,
     active_key: str | None = None,
+    active_keys: set[str] | None = None,
     on_select: Callable[[str], Any] | None = None,
+    hint: str = "",
 ) -> None:
     """渲染紧凑自适应策略命中概览卡片网格：items = [(key, label, count), ...]。"""
     total_hits = sum(int(c or 0) for _, _, c in items)
+    act_set = set(active_keys) if active_keys is not None else ({active_key} if active_key else set())
     with ui.card().classes("ms-card w-full p-3 gap-2"):
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label(title).classes("text-xs font-semibold text-slate-500")
-            ui.label(f"合计 {total_hits} 条信号").classes("text-xs text-slate-400 font-mono")
+            ui.label(title).classes("text-xs font-semibold text-slate-600")
+            right_txt = f"{hint}  ·  合计 {total_hits} 条信号" if hint else f"合计 {total_hits} 条信号"
+            ui.label(right_txt).classes("text-xs text-slate-400 font-mono")
         with ui.element("div").classes("ms-strat-grid"):
             for key, lbl, cnt in items:
                 c = int(cnt or 0)
                 cls = "ms-strat-chip"
                 if c > 0:
                     cls += " has-hit"
-                if active_key == key:
+                if key in act_set:
                     cls += " is-active"
                 chip = ui.element("div").classes(cls)
                 if on_select is not None:

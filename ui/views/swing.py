@@ -1,6 +1,7 @@
 """EOD Systematic Swing 明日交易指令单、活跃持仓记账与样本外回测 NiceGUI 视图。"""
 from __future__ import annotations
 
+import asyncio
 import datetime
 import time
 from typing import Any, Callable
@@ -224,6 +225,7 @@ def render_swing_workbench(
     except Exception:
         raw_cfg = {}
     live_cfg = {**DEFAULT_LIVE_CFG, **(raw_cfg.get("swing_live") or {})}
+    bt_cfg = raw_cfg.get("swing_backtest") or {}
     radar_cfg = _load_market_radar_cfg()
 
     latest_dt = _load_latest_trade_date(con_id, db_path) or datetime.date.today().isoformat()
@@ -232,12 +234,14 @@ def render_swing_workbench(
     state: dict[str, Any] = {
         "tab": "orders",
         "as_of": recent_dts[0],
+        "equity": float(live_cfg.get("account_equity_yuan", 500_000.0)),
         "running": False,
         "last_regime": None,
         "bt_start": "",
         "bt_split": "2026-01-01",
         "bt_mode": "price_only",
         "bt_regime_gate": False,
+        "last_bt_msg": "",
         "attr_src": "回测 dragon_ab",
         "split_filter": "ALL",
         "role_filter": "全部",
@@ -299,11 +303,19 @@ def render_swing_workbench(
                 _set_running(True, "正在生成明日交易指令单")
                 try:
                     t0 = time.perf_counter()
+                    eq_val = float(state["equity"] or live_cfg.get("account_equity_yuan", 500_000.0))
                     odf, reg = await run.io_bound(
                         lambda: _run_db_write(
                             db_path,
                             lambda wcon: generate_daily_order_sheet(
-                                wcon, as_of, db_path=db_path, live_cfg=live_cfg, radar_cfg=radar_cfg, persist=True
+                                wcon,
+                                as_of,
+                                account_equity=eq_val,
+                                db_path=db_path,
+                                live_cfg=live_cfg,
+                                bt_cfg=bt_cfg,
+                                radar_cfg=radar_cfg,
+                                persist=True,
                             ),
                         )
                     )
@@ -326,6 +338,15 @@ def render_swing_workbench(
                         label="依据收盘日",
                         on_change=lambda e: (state.__setitem__("as_of", e.value), body.refresh()) if e.value else None,
                     ).props("dense outlined options-dense").classes("w-44")
+                    ui.number(
+                        "账户总权益（元）",
+                        value=state["equity"],
+                        min=50_000.0,
+                        max=500_000_000.0,
+                        step=50_000.0,
+                        format="%.0f",
+                        on_change=lambda e: state.__setitem__("equity", float(e.value or 500_000.0)),
+                    ).props("dense outlined").classes("w-44")
                     ui.button("⚡ 生成 / 刷新明日指令单", on_click=_gen_orders).props("color=primary unelevated").set_enabled(not state["running"])
 
                 reg = state["last_regime"]
@@ -538,7 +559,11 @@ def render_swing_workbench(
                                     _run_db_write(
                                         db_path,
                                         lambda wcon: update_position_stop(
-                                            wcon, str(u_sym.value).strip(), float(u_stop.value), is_leader_mode=bool(u_lead.value)
+                                            wcon,
+                                            str(u_sym.value).strip(),
+                                            float(u_stop.value),
+                                            is_leader_mode=bool(u_lead.value),
+                                            updated_date=latest_dt,
                                         ),
                                     )
                                     ui.notify("止损已更新", type="positive")
@@ -549,34 +574,37 @@ def render_swing_workbench(
                             ui.button("更新止损", on_click=_do_stop).props("outline dense color=primary")
 
                         with ui.row().classes("w-full items-center gap-2"):
-                            n_cash = ui.number("收盘可用现金(元)", value=float(live_cfg.get("account_equity_yuan", 500_000.0)), step=10000).props("dense outlined").classes("flex-1")
+                            n_dt = ui.input("净值快照日", value=latest_dt).props("dense outlined").classes("w-36")
+                            n_cash = ui.number("收盘可用现金(元)", value=float(state["equity"]), step=10000).props("dense outlined").classes("flex-1")
 
                             def _do_nav() -> None:
+                                d_s = str(n_dt.value or latest_dt).strip()[:10]
                                 try:
                                     snap = _run_db_write(
                                         db_path,
-                                        lambda wcon: snapshot_daily_nav(wcon, latest_dt, cash_yuan=float(n_cash.value)),
+                                        lambda wcon: snapshot_daily_nav(wcon, d_s, cash_yuan=float(n_cash.value)),
                                     )
                                     ui.notify(f"净值已记录：总权益 {snap['equity_yuan']:,.2f} 元，回撤 {snap['drawdown_pct']*100:.2f}%", type="positive")
                                     body.refresh()
                                 except Exception as exc:
                                     ui.notify(f"记录净值失败：{exc}", type="negative")
 
-                            ui.button("📸 记录今日净值", on_click=_do_nav).props("outline dense")
+                            ui.button("📸 记录净值", on_click=_do_nav).props("outline dense")
 
         # ── Tab 3: 实盘归因、回测运行与三维场景归因 ──────────────────────
         else:
             attr, ledger_df, eval_df = _load_swing_attr_bundle_cached(
                 con_id, db_path, latest_dt,
-                float(live_cfg.get("account_equity_yuan", 500_000.0)),
+                float(state["equity"]),
                 float(live_cfg.get("drawdown_halve_pct", 0.08)),
             )
             render_kpi_row([
                 ("已平仓笔数", f"{attr['closed_trades']}", None),
-                ("实盘胜率", f"{attr['win_rate_pct']:.1f}%" if attr["win_rate_pct"] is not None else "-", None),
-                ("平均实现 R", f"{attr['avg_realized_r']:+.3f}R" if attr["avg_realized_r"] is not None else "-", None),
+                ("实盘胜率", f"{attr['win_rate_pct']:.1f}%" if attr["win_rate_pct"] is not None else "—", None),
+                ("平均实现 R", f"{attr['avg_realized_r']:+.2f}R" if attr["avg_realized_r"] is not None else "—", None),
+                ("平均滑点", f"{attr['avg_slippage_bps']:+.1f} bps" if attr.get("avg_slippage_bps") is not None else "—", None),
                 ("累计净盈亏", f"{attr['total_realized_pnl']:+,.0f} 元", None),
-                ("当前回撤", f"{attr['current_drawdown_pct']*100:.2f}%", "触发减半器" if attr.get("drawdown_halved") else "正常"),
+                ("当前回撤", f"{attr['current_drawdown_pct']:.2f}%", "风险已减半" if attr.get("drawdown_halved") else "正常预算"),
             ])
 
             # 样本外回测运行区
@@ -584,7 +612,19 @@ def render_swing_workbench(
                 if state["running"]:
                     return
                 _set_running(True, "正在运行 T+1 样本外回测")
-                bt_status.set_text("⏳ 正在运行 T+1 样本外回测，请稍候...")
+                bt_prog.set_visibility(True)
+                bt_prog.set_value(0.02)
+                bt_status.set_text("⏳ 正在准备 T+1 样本外回测...")
+                loop = asyncio.get_running_loop()
+
+                def _on_prog(frac: float, msg: str) -> None:
+                    loop.call_soon_threadsafe(
+                        lambda f=float(frac), m=str(msg): (
+                            bt_prog.set_value(max(0.02, min(1.0, f))),
+                            bt_status.set_text(f"⏳ {m} ({f * 100:.0f}%)"),
+                        )
+                    )
+
                 try:
                     t0 = time.perf_counter()
                     s_dt = str(state["bt_start"] or "").strip() or None
@@ -599,24 +639,30 @@ def render_swing_workbench(
                                 start_date=s_dt,
                                 split_date=sp_dt,
                                 mode=md,
+                                cfg=bt_cfg,
                                 db_path=db_path,
                                 save_summary=True,
                                 use_regime_gate=use_gate,
                                 radar_cfg=radar_cfg,
+                                progress_cb=_on_prog,
                             ),
                         )
                     )
                     elapsed = time.perf_counter() - t0
                     wl = select_whitelist_strategies(sdf) if not sdf.empty else []
+                    done_msg = (
+                        f"✅ 上次完成：{md}{'_gated' if use_gate else ''} · 评估 {len(trades)} 条信号 · "
+                        f"白名单命中 {len(wl)} 个策略（{'、'.join(wl) if wl else '无'}）· {elapsed:.1f}s"
+                    )
+                    state["last_bt_msg"] = done_msg
                     ui.notify(
                         f"回测完成（{elapsed:.1f}s）：评估 {len(trades)} 条信号，白名单命中 {len(wl)} 个策略",
                         type="positive",
                         timeout=6000,
                     )
-                    bt_status.set_text(f"✅ 上次完成：{md}{'_gated' if use_gate else ''} · {len(trades)} 条信号 · {elapsed:.1f}s")
                 except Exception as exc:
+                    state["last_bt_msg"] = f"❌ 回测失败：{exc}"
                     ui.notify(f"回测失败：{exc}", type="negative")
-                    bt_status.set_text(f"❌ 回测失败：{exc}")
                 finally:
                     _set_running(False)
                     body.refresh()
@@ -633,7 +679,9 @@ def render_swing_workbench(
                     ui.checkbox("启用中线牛熊开关", value=state["bt_regime_gate"],
                                 on_change=lambda e: state.__setitem__("bt_regime_gate", bool(e.value))).props("dense")
                     ui.button("🧪 运行样本外回测", on_click=_run_bt).props("color=primary unelevated").set_enabled(not state["running"])
-                bt_status = ui.label("").classes("text-xs text-slate-500")
+                bt_prog = ui.linear_progress(value=0.0, show_value=False).props("rounded color=primary").classes("w-full")
+                bt_prog.set_visibility(False)
+                bt_status = ui.label(state["last_bt_msg"]).classes("text-xs text-slate-600")
                 render_stock_aggrid(eval_df, height=300, searchable=False, csv_filename="strategy_eval_summary.csv")
 
             # 三维场景归因矩阵

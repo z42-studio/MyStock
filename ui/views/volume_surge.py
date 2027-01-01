@@ -203,11 +203,14 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
         return
 
     ind_df = load_industry(con_id, db_path)
+    sort_opts = ["放量倍数", "成交额亿", "涨跌幅", "换手率", "RPS50", "RPS120", "流通市值亿"]
     state: dict[str, Any] = {
         "date": dates[0],
         "method": "tukey" if load_volume_surge_dates(con_id, db_path, "tukey") else "linear",
         "exclude_st": True,
         "dir": "全部",
+        "ind_filter": "全部",
+        "sort_col": "放量倍数",
         "min_amt": 0.0,
         "only_szh": False,
         "bucket": "全部",
@@ -238,14 +241,21 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
                     ui.checkbox("剔除 ST/退市", value=excl, on_change=lambda e: _upd(exclude_st=bool(e.value))).props("dense")
 
         summary = load_volume_surge_summary(con_id, db_path, sel_d, exclude_st=excl, method=method)
-        df = load_volume_surge_stocks(con_id, db_path, sel_d, exclude_st=excl, method=method)
+        raw_df = load_volume_surge_stocks(con_id, db_path, sel_d, exclude_st=excl, method=method)
+        df = _attach_industry(raw_df, ind_df) if (not raw_df.empty and not ind_df.empty) else raw_df
+        elig = summary["eligible"] or summary["total"]
         up_cnt = int((df["涨跌幅"] > 0).sum()) if (not df.empty and "涨跌幅" in df.columns) else 0
-        ratio = f"{len(df) * 100.0 / summary['eligible']:.2f}%" if summary["eligible"] > 0 else "-"
+        dn_cnt = int((df["涨跌幅"] < 0).sum()) if (not df.empty and "涨跌幅" in df.columns) else 0
+        szh_cnt = int(df["三线红"].sum()) if (not df.empty and "三线红" in df.columns) else 0
+        ap_cnt = int(df["主力区"].sum()) if (not df.empty and "主力区" in df.columns) else 0
+        ratio = f"全市场 {len(df) * 100.0 / elig:.1f}%" if elig > 0 else _VOL_SURGE_METHODS[method][0]
+
         render_kpi_row([
-            ("放量异动家数", f"{len(df)} 只", f"有效样本 {summary['eligible']}"),
-            ("全市场放量占比", ratio, _VOL_SURGE_METHODS[method][0]),
-            ("放量上涨", f"{up_cnt} 只", f"占比 {up_cnt * 100.0 / len(df):.1f}%" if len(df) else "-"),
-            ("放量下跌/平", f"{len(df) - up_cnt} 只", sel_d),
+            ("放量异动家数", f"{len(df)} 只", ratio),
+            ("放量上涨", f"{up_cnt} 只", f"占比 {up_cnt * 100.0 / len(df):.1f}%" if len(df) else "—"),
+            ("放量下跌", f"{dn_cnt} 只", sel_d),
+            ("叠加三线红", f"{szh_cnt} 只", "趋势动量共振"),
+            ("叠加资金主力区", f"{ap_cnt} 只", "大资金活跃区"),
         ])
 
         render_view_tabs(
@@ -255,6 +265,13 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
         )
 
         if state["tab"] == "list":
+            ind_col = "所属行业" if "所属行业" in df.columns else None
+            ind_opts = ["全部"]
+            if ind_col and not df.empty:
+                ind_opts += sorted({x for s in df[ind_col].dropna().astype(str) for x in s.split(" / ") if x})
+            if state["ind_filter"] not in ind_opts:
+                state["ind_filter"] = "全部"
+
             with ui.card().classes("ms-card w-full p-3 gap-2"):
                 with ui.row().classes("w-full items-center gap-3 flex-wrap"):
                     render_pill_toggle(
@@ -262,8 +279,21 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
                         value=state["dir"],
                         on_change=lambda v: _upd(dir=v),
                     )
+                    ui.select(
+                        options=ind_opts,
+                        value=state["ind_filter"],
+                        label="行业筛选",
+                        with_input=True,
+                        on_change=lambda e: _upd(ind_filter=e.value or "全部"),
+                    ).props("dense outlined options-dense").classes("w-48")
                     ui.number("最小成交额(亿)", value=state["min_amt"], min=0, step=1.0,
-                              on_change=lambda e: _upd(min_amt=float(e.value or 0.0))).props("dense outlined").classes("w-36")
+                              on_change=lambda e: _upd(min_amt=float(e.value or 0.0))).props("dense outlined").classes("w-32")
+                    ui.select(
+                        options=sort_opts,
+                        value=state["sort_col"],
+                        label="排序列",
+                        on_change=lambda e: _upd(sort_col=e.value or "放量倍数"),
+                    ).props("dense outlined options-dense").classes("w-32")
                     ui.checkbox("仅看三线红", value=state["only_szh"],
                                 on_change=lambda e: _upd(only_szh=bool(e.value))).props("dense")
                 render_dragon_filter_bar(
@@ -272,16 +302,19 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
                 )
 
                 view = df.copy()
-                if not view.empty and not ind_df.empty:
-                    view = _attach_industry(view, ind_df)
-                if state["dir"] == "放量上涨":
+                if state["dir"] == "放量上涨" and "涨跌幅" in view.columns:
                     view = view[view["涨跌幅"] > 0]
-                elif state["dir"] == "放量下跌":
+                elif state["dir"] == "放量下跌" and "涨跌幅" in view.columns:
                     view = view[view["涨跌幅"] < 0]
-                if state["min_amt"] > 0:
+                if ind_col and state["ind_filter"] != "全部":
+                    t_ind = state["ind_filter"]
+                    view = view[view[ind_col].fillna("").apply(lambda s: t_ind in str(s).split(" / "))]
+                if state["min_amt"] > 0 and "成交额亿" in view.columns:
                     view = view[view["成交额亿"] >= state["min_amt"]]
                 if state["only_szh"] and "三线红" in view.columns:
                     view = view[view["三线红"] == True]
+                if state["sort_col"] in view.columns:
+                    view = view.sort_values(state["sort_col"], ascending=False, na_position="last")
                 view = filter_dragon_tags(
                     con_id, db_path, view.reset_index(drop=True), sel_d,
                     bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
@@ -312,12 +345,12 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
                         ranked = cagg.sort_values([rk, "放量家数", "概念题材"], ascending=[False, False, True]).reset_index(drop=True)
                         top = ranked.head(20).iloc[::-1]
                         render_echart({
-                            "title": {"text": f"概念题材放量 Top 20（按{rk}）", "textStyle": {"fontSize": 13}},
+                            "title": {"text": f"概念题材放量 Top 20（按{rk}）", "left": 6, "top": 2, "textStyle": {"fontSize": 13}},
                             "tooltip": {"trigger": "axis"},
-                            "grid": {"left": 120, "right": 30, "top": 40, "bottom": 24},
-                            "xAxis": {"type": "value"},
+                            "grid": {"left": 120, "right": 30, "top": 38, "bottom": 24},
+                            "xAxis": {"type": "value", "splitLine": {"lineStyle": {"color": "#F1F5F9"}}},
                             "yAxis": {"type": "category", "data": top["概念题材"].tolist()},
-                            "series": [{"type": "bar", "data": [float(v) for v in top[rk]], "itemStyle": {"color": "#3B82F6"}}],
+                            "series": [{"type": "bar", "data": [float(v) for v in top[rk]], "itemStyle": {"color": "#3B82F6", "borderRadius": [0, 3, 3, 0]}}],
                         }, height=420)
                         render_stock_aggrid(ranked, height=380, searchable=True, csv_filename=f"volume_surge_concepts_{sel_d}.csv")
                 elif show_legacy_l2_breadth_enabled():
@@ -334,18 +367,18 @@ def render_volume_surge(con_id: int, db_path: str, open_kline: Callable) -> None
                 else:
                     x_d = [str(d)[:10] for d in tdf["trade_date"]]
                     render_echart({
-                        "title": {"text": "近 60 日放量异动家数与占比走势", "textStyle": {"fontSize": 14}},
+                        "title": {"text": "近 60 日放量异动家数与占比走势", "left": 6, "top": 2, "textStyle": {"fontSize": 13.5}},
                         "tooltip": {"trigger": "axis"},
-                        "legend": {"top": 24},
-                        "grid": {"left": 48, "right": 48, "top": 56, "bottom": 28},
+                        "legend": {"right": 16, "top": 2, "textStyle": {"fontSize": 11}},
+                        "grid": {"left": 48, "right": 52, "top": 42, "bottom": 28},
                         "xAxis": {"type": "category", "data": x_d},
                         "yAxis": [
-                            {"type": "value", "name": "家数"},
-                            {"type": "value", "name": "占比%"},
+                            {"type": "value", "name": "家数", "splitLine": {"lineStyle": {"color": "#F1F5F9"}}},
+                            {"type": "value", "name": "占比%", "splitLine": {"show": False}},
                         ],
                         "series": [
                             {"name": "放量上涨", "type": "bar", "stack": "s", "data": [int(v) for v in tdf["surge_up"]], "itemStyle": {"color": "#DC2626"}},
-                            {"name": "放量下跌", "type": "bar", "stack": "s", "data": [int(v) for v in tdf["surge_down"]], "itemStyle": {"color": "#16A34A"}},
+                            {"name": "放量下跌/平", "type": "bar", "stack": "s", "data": [int(v) for v in tdf["surge_down"]], "itemStyle": {"color": "#16A34A"}},
                             {"name": "放量占比%", "type": "line", "yAxisIndex": 1, "showSymbol": False, "data": [float(v) for v in tdf["surge_pct"]], "lineStyle": {"color": "#2563EB", "width": 2}},
                         ],
                     }, height=420)

@@ -342,10 +342,19 @@ def _render_szh_common(
         ui.label(msg).classes("text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-4 w-full")
         return
 
+    sort_opts = (
+        ["连续天数", "60日在榜", "上榜次数", "RPS5", "RPS10", "RPS20", "近高比60", "近高比150", "流通市值亿", "涨跌幅", "换手率"]
+        if is_short
+        else ["连续天数", "60日在榜", "上榜次数", "RPS50", "RPS120", "RPS250", "近高比", "流通市值亿", "涨跌幅", "换手率"]
+    )
     state: dict[str, Any] = {
         "date": dates[0],
         "version": "short" if is_short else "strict",
         "block": "全部",
+        "hhv_opt": "不限",
+        "hhv_min": 0.85,
+        "sort_col": "连续天数",
+        "sort_asc": False,
         "bucket": "全部",
         "hide_veto": False,
         "tab": "all",
@@ -364,8 +373,11 @@ def _render_szh_common(
             state["block"] = blk
 
         with ui.card().classes("ms-card w-full p-3 gap-2"):
-            with ui.row().classes("w-full items-center gap-4 flex-wrap"):
+            with ui.row().classes("w-full items-center gap-3 flex-wrap"):
                 render_date_nav(dates, sel_d, lambda d: _update(date=d))
+                ui.button("最新", on_click=lambda: _update(date=dates[0])).props(
+                    "outline dense size=sm"
+                ).classes("px-2.5").set_enabled(sel_d != dates[0])
                 if not is_short:
                     render_pill_toggle(
                         {"strict": "严格版 (strict)", "loose": "宽松版 (loose)"},
@@ -378,7 +390,34 @@ def _render_szh_common(
                     label="板块筛选",
                     with_input=True,
                     on_change=lambda e: _update(block=e.value or "全部"),
-                ).props("dense outlined options-dense").classes("w-56")
+                ).props("dense outlined options-dense").classes("w-52")
+                if is_short:
+                    ui.select(
+                        options=["不限", "60日近高比", "150日近高比", "250日近高比"],
+                        value=state["hhv_opt"],
+                        label="近高比筛选",
+                        on_change=lambda e: _update(hhv_opt=e.value or "不限"),
+                    ).props("dense outlined options-dense").classes("w-36")
+                    ui.number(
+                        "近高比 ≥",
+                        value=state["hhv_min"],
+                        min=0.0,
+                        max=1.0,
+                        step=0.01,
+                        format="%.2f",
+                        on_change=lambda e: _update(hhv_min=float(e.value or 0.0)),
+                    ).props("dense outlined").classes("w-28").set_enabled(state["hhv_opt"] != "不限")
+                ui.select(
+                    options=sort_opts,
+                    value=state["sort_col"],
+                    label="排序列",
+                    on_change=lambda e: _update(sort_col=e.value or "连续天数"),
+                ).props("dense outlined options-dense").classes("w-32")
+                ui.checkbox(
+                    "升序",
+                    value=state["sort_asc"],
+                    on_change=lambda e: _update(sort_asc=bool(e.value)),
+                ).props("dense")
 
             render_dragon_filter_bar(
                 state["bucket"],
@@ -390,23 +429,51 @@ def _render_szh_common(
             df_all = load_short_sanxianhong(con_id, db_path, sel_d, blk)
             df_new = load_short_new_entries(con_id, db_path, sel_d)
             df_exit = load_short_exits(con_id, db_path, sel_d)
+            hhv_map = {"60日近高比": "近高比60", "150日近高比": "近高比150", "250日近高比": "近高比250"}
+            hhv_col = hhv_map.get(state["hhv_opt"])
+            if hhv_col:
+                if not df_all.empty and hhv_col in df_all.columns:
+                    df_all = df_all[df_all[hhv_col] >= float(state["hhv_min"])]
+                if not df_new.empty and hhv_col in df_new.columns:
+                    df_new = df_new[df_new[hhv_col] >= float(state["hhv_min"])]
+            drop_c = [] if state["hhv_opt"] == "250日近高比" else ["近高比250"]
+            df_all = df_all.drop(columns=[c for c in drop_c if c in df_all.columns], errors="ignore")
+            df_new = df_new.drop(columns=[c for c in drop_c if c in df_new.columns], errors="ignore")
+            df_exit = df_exit.drop(columns=[c for c in drop_c if c in df_exit.columns], errors="ignore")
         else:
             df_all = load_sanxianhong(con_id, db_path, sel_d, ver, blk)
             df_new = load_new_entries(con_id, db_path, sel_d, ver)
             df_exit = load_exits(con_id, db_path, sel_d, ver)
 
-        if not df_all.empty and not ind_df.empty:
-            df_all = _attach_industry(df_all, ind_df)
+        if not ind_df.empty:
+            if not df_all.empty:
+                df_all = _attach_industry(df_all, ind_df)
+            if not df_new.empty:
+                df_new = _attach_industry(df_new, ind_df)
+            if not df_exit.empty:
+                df_exit = _attach_industry(df_exit, ind_df)
+
+        sc = state["sort_col"]
+        if not df_all.empty and sc in df_all.columns:
+            df_all = df_all.sort_values(sc, ascending=bool(state["sort_asc"]), na_position="last").reset_index(drop=True)
+
         view_all = filter_dragon_tags(
             con_id, db_path, df_all, sel_d,
             bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
         )
-        avg_chg = f"{view_all['涨跌幅'].mean():+.2f}%" if (not view_all.empty and "涨跌幅" in view_all.columns) else "-"
+        rps_col = "RPS5" if is_short else "RPS50"
+        avg_days = f"{view_all['连续天数'].mean():.1f} 天" if (not view_all.empty and "连续天数" in view_all.columns) else "—"
+        avg_rps = f"{view_all[rps_col].mean():.1f}" if (not view_all.empty and rps_col in view_all.columns and view_all[rps_col].notna().any()) else "—"
+        avg_mv = f"{view_all['流通市值亿'].mean():.1f} 亿" if (not view_all.empty and "流通市值亿" in view_all.columns and view_all["流通市值亿"].notna().any()) else "—"
+        avg_chg = f"均涨幅 {view_all['涨跌幅'].mean():+.2f}%" if (not view_all.empty and "涨跌幅" in view_all.columns) else sel_d
+
         render_kpi_row([
-            ("当前上榜", f"{len(view_all)} 只", f"原池 {len(df_all)} 只"),
-            ("今日新进", f"{len(df_new)} 只", "连续天数 = 1"),
-            ("今日离场", f"{len(df_exit)} 只", "较上交易日剔除"),
-            ("平均涨跌幅", avg_chg, sel_d),
+            ("在榜股票数", f"{len(view_all)} 只", f"原池 {len(df_all)} 只"),
+            ("平均连续天数", avg_days, avg_chg),
+            (f"平均 {rps_col}", avg_rps, "短周期动量" if is_short else "中长线强度"),
+            ("平均流通市值", avg_mv, None),
+            ("今日新上榜", f"{len(df_new)} 只", "连续天数 = 1"),
+            ("今日退榜", f"{len(df_exit)} 只", "较上交易日剔除"),
         ])
 
         render_view_tabs(
@@ -432,13 +499,13 @@ def _render_szh_common(
                 )
             elif state["tab"] == "new":
                 v_new = filter_dragon_tags(
-                    con_id, db_path, df_new, sel_d,
+                    con_id, db_path, df_new.reset_index(drop=True), sel_d,
                     bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
                 )
                 render_stock_aggrid(v_new, on_stock_click=_click, height=500, csv_filename=f"szh_new_{ver}_{sel_d}.csv")
             else:
                 v_exit = filter_dragon_tags(
-                    con_id, db_path, df_exit, sel_d,
+                    con_id, db_path, df_exit.reset_index(drop=True), sel_d,
                     bucket_mode=state["bucket"], hide_vetoed=state["hide_veto"], code_col="代码",
                 )
                 render_stock_aggrid(v_exit, on_stock_click=_click, height=500, csv_filename=f"szh_exit_{ver}_{sel_d}.csv")
