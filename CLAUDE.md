@@ -17,7 +17,7 @@ rps/
 │   ├── 02_views_limit_up.sql # 涨停/连板视图
 │   └── 10_calc_rps_stock.sql # 参考 SQL（不直接执行）
 ├── tests/test_rps_calc.py    # 单元测试
-└── ui/streamlit_app.py       # 可视化界面
+└── ui/app.py                 # NiceGUI 可视化工作台（ECharts + AG Grid + KLineChart v10）
 ```
 
 ## 依赖的上游表（由 tdx2db 写入，只读）
@@ -173,8 +173,8 @@ python -m rps.cli.run_daily --db /path/to/your.duckdb
 # 补算指定区间
 python -m rps.cli.run_daily --db /path/to/your.duckdb --init-history --start 2026-01-01 --end 2026-06-10
 
-# 可视化
-streamlit run rps/ui/streamlit_app.py -- --db /path/to/your.duckdb
+# 可视化（NiceGUI 工作台）
+python -m ui.app --db /path/to/your.duckdb
 ```
 
 ## 注意事项
@@ -192,9 +192,9 @@ streamlit run rps/ui/streamlit_app.py -- --db /path/to/your.duckdb
 - **前复权动态基准特性**：`v_stock_qfq` 基于最新复权因子前复权，分红送转不会破坏相对涨跌幅、均线比值与 250 日高低点相对位置，比通达信未复权扩展数据在长周期回测中更干净（彻底规避了高送转除权日伪造 250 日新低的假信号）。
 
 ## EOD Systematic Swing Architecture & Feed Contract
-- External feed (`core/dragon_feed.py`): consumes `mystock-feed-latest` ZSTD Parquets (`dragon_theme_cycle`, `dragon_theme_members`, `dragon_stock_home_themes`) via session-scoped `CREATE OR REPLACE TEMP VIEW` (`open_dragon_cursor` for concurrent read-only Streamlit queries); MUST degrade to same-schema `WHERE 1=0` empty views when offline or `:memory:`.
+- External feed (`core/dragon_feed.py`): consumes `mystock-feed-latest` ZSTD Parquets (`dragon_theme_cycle`, `dragon_theme_members`, `dragon_stock_home_themes`) via session-scoped `CREATE OR REPLACE TEMP VIEW` (`open_dragon_cursor` for concurrent read-only NiceGUI queries); MUST degrade to same-schema `WHERE 1=0` empty views when offline or `:memory:`.
 - PIT patch (`core/pit_patch.py`, `cli/sync_pit_patch.py`): registers `v_pit_st_intervals` and `v_pit_delisted_kline` as `TEMP VIEW` from `<db_dir>/pit_patch/`; when present, historical ST checks strictly use `[st_start, COALESCE(st_end, '2099-12-31')]` rather than static `raw_symbol_name`.
 - Cross-source symbol join rule: NEVER join external 6-digit `symbol` directly with `s.symbol`; ALWAYS normalize via `RIGHT(CAST(s.symbol AS VARCHAR), 6) = RIGHT(CAST(ext.symbol AS VARCHAR), 6)`.
 - Dimensionality rule: UI displays full 14 patterns and 10 theme stages; systematic backtest (`core/swing_backtest.py`) and live sizing (`core/swing_portfolio.py`) operate strictly on folded `4 pattern_family (BREAKOUT / PULLBACK / TREND_REVERSAL / EXTREME_SHAKEOUT) × 3 action_bucket (OFFENSE / PROBE / VETO)` and OOS-validated whitelist strategies.
 - A-share T+1 execution invariants: entry at `T+1` open (rejecting one-word limit-ups, `LIKELY_ONE_WORD`, and runaway gaps > +3.5% / < -3.0%); no same-day `T+1` exit; one-word limit-down exits MUST defer to first unsealed open; ChiNext 10% (pre `2020-08-24`) vs 20% limit rules; position sizing enforces constant 1R ATR equity risk (<= 1%, halved at `-8%` drawdown), <= 5 total positions, <= 25% single-stock cap, <= 35% single-theme/industry cap, and `entry_hfq_factor` ex-dividend stop protection.
-- Live user state protection: `portfolio_positions`, `trades_ledger`, and `account_nav_daily` MUST NEVER be dropped by `--drop-tables` or routine daily refreshes.
+- Live user state protection: `portfolio_positions`, `trades_ledger`, `account_nav_daily`, and `swing_order_sheet_daily` live in isolated `data/user_vault.db` and MUST NEVER be dropped by `--drop-tables` or routine daily refreshes.

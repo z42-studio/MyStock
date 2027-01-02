@@ -80,9 +80,6 @@ _MIGRATIONS = (
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps5 DOUBLE",
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps10 DOUBLE",
     "ALTER TABLE sanxianhong_daily ADD COLUMN IF NOT EXISTS rps20 DOUBLE",
-    "ALTER TABLE swing_order_sheet_daily ADD COLUMN IF NOT EXISTS strategy VARCHAR DEFAULT ''",
-    "ALTER TABLE swing_order_sheet_daily ADD COLUMN IF NOT EXISTS theme_stage_group VARCHAR DEFAULT 'UNMAPPED'",
-    "ALTER TABLE swing_order_sheet_daily ADD COLUMN IF NOT EXISTS role_group VARCHAR DEFAULT 'UNMAPPED'",
 )
 
 

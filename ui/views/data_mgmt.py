@@ -440,6 +440,7 @@ def render_data_mgmt(
                         f" ｜ 交割账本 {tbls.get('trades_ledger', 0)} 笔"
                         f" ｜ 持仓 {tbls.get('portfolio_positions', 0)} 只"
                         f" ｜ 净值 {tbls.get('account_nav_daily', 0)} 天"
+                        f" ｜ 指令单 {tbls.get('swing_order_sheet_daily', 0)} 条"
                         f" ｜ 涨跌停池 {zt_tot} 条"
                         f" ｜ 已存备份 {v_stats['backup_count']} 份"
                     ).classes("text-xs text-slate-600")

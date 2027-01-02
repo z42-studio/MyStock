@@ -68,9 +68,18 @@ def test_physical_isolation_and_rebuild_survival(tmp_path: Path) -> None:
         VALUES ('2026-06-05', 'sh600001', '测试龙头', 11.5, 10.0, 2)
         """
     )
+    con.execute(
+        """
+        INSERT INTO swing_order_sheet_daily (
+            plan_for_date, as_of_date, order_side, priority_rank, symbol, name,
+            primary_theme, action_reason, shares, ref_close_bfq
+        )
+        VALUES ('2026-06-08', '2026-06-05', 'BUY', 1, 'sh600001', '测试龙头', 'AI算力', 'RPS突破', 1000, 11.5)
+        """
+    )
     con.close()
 
-    # 校验物理隔离：tdx.db 中不包含任何 7 张沉淀表，user_vault.db 中包含全部 7 张
+    # 校验物理隔离：tdx.db 中不包含任何 8 张沉淀表，user_vault.db 中包含全部 8 张
     assert vault_db.exists()
     main_tables = _table_names_in_file(tdx_db)
     vault_tables = _table_names_in_file(vault_db)
@@ -102,6 +111,18 @@ def test_physical_isolation_and_rebuild_survival(tmp_path: Path) -> None:
 
             zt_cnt = cur.execute("SELECT COUNT(*) FROM zt_pool_daily").fetchone()[0]
             assert zt_cnt == 1
+
+            ord_rows = cur.execute(
+                "SELECT symbol, order_side, extra_json FROM swing_order_sheet_daily WHERE as_of_date = DATE '2026-06-05'"
+            ).fetchall()
+            assert ord_rows == [("sh600001", "BUY", "{}")]
+            ord_cols = {
+                str(r[0])
+                for r in cur.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'swing_order_sheet_daily'"
+                ).fetchall()
+            }
+            assert {"strategy", "theme_stage_group", "role_group", "extra_json"}.issubset(ord_cols)
         finally:
             cur.close()
 
@@ -111,11 +132,13 @@ def test_physical_isolation_and_rebuild_survival(tmp_path: Path) -> None:
         assert stats["tables"]["portfolio_positions"] == 1
         assert stats["tables"]["trades_ledger"] == 2
         assert stats["tables"]["zt_pool_daily"] == 1
+        assert stats["tables"]["swing_order_sheet_daily"] == 1
 
         csv_res = export_vault_archive(tdx_db, fmt="csv")
         csv_dir = Path(csv_res["out_dir"])
         assert (csv_dir / "manifest.json").exists()
         assert (csv_dir / "trades_ledger.csv").exists()
+        assert (csv_dir / "swing_order_sheet_daily.csv").exists()
         manifest = json.loads((csv_dir / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["format"] == "csv"
         assert manifest["tables"]["trades_ledger"] == 2

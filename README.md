@@ -1,7 +1,7 @@
 # MyStock — A股情绪周期 RPS 量化系统
 
 基于 tdx2db 写入的 DuckDB 数据，计算个股/板块 RPS 排名、三线红榜单、市场宽度、
-资金主力区（成交额）与情绪指标，并提供 Streamlit 可视化。
+资金主力区（成交额）与情绪指标，并提供 NiceGUI 可视化工作台。
 
 ## 环境要求
 
@@ -128,7 +128,7 @@ Pareto50% / 拐点仅用于对数分布图与门槛走势观察，不参与榜�
 ## 可视化
 
 ```bash
-streamlit run ui/streamlit_app.py -- --db /path/to/your.duckdb
+python -m ui.app --db /path/to/your.duckdb
 ```
 
 模块：三线红榜单、短周期三线红（RPS5/10/20 > 90，近高比可选）、自选筛选、市场宽度、

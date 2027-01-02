@@ -1,7 +1,7 @@
 """不可再生沉淀数据隔离层（user_vault.db）：物理分库、自动无损迁移、滚动备份与开放格式导出。
 
 设计原则：
-1. 将「客观发生过的原子事实 & 稀缺外部历史快照」（7 张表）物理隔离至 data/user_vault.db，
+1. 将「客观发生过的原子事实 & 稀缺外部历史快照」（8 张表）物理隔离至 data/user_vault.db，
    与可随时删除重建的行情/衍生计算库 data/tdx.db 彻底解耦。
 2. 对 `:memory:` 连接自动退化为单库模式，100% 兼容现有单元测试。
 3. 首次连接老 tdx.db 时，自动将残留的旧沉淀表无损迁移进 user_vault.db 并清理旧副本消除遮蔽。
@@ -28,6 +28,7 @@ VAULT_TABLES: tuple[str, ...] = (
     "portfolio_positions",
     "trades_ledger",
     "account_nav_daily",
+    "swing_order_sheet_daily",
 )
 
 _SQL_VAULT = (Path(__file__).parent.parent / "sql" / "02_create_vault_tables.sql").read_text(
@@ -47,6 +48,10 @@ _VAULT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("trades_ledger", "ADD COLUMN IF NOT EXISTS role_group VARCHAR DEFAULT 'UNMAPPED'"),
     ("trades_ledger", "ADD COLUMN IF NOT EXISTS extra_json VARCHAR DEFAULT '{}'"),
     ("account_nav_daily", "ADD COLUMN IF NOT EXISTS extra_json VARCHAR DEFAULT '{}'"),
+    ("swing_order_sheet_daily", "ADD COLUMN IF NOT EXISTS strategy VARCHAR DEFAULT ''"),
+    ("swing_order_sheet_daily", "ADD COLUMN IF NOT EXISTS theme_stage_group VARCHAR DEFAULT 'UNMAPPED'"),
+    ("swing_order_sheet_daily", "ADD COLUMN IF NOT EXISTS role_group VARCHAR DEFAULT 'UNMAPPED'"),
+    ("swing_order_sheet_daily", "ADD COLUMN IF NOT EXISTS extra_json VARCHAR DEFAULT '{}'"),
 )
 
 
@@ -75,7 +80,7 @@ def has_attached_vault(con: duckdb.DuckDBPyConnection) -> bool:
 
 
 def init_vault_tables(con: duckdb.DuckDBPyConnection, *, catalog: str | None = None) -> None:
-    """初始化 7 张沉淀表并执行向前兼容列迁移（永不 DROP 表）。"""
+    """初始化 8 张沉淀表并执行向前兼容列迁移（永不 DROP 表）。"""
     prefix = f"{catalog}." if catalog else ""
     for raw_stmt in _SQL_VAULT.split(";"):
         stmt = raw_stmt.strip()

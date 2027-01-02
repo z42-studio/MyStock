@@ -130,3 +130,28 @@ CREATE TABLE IF NOT EXISTS account_nav_daily (
     open_positions      INTEGER,
     extra_json          VARCHAR DEFAULT '{}'  -- 向前兼容扩展字段（JSON）
 );
+
+-- 每日盘后产出的《次日交易执行指令单》（时点决策快照，独立沉淀防主库重建丢失）
+CREATE TABLE IF NOT EXISTS swing_order_sheet_daily (
+    plan_for_date       DATE    NOT NULL,     -- 计划执行日（次一交易日或基准日 T）
+    as_of_date          DATE    NOT NULL,     -- 所依据的收盘数据日期 T
+    order_side          VARCHAR NOT NULL,     -- 'SELL' | 'UPDATE_STOP' | 'BUY'
+    priority_rank       INTEGER NOT NULL,
+    symbol              VARCHAR NOT NULL,
+    name                VARCHAR,
+    primary_theme       VARCHAR,
+    action_reason       VARCHAR,
+    shares              INTEGER,              -- 建议买卖股数（100股整数倍）
+    ref_close_bfq       DOUBLE,               -- T日不复权收盘价
+    limit_low_bfq       DOUBLE,               -- 次日开盘允许成交下界
+    limit_high_bfq      DOUBLE,               -- 次日开盘允许追价上界
+    stop_price_bfq      DOUBLE,               -- 对应止损保护价
+    planned_weight_pct  DOUBLE,               -- 占总权益比例 %
+    planned_risk_pct    DOUBLE,               -- 单笔净值风险比例 %
+    expected_r          DOUBLE,               -- 历史同类条件样本外期望 R
+    strategy            VARCHAR DEFAULT '',
+    theme_stage_group   VARCHAR DEFAULT 'UNMAPPED',
+    role_group          VARCHAR DEFAULT 'UNMAPPED',
+    extra_json          VARCHAR DEFAULT '{}', -- 向前兼容扩展字段（JSON）
+    PRIMARY KEY (as_of_date, order_side, symbol)
+);
